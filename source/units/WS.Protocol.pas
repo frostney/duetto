@@ -172,6 +172,12 @@ type
     function MsgCapacity: NativeInt; inline;
     function CarryCapacity: NativeInt; inline;
 
+    // Release any idle backing buffers (FOut, FMsg, FCarry) currently above
+    // the 512 KiB shrink floor. Safe to call between Ingest/send calls on
+    // idle connections so a one-off large spike is freed even if no further
+    // small messages arrive; in-use buffers are left untouched.
+    procedure TrimBuffers;
+
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
     // deflate, close not yet sent — writes the frame header into AHdr
@@ -339,6 +345,29 @@ end;
 function TWSProtocol.CarryCapacity: NativeInt;
 begin
   Result := Length(FCarry);
+end;
+
+procedure TWSProtocol.TrimBuffers;
+begin
+  if (FOutLen = FOutOff) and (Length(FOut) > BufferShrinkFloor) then
+  begin
+    FOut := nil;
+    FOutOff := 0;
+    FOutLen := 0;
+    FOutPeak := 0;
+    FOutSmallDrains := 0;
+  end;
+  if (not FInMessage) and (FMsgLen = 0) and (Length(FMsg) > BufferShrinkFloor) then
+  begin
+    FMsg := nil;
+    FMsgSmallMsgs := 0;
+  end;
+  if (FCarryLen = 0) and (Length(FCarry) > BufferShrinkFloor) then
+  begin
+    FCarry := nil;
+    FCarryPeak := 0;
+    FCarrySmallClears := 0;
+  end;
 end;
 
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
@@ -646,13 +675,11 @@ begin
   FInMessage := False;
   FMsgLen := 0;
   if Assigned(FOnMessage) then FOnMessage(FMsgText, P, ALen);
-  // Release spike assembly/carry buffers after consecutive small messages
-  // (P may point into FMsg or FCarry during FOnMessage above).
+  // Release a spike assembly buffer after consecutive small messages
+  // (P may point into FMsg during FOnMessage above). FCarry hysteresis is
+  // owned by ClearCarry at the end of Ingest.
   if (FMsgLen = 0) and ShouldShrinkBuffer(Length(FMsg), ALen, FMsgSmallMsgs) then
     FMsg := nil;
-  if (FCarryLen = 0) and
-     ShouldShrinkBuffer(Length(FCarry), ALen, FCarrySmallClears) then
-    FCarry := nil;
 end;
 
 // An uncompressed message whose whole payload is one final frame sitting

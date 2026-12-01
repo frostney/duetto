@@ -147,6 +147,7 @@ type
     procedure TestOnFragmentStreamingReceive;
     procedure TestOnFragmentOversizeRejected;
     procedure TestBufferShrinkHysteresis;
+    procedure TestTrimBuffersIdleRelease;
   end;
 
   TProtoDeflate = class(TTestSuite)
@@ -1793,19 +1794,84 @@ begin
     Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
     Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
 
-    // After a sustained run of small messages (past the hysteresis window),
-    // all three spike buffers must shrink well below the 512 KiB floor (FOut
-    // shrinks to nil on message 8 then holds only a tiny steady-state buffer).
-    for I := 1 to 16 do
+    // After 7 small cycles (still within the 8-cycle hysteresis window),
+    // all three spike buffers must remain warm above the 512 KiB floor.
+    for I := 1 to 7 do
     begin
       C.SendBinary(@Small[0], Length(Small));
       WireSmall := QueuedBytes(C);
       C.OutConsume(C.OutPending);
       Expect<Boolean>(S.Ingest(@WireSmall[0], Length(WireSmall))).ToBe(True);
     end;
-    Expect<Boolean>(C.OutCapacity <= 4096).ToBe(True);
+    Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // The 8th consecutive below-floor cycle must release all three buffers.
+    C.SendBinary(@Small[0], Length(Small));
+    WireSmall := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Expect<Boolean>(S.Ingest(@WireSmall[0], Length(WireSmall))).ToBe(True);
+    Expect<Integer>(Integer(C.OutCapacity)).ToBe(0);
     Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
     Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestTrimBuffersIdleRelease;
+const
+  BigSize = 600 * 1024;
+  ChunkSize = 256 * 1024;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  Big, WireBig: TBytes;
+  Off, Take: NativeInt;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    Big := Pattern(BigSize, 13);
+
+    // Spike FOut, FMsg, and FCarry above the 512 KiB floor, then go silent.
+    C.SendBinary(@Big[0], Length(Big));
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Off := 0;
+    while Off < Length(WireBig) do
+    begin
+      Take := Length(WireBig) - Off;
+      if Take > ChunkSize then Take := ChunkSize;
+      Expect<Boolean>(S.Ingest(@WireBig[Off], Take)).ToBe(True);
+      Inc(Off, Take);
+    end;
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
+    Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // TrimBuffers releases idle spike buffers without needing 8 small cycles.
+    C.TrimBuffers;
+    S.TrimBuffers;
+    Expect<Integer>(Integer(C.OutCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
+
+    // TrimBuffers must never drop in-flight queued/stashed/mid-message data.
+    C.SendBinary(@Big[0], Length(Big));
+    C.TrimBuffers;
+    Expect<Boolean>(C.OutPending > 512 * 1024).ToBe(True);
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Expect<Boolean>(S.Ingest(@WireBig[0], ChunkSize)).ToBe(True);
+    S.TrimBuffers;
+    Expect<Boolean>(S.Ingest(@WireBig[ChunkSize], Length(WireBig) - ChunkSize)).ToBe(True);
+    Expect<Integer>(SS.MsgCount).ToBe(3);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Big)).ToBe(True);
   finally
     C.Free; S.Free; SS.Free;
   end;
@@ -1817,6 +1883,7 @@ begin
   Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
   Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
   Test('buffer shrink hysteresis keeps >512 KiB streams warm and frees spikes', TestBufferShrinkHysteresis);
+  Test('TrimBuffers releases idle >512 KiB spikes without harming in-flight data', TestTrimBuffersIdleRelease);
 end;
 
 begin

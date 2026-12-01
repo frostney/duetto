@@ -775,6 +775,7 @@ begin
     Reschedule;
     if (FState = wcsOpen) and ((FDeadline = 0) or (Now_ < FDeadline)) then
     begin
+      FProto.TrimBuffers;
       FProto.SendPing(nil, 0);
       FServer.FlushConn(Self);
       Exit;
