@@ -482,6 +482,9 @@ begin
   BenchProtocol(1024, 1.0);
   BenchProtocol(16 * 1024, 1.0);
   BenchProtocol(256 * 1024, 1.0);
+  BenchProtocol(600 * 1024, 1.0);
+  BenchProtocol(1024 * 1024, 1.0);
+  BenchProtocol(4 * 1024 * 1024, 1.0);
   WriteLn;
   WriteLn(Format('total %.1f s', [(Now64 - T0) / MicrosPerSec]));
 end.

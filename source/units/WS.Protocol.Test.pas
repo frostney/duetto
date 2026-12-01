@@ -146,6 +146,7 @@ type
     procedure TestFragmentedSendWithPingInterleave;
     procedure TestOnFragmentStreamingReceive;
     procedure TestOnFragmentOversizeRejected;
+    procedure TestBufferShrinkHysteresis;
   end;
 
   TProtoDeflate = class(TTestSuite)
@@ -1744,11 +1745,78 @@ begin
   end;
 end;
 
+procedure TProtoStreaming.TestBufferShrinkHysteresis;
+const
+  BigSize = 600 * 1024;
+  ChunkSize = 256 * 1024;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  Big, Small, WireBig, WireSmall: TBytes;
+  I, Off, Take: NativeInt;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    Big := Pattern(BigSize, 11);
+    Small := Bytes('small');
+
+    // Sustained >512 KiB traffic must keep FOut, FMsg, and FCarry warm
+    // instead of freeing and reallocating on every message.
+    for I := 1 to 3 do
+    begin
+      C.SendBinary(@Big[0], Length(Big));
+      WireBig := QueuedBytes(C);
+      C.OutConsume(C.OutPending);
+      Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+
+      // Feed in 256 KiB chunks so S assembles into FMsg.
+      Off := 0;
+      while Off < Length(WireBig) do
+      begin
+        Take := Length(WireBig) - Off;
+        if Take > ChunkSize then Take := ChunkSize;
+        Expect<Boolean>(S.Ingest(@WireBig[Off], Take)).ToBe(True);
+        Inc(Off, Take);
+      end;
+      Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    end;
+    Expect<Integer>(SS.MsgCount).ToBe(3);
+
+    // Split a 2-byte header prefix then feed a >512 KiB remainder so FCarry
+    // grows past the floor and stays warm immediately after the large frame.
+    C.SendBinary(@Big[0], Length(Big));
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // After a sustained run of small messages (past the hysteresis window),
+    // all three spike buffers must shrink well below the 512 KiB floor (FOut
+    // shrinks to nil on message 8 then holds only a tiny steady-state buffer).
+    for I := 1 to 16 do
+    begin
+      C.SendBinary(@Small[0], Length(Small));
+      WireSmall := QueuedBytes(C);
+      C.OutConsume(C.OutPending);
+      Expect<Boolean>(S.Ingest(@WireSmall[0], Length(WireSmall))).ToBe(True);
+    end;
+    Expect<Boolean>(C.OutCapacity <= 4096).ToBe(True);
+    Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
 procedure TProtoStreaming.SetupTests;
 begin
   Test('fragmented send with interleaved ping', TestFragmentedSendWithPingInterleave);
   Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
   Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
+  Test('buffer shrink hysteresis keeps >512 KiB streams warm and frees spikes', TestBufferShrinkHysteresis);
 end;
 
 begin
