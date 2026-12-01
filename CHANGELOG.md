@@ -2,6 +2,23 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.8.0] - 2026-12-01
+
+### Documentation
+
+- update architecture, benchmarks, deployment, and ADRs for 0.8.0 (#125)
+
+### New Features
+
+- Happy Eyeballs v2, custom headers/subprotocols, TlsOptions, fragments, Linux SIGPIPE shield (#124)
+- PeerAddress, Ping, subprotocol/101 headers, streaming fragments, ReloadTls (#123)
+- ID-safe Post, coalesced Wake, PendingOutput, O(1) ConnMap (#121)
+
+### Performance
+
+- macOS #108/gather/pipeline, IOCP pools/GQCSEx/#99, epoll #101/#48/#47 (#122)
+- fast UTF-8/masking, buffer shrink, idle sweeper, WS.Shared.inc (#119)
+
 ## [0.7.0] - 2026-11-27
 
 ### Bug Fixes
