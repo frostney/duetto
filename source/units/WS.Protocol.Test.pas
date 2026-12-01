@@ -1748,17 +1748,20 @@ end;
 procedure TProtoStreaming.TestNoSilentSendDrops;
 var
   C, S: TWSProtocol;
-  SS: TSink;
-  P1, P2, Oversize: TBytes;
+  CS, SS: TSink;
+  P1, P2, MaxCtrl, Oversize: TBytes;
   RaisedText, RaisedBin, RaisedPing, RaisedPong: Boolean;
 begin
+  CS := TSink.Create;
   SS := TSink.Create;
-  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  C := Hook(TWSProtocol.Create(wsrClient, NoDeflate), CS);
   S := NewServer(SS);
   try
     P1 := Bytes('a');
     P2 := Bytes('b');
-    SetLength(Oversize, 126);
+    SetLength(MaxCtrl, WS_MAX_CONTROL_PAYLOAD);
+    FillChar(MaxCtrl[0], Length(MaxCtrl), $50);
+    SetLength(Oversize, WS_MAX_CONTROL_PAYLOAD + 1);
     FillChar(Oversize[0], Length(Oversize), $58);
 
     Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
@@ -1788,6 +1791,20 @@ begin
     Expect<Boolean>(S.Failed).ToBe(False);
     Expect<Integer>(SS.MsgCount).ToBe(1);
     Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('ab'))).ToBe(True);
+
+    // Exactly 125-byte control frames sit on RFC 6455's inclusive boundary:
+    // both explicit SendPing/SendPong and the server's auto-pong must accept them.
+    C.SendPing(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Boolean>(C.Failed).ToBe(False);
+    Expect<Integer>(SS.Pings).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastPing, MaxCtrl)).ToBe(True);
+    Expect<Integer>(CS.Pongs).ToBe(1);
+    C.SendPong(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.Pongs).ToBe(1);
 
     // Control frames over RFC 6455's 125-byte cap must fail loudly too.
     RaisedPing := False;
@@ -1839,7 +1856,7 @@ begin
     end;
     Expect<Boolean>(RaisedPong).ToBe(True);
   finally
-    C.Free; S.Free; SS.Free;
+    C.Free; S.Free; CS.Free; SS.Free;
   end;
 end;
 

@@ -513,7 +513,7 @@ end;
 
 procedure TWSProtocol.QueueClose(ACode: Word; const AReason: string);
 var
-  Buf: array[0..124] of Byte;
+  Buf: array[0..WS_MAX_CONTROL_PAYLOAD - 1] of Byte;
   N: NativeInt;
 begin
   if FCloseSent then Exit;
@@ -529,7 +529,7 @@ begin
     Buf[0] := ACode shr 8;
     Buf[1] := ACode and $FF;
     N := Length(AReason);
-    if N > 123 then N := 123;
+    if N > WS_MAX_CONTROL_PAYLOAD - 2 then N := WS_MAX_CONTROL_PAYLOAD - 2;
     if N > 0 then Move(AReason[1], Buf[2], N);
     SendFrame(WS_OP_CLOSE, False, @Buf[0], N + 2);
   end;
