@@ -314,7 +314,7 @@ begin
       if Pkcs12Opt.Present then
       begin
         FpSignal(SIGHUP, @HandleSighup);
-        while True do
+        while not Srv.Stopped do
         begin
           Srv.Run(250);
           if InterLockedExchange(ReloadRequested, 0) <> 0 then
@@ -328,6 +328,11 @@ begin
                 WriteLn(ErrOutput, 'wsecho: TLS reload failed: ', E.Message);
             end;
         end;
+        // wsecho never calls Srv.Stop itself, so reaching Srv.Stopped means
+        // the listener failed (for example after a failed TLS reload rollback);
+        // exit non-zero so a supervisor restarts it.
+        if Srv.Stopped then
+          ExitCode := 1;
       end
       else
       {$endif}

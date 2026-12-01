@@ -41,7 +41,7 @@ run_client_suite() {
   mkdir -p "$REPORT_DIR"
 
   echo "=== autobahn fuzzingserver vs build/wsautobahn ==="
-  CONTAINER=$(docker run -d --rm \
+  CONTAINER=$(docker run -d --rm -e PYTHONUNBUFFERED=1 \
     -v "$CONFIG_DIR:/config:ro" -v "$REPORT_DIR:/reports" \
     -p 9001:9001 "$IMAGE" \
     wstest -m fuzzingserver -s /config/fuzzingserver.json)
@@ -74,13 +74,29 @@ run_server_suite() {
   ECHO_PID=$!
   "$ROOT/build/wsecho" --port=9003 --quiet --no-deflate &
   ECHO_NODEFLATE_PID=$!
-  trap 'kill "$ECHO_PID" "$ECHO_NODEFLATE_PID" 2>/dev/null || true' EXIT
+  CNAME=""
+  trap 'if [ -n "$CNAME" ]; then docker rm -f "$CNAME" >/dev/null 2>&1 || true; fi; kill "$ECHO_PID" "$ECHO_NODEFLATE_PID" 2>/dev/null || true' EXIT
   wait_for_port 9002
   wait_for_port 9003
 
-  docker run --rm --network=host \
+  # Unbuffered stdout + container inspection on non-zero exit so a SIGKILL /
+  # OOMKill (duetto#98) reports the exact failing case and container status
+  # instead of truncating behind Python's block-buffered stdout.
+  CNAME="duetto-autobahn-server-$$"
+  RC=0
+  docker run --name "$CNAME" --network=host -e PYTHONUNBUFFERED=1 \
     -v "$CONFIG_DIR:/config:ro" -v "$REPORT_DIR:/reports" \
-    "$IMAGE" wstest -m fuzzingclient -s /config/fuzzingclient.json
+    "$IMAGE" wstest -m fuzzingclient -s /config/fuzzingclient.json || RC=$?
+  if [ "$RC" -ne 0 ]; then
+    echo "=== autobahn fuzzingclient exited $RC (duetto#98 diagnostics) ===" >&2
+    docker inspect "$CNAME" --format 'ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' >&2 || true
+    ps -p "$ECHO_PID","$ECHO_NODEFLATE_PID" -o pid,rss,vsz,stat,args >&2 || true
+  fi
+  docker rm -f "$CNAME" >/dev/null 2>&1 || true
+  CNAME=""
+  if [ "$RC" -ne 0 ]; then
+    exit "$RC"
+  fi
 
   kill "$ECHO_PID" "$ECHO_NODEFLATE_PID" 2>/dev/null || true
   trap - EXIT

@@ -151,8 +151,11 @@ safe shape:
 ```
 
 - `--bind` takes one IPv4 or IPv6 literal (`127.0.0.1`, `::1`, no
-  brackets) and listens only there; without it `wsecho` listens on every
-  interface. Hostnames are refused, never resolved.
+  brackets) and listens only there; hostnames are refused, never resolved.
+  Without `--bind` (empty bind address `''`), macOS (`Network.framework`)
+  listens dual-stack while Linux (`epoll`) and Windows (`IOCP`) bind IPv4
+  only (`0.0.0.0`). On Linux, binding `::` sets `IPV6_V6ONLY=1` (matching
+  Windows IOCP), so IPv4 clients cannot reach a `::` listener on Linux.
 - `--pkcs12-pass-file` reads the passphrase from a file, minus one
   trailing newline, so a file written by `echo` works. Create it
   readable by the service user only from the start:
@@ -180,8 +183,9 @@ safe shape:
 
 ### Live certificate rotation (`ReloadTls` / `SIGHUP`)
 
-`TWSServer.ReloadTls(ATls)` rotates the TLS identity on a running `wss://`
-listener from any thread without dropping active connections (duetto#82):
+`TWSServer.ReloadTls(const APkcs12Path, APassphrase: string)` rotates the
+TLS identity on a running `wss://` listener from any thread without
+dropping active connections (duetto#82):
 
 - **Validation before swap.** The new PKCS#12 bundle and passphrase are
   loaded and validated first. If loading fails (bad passphrase, corrupt or

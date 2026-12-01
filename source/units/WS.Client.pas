@@ -259,17 +259,13 @@ type
     // Timeouts, in milliseconds, read by the next Connect or Close. Every
     // bound runs on WSMonotonicMs, so a wall-clock step cannot move it.
     //
-    // ConnectTimeoutMs (default 10 s) bounds the TCP connect, shared by
-    // every address a name resolves to. They are tried one after another
-    // in the resolver's order (there is no RFC 6555 racing), each with an
-    // equal share of what is left of the budget, so an IPv6 address that
-    // drops SYNs leaves the IPv4 one after it time to connect. A refused
-    // address normally fails at once, but Windows retries SYNs against a
-    // refusal for about two seconds: where localhost lists ::1 first and
-    // the server listens on IPv4 only, that delay comes first. Name
-    // resolution itself is not bounded. <= 0 waits as
-    // long as the OS keeps trying (minutes on Linux against a host that
-    // drops SYNs).
+    // ConnectTimeoutMs (default 10 s) bounds the TCP connect, shared across
+    // every address a name resolves to. Addresses are interleaved by family
+    // (IPv6/IPv4) and raced with RFC 8305 Happy Eyeballs v2 (250 ms stagger,
+    // shortened when the remaining budget is tighter); the first connected
+    // socket wins and the rest are closed. Name resolution itself is not
+    // bounded. <= 0 waits as long as the OS keeps trying (minutes on Linux
+    // against a host that drops SYNs).
     //
     // HandshakeTimeoutMs (default 10 s) starts once TCP is connected and
     // bounds the wait for the 101 (the upgrade request itself is a plain
@@ -371,12 +367,12 @@ type
 function C_sigtimedwait(ASet: PSigSet; AInfo: Pointer;
   ATimeout: PTimeSpec): cint; cdecl; external 'c' name 'sigtimedwait';
 
-// Per-thread SIGPIPE shield around OpenSSL socket BIO writes and
-// SSL_shutdown on Linux (#79): lwpt's client OpenSSL BIO writes without
-// MSG_NOSIGNAL, so a host with default SIGPIPE disposition would die on
-// a reset wss:// peer. Blocking SIGPIPE for the call and draining any
-// pending thread-directed SIGPIPE keeps the process alive without
-// mutating global signal handlers.
+// Per-thread SIGPIPE shield around OpenSSL socket BIO calls (SSL_connect,
+// SSL_read alert/renegotiation writes, SSL_write, and SSL_shutdown) on
+// Linux (#79): lwpt's client OpenSSL BIO writes without MSG_NOSIGNAL, so a
+// host with default SIGPIPE disposition would die on a reset wss:// peer.
+// Blocking SIGPIPE for the call and draining any pending thread-directed
+// SIGPIPE keeps the process alive without mutating global signal handlers.
 procedure EnterSigPipeGuard(out AGuard: TSigPipeGuard);
 var
   PipeSet: TSigSet;
@@ -437,6 +433,8 @@ begin
   if HandshakeIsReservedClientHeader(AName) then
     raise EWSClient.CreateFmt('reserved handshake header ''%s''; use the ' +
       'typed client options instead', [AName]);
+  if HandshakeHasHeaderName(FExtraHeaders, AName) then
+    raise EWSClient.CreateFmt('duplicate request header ''%s''', [AName]);
   if not HandshakeValidHeaderValue(AValue) then
     raise EWSClient.CreateFmt('invalid request header value for ''%s''', [AName]);
   FExtraHeaders := FExtraHeaders + AName + ': ' + AValue + #13#10;
@@ -520,15 +518,28 @@ end;
 // the callers' FOpen := False path handles it and nothing escapes a send,
 // a read or Close.
 function TWSClient.TlsRead(P: PByte; ALen: Integer): Integer;
+{$ifdef LINUX}
+var
+  SigGuard: TSigPipeGuard;
+{$endif}
 begin
+  {$ifdef LINUX}
+  EnterSigPipeGuard(SigGuard);
+  {$endif}
   try
-    Result := TransportSecurityRead(FTls, PWSByteSpan(P)^, ALen);
-  except
-    on E: ETransportSecurityError do
-    begin
-      FTlsError := E.Message;
-      Result := -1;
+    try
+      Result := TransportSecurityRead(FTls, PWSByteSpan(P)^, ALen);
+    except
+      on E: ETransportSecurityError do
+      begin
+        FTlsError := E.Message;
+        Result := -1;
+      end;
     end;
+  finally
+    {$ifdef LINUX}
+    LeaveSigPipeGuard(SigGuard);
+    {$endif}
   end;
 end;
 
@@ -669,6 +680,13 @@ end;
 
 function TWSClient.BuildTlsOptions: TTransportSecurityClientOptions;
 begin
+  if (FTlsOptions.CaFile <> '') and (Length(FTlsOptions.TrustAnchorsPem) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either CaFile or TrustAnchorsPem, not both');
+  if (FTlsOptions.ClientPkcs12Path <> '') and
+     (Length(FTlsOptions.ClientPkcs12) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either ClientPkcs12Path or ClientPkcs12, not both');
   Result := DefaultTransportSecurityClientOptions;
   if FTlsOptions.CaFile <> '' then
     Result.TrustAnchors := ReadFileBytes(FTlsOptions.CaFile)

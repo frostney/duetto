@@ -222,11 +222,11 @@ jobs:
       - name: lwpt test (co-located unit suites)
         run: lwpt test
 
-      # WSINTEROP_REQUIRE_TLS: the Linux legs carry the server's only
+      # WSINTEROP_REQUIRE_TLS: the Linux and macOS legs carry the server's
       # runtime TLS coverage; a missing OpenSSL must fail, not skip.
       - name: wsinterop (live-socket battery, own client vs own server)
         env:
-          WSINTEROP_REQUIRE_TLS: ${{ matrix.fpc-install == 'apt' && '1' || '' }}
+          WSINTEROP_REQUIRE_TLS: ${{ (matrix.fpc-install == 'apt' || matrix.fpc-install == 'brew') && '1' || '' }}
         run: ./build/wsinterop${{ matrix.exe }}
 
       # Cross-implementation net vs the python `websockets` reference,
@@ -285,10 +285,18 @@ jobs:
           lwpt build wsecho wsautobahn
 
       - name: Autobahn fuzzingclient vs wsecho (server under test)
+        timeout-minutes: 20
         run: ./tools/autobahn.sh server
 
       - name: Autobahn fuzzingserver vs wsautobahn (client under test)
+        timeout-minutes: 20
         run: ./tools/autobahn.sh client
+
+      - name: Autobahn failure diagnostics
+        if: failure() || cancelled()
+        run: |
+          free -h || true
+          sudo dmesg -T 2>/dev/null | grep -iE "oom|killed process" | tail -n 30 || true
 
       - name: Upload Autobahn reports
         if: always()
@@ -386,7 +394,7 @@ jobs:
           JSON
           "$HOME/Library/Python/2.7/bin/wstest" -m fuzzingclient -s "$RUNNER_TEMP/fuzzingclient-macos.json"
           kill "$PID_DEFLATE" "$PID_PLAIN" || true
-          python3 tools/autobahn-check.py reports-macos/index.json
+          python3 tools/autobahn-check.py --direction=server reports-macos/index.json
 
       - name: Upload macOS Autobahn reports
         if: always()
