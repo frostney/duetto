@@ -3185,16 +3185,20 @@ end;
 
 {$ifdef LINUX}
 type
+  // How TTlsCutRelay breaks the client's TLS stream once Cut becomes True:
+  //   tcmGarbage:          send non-TLS bytes
+  //   tcmReset:            hard TCP reset via SO_LINGER {1, 0}
+  //   tcmCorruptThenReset: corrupt application-data record, FIN, then RST
+  TTlsCutMode = (tcmGarbage, tcmReset, tcmCorruptThenReset);
+
   // Sits between a wss client and the TLS server, copying bytes both ways
-  // until Cut; then breaks the client's TLS stream, with bytes that are
-  // no TLS record or (ResetOnCut) a hard reset of its TCP connection.
+  // until Cut; then breaks the client's TLS stream according to Mode.
   TTlsCutRelay = class(TThread)
   public
     Listener: Tsocket;
     UpstreamPort: Word;
     Cut: Boolean;
-    ResetOnCut: Boolean;
-    CorruptThenReset: Boolean;
+    Mode: TTlsCutMode;
     procedure Execute; override;
   end;
 
@@ -3239,32 +3243,34 @@ begin
       if (PFD[0].revents <> 0) and not RelayCopy(Down, Up) then Exit;
       if (PFD[1].revents <> 0) and not RelayCopy(Up, Down) then Exit;
     end;
-    if CorruptThenReset then
-    begin
-      // Valid TLS application-data record header with 32 bytes of corrupt
-      // ciphertext so OpenSSL decrypts, fails the tag check, and tries to
-      // send a fatal alert inside SSL_read. First half-close with FIN so
-      // the client socket enters TCP_CLOSE_WAIT, then send RST: on Linux
-      // an RST in TCP_CLOSE_WAIT sets sk_err = EPIPE, so OpenSSL's very
-      // first alert write inside SSL_read raises SIGPIPE unless guarded.
-      Junk := #$17#$03#$03#$00#$20 + StringOfChar(#$AA, 32);
-      fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
-      fpShutdown(Down, SHUT_WR);
-      Sleep(30);
-      Hard.OnOff := 1;
-      Hard.Seconds := 0;
-      fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
-    end
-    else if ResetOnCut then
-    begin
-      Hard.OnOff := 1;
-      Hard.Seconds := 0;
-      fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
-    end
-    else
-    begin
-      Junk := 'this is no TLS record';
-      fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+    case Mode of
+      tcmCorruptThenReset:
+      begin
+        // Valid TLS application-data record header with 32 bytes of corrupt
+        // ciphertext so OpenSSL decrypts, fails the tag check, and tries to
+        // send a fatal alert inside SSL_read. First half-close with FIN so
+        // the client socket enters TCP_CLOSE_WAIT, then send RST: on Linux
+        // an RST in TCP_CLOSE_WAIT sets sk_err = EPIPE, so OpenSSL's very
+        // first alert write inside SSL_read raises SIGPIPE unless guarded.
+        Junk := #$17#$03#$03#$00#$20 + StringOfChar(#$AA, 32);
+        fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+        fpShutdown(Down, SHUT_WR);
+        Sleep(30);
+        Hard.OnOff := 1;
+        Hard.Seconds := 0;
+        fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
+      end;
+      tcmReset:
+      begin
+        Hard.OnOff := 1;
+        Hard.Seconds := 0;
+        fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
+      end;
+      tcmGarbage:
+      begin
+        Junk := 'this is no TLS record';
+        fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+      end;
     end;
   finally
     CloseSocket(Down);
@@ -3273,17 +3279,21 @@ begin
 end;
 
 // A wss session through the relay: one echo proves the path, then the
-// relay breaks the stream. Reading (garbage) or sending (reset) must end
-// the connection through the client's own contract — wrrClosed, Open
-// False — with no lwpt exception escaping ReadMessage, SendText or
-// Close. SIGPIPE survival under SIG_DFL is checked separately below (#79).
-procedure RunClientTlsFailureCase(ATlsPort: Word; AReset: Boolean;
-  const ALabel: string);
+// relay breaks the stream according to AMode. Reading (garbage or
+// corrupt+RST) or sending (reset) must end the connection through the
+// client's own contract — wrrClosed, Open False — with no lwpt exception
+// escaping ReadMessage, SendText or Close. When AUnderSigDfl is True,
+// SIGPIPE is temporarily restored to SIG_DFL to verify the per-thread
+// TlsRead SIGPIPE shield (#79).
+procedure RunClientTlsFailureCase(ATlsPort: Word; AMode: TTlsCutMode;
+  const ALabel: string; const ACaFile: string = '';
+  AUnderSigDfl: Boolean = False);
 var
   Relay: TTlsCutRelay;
   Listener: Tsocket;
   RelayPort: Word;
   Client: TWSClient;
+  CliTls: TWSClientTls;
   Escaped: string;
   Echoed: Boolean;
   Res: TWSReadResult;
@@ -3295,21 +3305,31 @@ begin
   Relay := TTlsCutRelay.Create(True);
   Relay.Listener := Listener;
   Relay.UpstreamPort := ATlsPort;
-  Relay.ResetOnCut := AReset;
+  Relay.Mode := AMode;
   Relay.Start;
   Client := TWSClient.Create;
   Escaped := '';
   Echoed := False;
   Res := wrrTimeout;
+  if AUnderSigDfl then
+    fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
   try
     try
+      if ACaFile <> '' then
+      begin
+        CliTls := WSClientDefaultTls;
+        CliTls.CaFile := ACaFile;
+        CliTls.TrustMode := wtmAnchorsOnly;
+        Client.TlsOptions := CliTls;
+      end;
       Client.Connect(Format('wss://127.0.0.1:%d/', [RelayPort]));
       Client.SendText(RobustPeerMessage);
       Echoed := Client.ReadMessage(IsText, Data, 5000) = wrrMessage;
       Relay.Cut := True;
-      if AReset then
-      begin
+      if AMode <> tcmGarbage then
         WaitFinished(Relay, RobustPeerEndMs); // the reset has gone out
+      if AMode = tcmReset then
+      begin
         Sends := 0;
         while Client.Open and (Sends < RobustSendAttempts) do
         begin
@@ -3328,75 +3348,14 @@ begin
       (not Client.Open), ALabel);
   finally
     Client.Free;
+    if AUnderSigDfl then
+      fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
   end;
   if not Relay.Finished then
   try
     CloseSocket(RawConnectEx(RelayPort, False));
   except
     // the relay accepted earlier
-  end;
-  Relay.Cut := True;
-  Relay.WaitFor;
-  Relay.Free;
-  CloseSocket(Listener);
-end;
-
-// SIGPIPE guard regression for TlsRead (#79): with SIGPIPE at SIG_DFL,
-// OpenSSL detects a corrupt TLS record inside SSL_read and writes a fatal
-// alert into a peer socket that has already been reset. Without the guard
-// around TlsRead, the kernel kills the process with SIGPIPE.
-procedure RunClientTlsReadSigPipeCase(ATlsPort: Word; const ACaFile: string);
-var
-  Relay: TTlsCutRelay;
-  Listener: Tsocket;
-  RelayPort: Word;
-  Client: TWSClient;
-  CliTls: TWSClientTls;
-  Escaped: string;
-  Echoed: Boolean;
-  Res: TWSReadResult;
-  IsText: Boolean;
-  Data: TBytes;
-begin
-  Listener := OpenLoopbackListener(RelayPort);
-  Relay := TTlsCutRelay.Create(True);
-  Relay.Listener := Listener;
-  Relay.UpstreamPort := ATlsPort;
-  Relay.CorruptThenReset := True;
-  Relay.Start;
-  Client := TWSClient.Create;
-  Escaped := '';
-  Echoed := False;
-  Res := wrrTimeout;
-  fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
-  try
-    try
-      CliTls := WSClientDefaultTls;
-      CliTls.CaFile := ACaFile;
-      CliTls.TrustMode := wtmAnchorsOnly;
-      Client.TlsOptions := CliTls;
-      Client.Connect(Format('wss://127.0.0.1:%d/', [RelayPort]));
-      Client.SendText(RobustPeerMessage);
-      Echoed := Client.ReadMessage(IsText, Data, 5000) = wrrMessage;
-      Relay.Cut := True;
-      WaitFinished(Relay, RobustPeerEndMs);
-      Res := Client.ReadMessage(IsText, Data, 5000);
-      Client.Close;
-    except
-      on E: Exception do Escaped := E.ClassName + ': ' + E.Message;
-    end;
-    if Escaped <> '' then WriteLn('       tls read sigpipe: ', Escaped);
-    Check(Echoed and (Escaped = '') and (Res = wrrClosed) and
-      (not Client.Open),
-      'tls: Linux wss:// survives alert write during TlsRead with SIGPIPE=SIG_DFL (#79)');
-  finally
-    Client.Free;
-    fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
-  end;
-  if not Relay.Finished then
-  try
-    CloseSocket(RawConnectEx(RelayPort, False));
-  except
   end;
   Relay.Cut := True;
   Relay.WaitFor;
@@ -4692,10 +4651,10 @@ begin
       // stream that breaks mid-session ends the connection through
       // wrrClosed and Open, never through an lwpt exception.
       StressPhase := 'tls section: client TLS failure mid-stream';
-      RunClientTlsFailureCase(TlsPort, False,
+      RunClientTlsFailureCase(TlsPort, tcmGarbage,
         'tls: a broken TLS record mid-stream ends the client connection ' +
         '(wrrClosed, Open False), nothing escapes ReadMessage or Close');
-      RunClientTlsFailureCase(TlsPort, True,
+      RunClientTlsFailureCase(TlsPort, tcmReset,
         'tls: a reset under a wss send ends the client connection ' +
         '(wrrClosed, Open False), nothing escapes SendText or Close');
 
@@ -5004,7 +4963,9 @@ begin
       // SIGPIPE guard regression (#79, read path): corrupt record + RST so
       // OpenSSL writes a fatal alert inside SSL_read with SIGPIPE=SIG_DFL.
       StressPhase := 'tls section: SIGPIPE read guard (#79)';
-      RunClientTlsReadSigPipeCase(TlsPort, TlsDir + 'ca.crt');
+      RunClientTlsFailureCase(TlsPort, tcmCorruptThenReset,
+        'tls: Linux wss:// survives alert write during TlsRead with SIGPIPE=SIG_DFL (#79)',
+        TlsDir + 'ca.crt', True);
 
       // SIGPIPE guard regression (#79, write path): restore SIG_DFL temporarily and
       // write into a peer whose server was torn down; process must survive
