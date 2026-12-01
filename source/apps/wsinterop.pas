@@ -5875,12 +5875,21 @@ begin
   try
     Cli_ := TWSClient.Create;
     try
+      Cli_.BufferTrimIdleMs := 200;
       Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]));
       SetLength(Big, 600 * 1024);
       FillChar(Big[0], Length(Big), $5A);
       Cli_.SendBinary(@Big[0], Length(Big));
       Check(Cli_.ReadMessage(IsText, Reply) and (Length(Reply) = Length(Big)),
         'idle-trim: 600 KiB echo round-trip succeeded');
+      // A zero-timeout poll right after a spike is not idle: client buffers
+      // must stay warm so polling clients keep large-message performance.
+      Check((Cli_.ReadMessage(IsText, Reply, 0) = wrrTimeout) and
+        Cli_.Proto.HasOversizeBuffers and
+        (Cli_.Proto.MsgCapacity > 512 * 1024) and
+        (Cli_.Proto.OutCapacity > 512 * 1024),
+        Format('idle-trim: client 0 ms poll keeps >512 KiB buffers warm (msg=%d, out=%d)',
+          [Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity]));
       // Immediately after the spike, server's FMsg must still be warm (>512 KiB).
       TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapBefore);
       Waited := 0;
@@ -5893,10 +5902,15 @@ begin
         Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
           [Host.CapBefore]));
       // After >2x BufferTrimIdleMs of silence (and client ReadMessage timeout),
-      // server's idle trim clock must release all >512 KiB buffers even with
-      // PingIntervalMs=0 and IdleTimeoutMs=0.
+      // both client and server idle trim clocks must release all >512 KiB
+      // buffers even with PingIntervalMs=0 and IdleTimeoutMs=0.
       Check(Cli_.ReadMessage(IsText, Reply, 550) = wrrTimeout,
         'idle-trim: client ReadMessage timed out during quiet window');
+      Check((not Cli_.Proto.HasOversizeBuffers) and
+        (Cli_.Proto.MsgCapacity = 0) and (Cli_.Proto.OutCapacity = 0),
+        Format('idle-trim: client released idle >512 KiB buffers after quiet window (msg=%d, out=%d, oversize=%s)',
+          [Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity,
+           BoolToStr(Cli_.Proto.HasOversizeBuffers, True)]));
       TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapAfter);
       Waited := 0;
       while (not Host.CheckedAfter) and (Waited < 2000) do

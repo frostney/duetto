@@ -113,6 +113,8 @@ type
     FConnectTimeoutMs: Integer;
     FHandshakeTimeoutMs: Integer;
     FCloseTimeoutMs: Integer;
+    FBufferTrimIdleMs: Integer;
+    FLastActivityMs: QWord;
     FTlsError: string; // the last TLS failure, for Connect's message
     FOrigin: string;
     FExtraHeaders: string;
@@ -133,6 +135,8 @@ type
     function TlsRead(P: PByte; ALen: Integer): Integer;
     function TlsWrite(P: PByte; ALen: Integer): Integer;
     procedure FlushOut;
+    procedure NoteOversizeActivity; inline;
+    procedure MaybeTrimIdleBuffers;
     function PumpOnce: Boolean;
     function WaitReadable(ATimeoutMs: Integer): Boolean;
     procedure PopMessage(out AText: Boolean; out AData: TBytes); inline;
@@ -293,8 +297,17 @@ type
       write FHandshakeTimeoutMs;
     property CloseTimeoutMs: Integer read FCloseTimeoutMs
       write FCloseTimeoutMs;
+    // Quiet window, in milliseconds, before ReadMessage(..., ATimeoutMs)
+    // releases oversized (>512 KiB) idle protocol buffers on timeout.
+    // Default 5000 ms (matches TWSServer.BufferTrimIdleMs); <= 0 disables
+    // idle trimming. Polling with ATimeoutMs <= 0 keeps buffers warm
+    // between messages until this window has elapsed without send or
+    // receive activity.
+    property BufferTrimIdleMs: Integer read FBufferTrimIdleMs
+      write FBufferTrimIdleMs;
 
     property Open: Boolean read FOpen;
+    property Proto: TWSProtocol read FProto;
     property Deflate: TWSDeflateParams read FDeflate;
     property Origin: string read FOrigin write SetOrigin;
     property SelectedProtocol: string read FSelectedProtocol;
@@ -399,6 +412,7 @@ begin
   FConnectTimeoutMs := WSDefaultConnectTimeoutMs;
   FHandshakeTimeoutMs := WSDefaultHandshakeTimeoutMs;
   FCloseTimeoutMs := WSDefaultCloseTimeoutMs;
+  FBufferTrimIdleMs := 5000;
   SetLength(FRecvBuf, 64 * 1024);
 end;
 
@@ -496,6 +510,7 @@ begin
   FDeflate := Default(TWSDeflateParams);
   FSelectedProtocol := '';
   FTlsError := '';
+  FLastActivityMs := 0;
   FOpen := False;
 end;
 
@@ -584,6 +599,35 @@ begin
       Exit;
     end;
     FProto.OutConsume(W);
+    NoteOversizeActivity;
+  end;
+end;
+
+procedure TWSClient.NoteOversizeActivity;
+begin
+  if (FProto <> nil) and (FBufferTrimIdleMs > 0) and
+     FProto.HasOversizeBuffers then
+    FLastActivityMs := WSMonotonicMs;
+end;
+
+procedure TWSClient.MaybeTrimIdleBuffers;
+var
+  Now_: QWord;
+begin
+  if (FProto = nil) or (FBufferTrimIdleMs <= 0) or
+     (not FProto.HasOversizeBuffers) then
+    Exit;
+  Now_ := WSMonotonicMs;
+  if FLastActivityMs = 0 then
+  begin
+    FLastActivityMs := Now_;
+    Exit;
+  end;
+  if (Now_ - FLastActivityMs) >= QWord(FBufferTrimIdleMs) then
+  begin
+    FProto.TrimBuffers;
+    if not FProto.HasOversizeBuffers then
+      FLastActivityMs := 0;
   end;
 end;
 
@@ -810,6 +854,7 @@ begin
     Exit;
   end;
   Result := FProto.Ingest(@FRecvBuf[0], Got);
+  NoteOversizeActivity;
   FlushOut; // pongs / close echoes leave immediately
   if not Result then FOpen := False;
   if FProto.CloseDone then FOpen := False;
@@ -893,7 +938,7 @@ begin
       Exit(wrrMessage);
     end;
     if not FOpen then Exit(wrrClosed);
-    if FProto <> nil then FProto.TrimBuffers;
+    MaybeTrimIdleBuffers;
     Exit(wrrTimeout);
   end;
 
@@ -914,7 +959,7 @@ begin
     if not FOpen then Exit(wrrClosed);
     Remaining := Int64(Deadline) - Int64(WSMonotonicMs);
   end;
-  if FProto <> nil then FProto.TrimBuffers;
+  MaybeTrimIdleBuffers;
   Result := wrrTimeout;
 end;
 
