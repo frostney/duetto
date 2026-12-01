@@ -21,7 +21,7 @@ unit WS.Transport.NetworkFramework;
 // queue, after which no callback can fire. Server TLS arrives natively:
 // sec_protocol_options + a SecIdentity imported from PKCS#12.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

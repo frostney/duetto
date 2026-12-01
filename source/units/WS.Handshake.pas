@@ -4,7 +4,7 @@ unit WS.Handshake;
 // permessage-deflate offer/response negotiation. Pure string work —
 // transports feed it raw header blocks.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

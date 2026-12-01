@@ -3,7 +3,7 @@
 ## Hard Constraints
 
 - **FreePascal only.** FPC 3.2.2, Delphi mode, flags centralised in
-  `source/units/Shared.inc`. Do not introduce another compiled language or
+  `source/units/WS.Shared.inc`. Do not introduce another compiled language or
   repeat compiler directives per unit.
 - **lwpt is the only toolchain entry point** — install, build, test, format
   all go through it. Do not add another build system (no Make/CMake for

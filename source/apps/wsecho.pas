@@ -47,7 +47,7 @@ program wsecho;
 // listener-tuning decision an echo/conformance target has no opinion
 // about; wsinterop is where the extremes are exercised.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   {$ifdef UNIX} cthreads, {$endif}

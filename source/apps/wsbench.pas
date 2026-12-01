@@ -21,7 +21,7 @@ program wsbench;
 // (`lwpt build --mode release`): a dev build keeps range and overflow
 // checks on, and the banner says which one is running.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   {$ifdef LINUX} Linux, {$endif}
@@ -104,6 +104,13 @@ begin
   Result := ASize / (1024.0 * 1024 * 1024) * Reps / ((Now64 - T) / MicrosPerSec);
 end;
 
+{$ifdef CPUAARCH64}
+procedure UnmaskAArch64Proc(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
+begin
+  UnmaskAArch64(P, ALen, ARotKey);
+end;
+{$endif}
+
 procedure BenchMasking;
 const
   SIZE = 16 * 1024 * 1024;
@@ -118,11 +125,13 @@ begin
     [SIZE div (1024 * 1024), MaskSecs]));
 
   UnmaskNaive(PByte(Buf), SIZE, BenchMaskKey); // warm
-  WriteLn(Format('naive   : %8.2f GB/s', [TimeMask(UnmaskNaive, PByte(Buf), SIZE)]));
-  WriteLn(Format('uint64  : %8.2f GB/s', [TimeMask(UnmaskU64, PByte(Buf), SIZE)]));
-  // UnmaskSSE2 only exists where WS.Frame compiles it (x86_64 Linux).
-  {$if defined(CPUX86_64) and defined(LINUX)}
-  WriteLn(Format('sse2    : %8.2f GB/s', [TimeMask(UnmaskSSE2, PByte(Buf), SIZE)]));
+  WriteLn(Format('naive   : %8.2f GiB/s', [TimeMask(UnmaskNaive, PByte(Buf), SIZE)]));
+  WriteLn(Format('uint64  : %8.2f GiB/s', [TimeMask(UnmaskU64, PByte(Buf), SIZE)]));
+  {$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
+  WriteLn(Format('sse2    : %8.2f GiB/s', [TimeMask(UnmaskSSE2, PByte(Buf), SIZE)]));
+  {$endif}
+  {$ifdef CPUAARCH64}
+  WriteLn(Format('aarch64 : %8.2f GiB/s', [TimeMask(UnmaskAArch64Proc, PByte(Buf), SIZE)]));
   {$endif}
 
   // keep the work observable

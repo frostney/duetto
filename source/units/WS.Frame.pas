@@ -11,7 +11,7 @@ unit WS.Frame;
 //   - Length encodings must be minimal (126-form requires >= 126,
 //     127-form requires >= 65536, top bit of 64-bit length must be 0).
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 {$ifdef CPUX86_64}{$asmmode intel}{$endif}
 
 interface
@@ -66,8 +66,8 @@ procedure ApplyMaskCopy(ASrc, ADst: PByte; ALen: PtrUInt; AKey: UInt32;
 
 // Non-overlapping copy for payload bytes. The RTL's Move runs 3-4x
 // slower than libc memcpy from 1 KiB up (wsbench "payload copy"), so on
-// Unix this is memcpy; elsewhere it stays Move. Overlapping ranges must
-// use Move.
+// Unix and Windows this calls memcpy; elsewhere it stays Move.
+// Overlapping ranges must use Move.
 procedure MovePayload(ASrc, ADst: PByte; ALen: PtrUInt);
 
 // Individual implementations, exported so the tests can assert
@@ -75,9 +75,13 @@ procedure MovePayload(ASrc, ADst: PByte; ALen: PtrUInt);
 procedure UnmaskNaive(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
 procedure UnmaskU64(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
 procedure UnmaskCopyU64(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32);
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
 procedure UnmaskSSE2(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
 procedure UnmaskCopySSE2(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32);
+{$endif}
+{$ifdef CPUAARCH64}
+procedure UnmaskAArch64(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
+procedure UnmaskCopyAArch64(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32);
 {$endif}
 
 implementation
@@ -219,11 +223,15 @@ end;
 function C_memcpy(ADst, ASrc: Pointer; ALen: PtrUInt): Pointer; cdecl;
   external 'c' name 'memcpy';
 {$endif}
+{$ifdef WINDOWS}
+function C_memcpy(ADst, ASrc: Pointer; ALen: PtrUInt): Pointer; cdecl;
+  external 'msvcrt.dll' name 'memcpy';
+{$endif}
 
 procedure MovePayload(ASrc, ADst: PByte; ALen: PtrUInt);
 begin
   if ALen = 0 then Exit; // memcpy with a nil pointer is undefined even at 0
-{$ifdef UNIX}
+{$if defined(UNIX) or defined(WINDOWS)}
   C_memcpy(ADst, ASrc, ALen);
 {$else}
   Move(ASrc^, ADst^, ALen);
@@ -324,9 +332,9 @@ begin
   end;
 end;
 
-{$if defined(CPUX86_64) and defined(LINUX)}
-// SysV AMD64: Src=RDI, Dst=RSI, Len=RDX, RotKey=ECX. The copying twin of
-// UnmaskSSE2, same 64-byte main loop.
+{$if defined(CPUX86_64) and defined(UNIX)}
+// SysV AMD64 (Linux + macOS x86_64): Src=RDI, Dst=RSI, Len=RDX, RotKey=ECX.
+// The copying twin of UnmaskSSE2, same 64-byte main loop.
 procedure UnmaskCopySSE2(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
 asm
   movd    xmm0, ecx
@@ -376,7 +384,7 @@ asm
 @Done:
 end;
 
-// SysV AMD64: P=RDI, Len=RSI, RotKey=EDX. 64 bytes per main iteration.
+// SysV AMD64 (Linux + macOS x86_64): P=RDI, Len=RSI, RotKey=EDX. 64 B/iter.
 procedure UnmaskSSE2(P: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
 asm
   movd    xmm0, edx
@@ -422,6 +430,226 @@ asm
 end;
 {$endif}
 
+{$if defined(CPUX86_64) and defined(WINDOWS)}
+// Win64 ABI: Src=RCX, Dst=RDX, Len=R8, RotKey=R9D; xmm0..xmm5 are volatile.
+procedure UnmaskCopySSE2(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
+asm
+  movd    xmm0, r9d
+  pshufd  xmm0, xmm0, 0
+@Loop64:
+  cmp     r8, 64
+  jb      @Loop16
+  movdqu  xmm1, [rcx]
+  movdqu  xmm2, [rcx + 16]
+  movdqu  xmm3, [rcx + 32]
+  movdqu  xmm4, [rcx + 48]
+  pxor    xmm1, xmm0
+  pxor    xmm2, xmm0
+  pxor    xmm3, xmm0
+  pxor    xmm4, xmm0
+  movdqu  [rdx], xmm1
+  movdqu  [rdx + 16], xmm2
+  movdqu  [rdx + 32], xmm3
+  movdqu  [rdx + 48], xmm4
+  add     rcx, 64
+  add     rdx, 64
+  sub     r8, 64
+  jmp     @Loop64
+@Loop16:
+  cmp     r8, 16
+  jb      @Tail
+  movdqu  xmm1, [rcx]
+  pxor    xmm1, xmm0
+  movdqu  [rdx], xmm1
+  add     rcx, 16
+  add     rdx, 16
+  sub     r8, 16
+  jmp     @Loop16
+@Tail:
+  test    r8, r8
+  jz      @Done
+  movd    eax, xmm0
+@TailLoop:
+  mov     r9b, byte ptr [rcx]
+  xor     r9b, al
+  mov     byte ptr [rdx], r9b
+  ror     eax, 8
+  inc     rcx
+  inc     rdx
+  dec     r8
+  jnz     @TailLoop
+@Done:
+end;
+
+// Win64 ABI: P=RCX, Len=RDX, RotKey=R8D; xmm0..xmm5 are volatile.
+procedure UnmaskSSE2(P: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
+asm
+  movd    xmm0, r8d
+  pshufd  xmm0, xmm0, 0
+@Loop64:
+  cmp     rdx, 64
+  jb      @Loop16
+  movdqu  xmm1, [rcx]
+  movdqu  xmm2, [rcx + 16]
+  movdqu  xmm3, [rcx + 32]
+  movdqu  xmm4, [rcx + 48]
+  pxor    xmm1, xmm0
+  pxor    xmm2, xmm0
+  pxor    xmm3, xmm0
+  pxor    xmm4, xmm0
+  movdqu  [rcx], xmm1
+  movdqu  [rcx + 16], xmm2
+  movdqu  [rcx + 32], xmm3
+  movdqu  [rcx + 48], xmm4
+  add     rcx, 64
+  sub     rdx, 64
+  jmp     @Loop64
+@Loop16:
+  cmp     rdx, 16
+  jb      @Tail
+  movdqu  xmm1, [rcx]
+  pxor    xmm1, xmm0
+  movdqu  [rcx], xmm1
+  add     rcx, 16
+  sub     rdx, 16
+  jmp     @Loop16
+@Tail:
+  test    rdx, rdx
+  jz      @Done
+  movd    eax, xmm0
+@TailLoop:
+  xor     byte ptr [rcx], al
+  ror     eax, 8
+  inc     rcx
+  dec     rdx
+  jnz     @TailLoop
+@Done:
+end;
+{$endif}
+
+{$ifdef CPUAARCH64}
+// AAPCS64 (macOS Apple Silicon + Linux ARM64): P=x0, Len=x1, RotKey=w2.
+// Paired 128-bit ldp/stp across caller-saved x4..x12, 64 bytes/iter.
+procedure UnmaskAArch64(P: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
+asm
+  mov     w3, w2
+  orr     x3, x3, x3, lsl #32
+.LA64In64:
+  cmp     x1, #64
+  b.lo    .LA64In16
+  ldp     x4, x5, [x0]
+  ldp     x6, x7, [x0, #16]
+  ldp     x9, x10, [x0, #32]
+  ldp     x11, x12, [x0, #48]
+  eor     x4, x4, x3
+  eor     x5, x5, x3
+  eor     x6, x6, x3
+  eor     x7, x7, x3
+  eor     x9, x9, x3
+  eor     x10, x10, x3
+  eor     x11, x11, x3
+  eor     x12, x12, x3
+  stp     x4, x5, [x0]
+  stp     x6, x7, [x0, #16]
+  stp     x9, x10, [x0, #32]
+  stp     x11, x12, [x0, #48]
+  add     x0, x0, #64
+  sub     x1, x1, #64
+  b       .LA64In64
+.LA64In16:
+  cmp     x1, #16
+  b.lo    .LA64In8
+  ldp     x4, x5, [x0]
+  eor     x4, x4, x3
+  eor     x5, x5, x3
+  stp     x4, x5, [x0]
+  add     x0, x0, #16
+  sub     x1, x1, #16
+  b       .LA64In16
+.LA64In8:
+  cmp     x1, #8
+  b.lo    .LA64InTail
+  ldr     x4, [x0]
+  eor     x4, x4, x3
+  str     x4, [x0]
+  add     x0, x0, #8
+  sub     x1, x1, #8
+.LA64InTail:
+  cbz     x1, .LA64InDone
+.LA64InTailLoop:
+  ldrb    w4, [x0]
+  eor     w4, w4, w2
+  strb    w4, [x0]
+  add     x0, x0, #1
+  ror     w2, w2, #8
+  subs    x1, x1, #1
+  b.ne    .LA64InTailLoop
+.LA64InDone:
+end;
+
+// AAPCS64: Src=x0, Dst=x1, Len=x2, RotKey=w3. Paired ldp/stp, 64 bytes/iter.
+procedure UnmaskCopyAArch64(ASrc, ADst: PByte; ALen: PtrUInt; ARotKey: UInt32); assembler; nostackframe;
+asm
+  mov     w4, w3
+  orr     x4, x4, x4, lsl #32
+.LA64Cp64:
+  cmp     x2, #64
+  b.lo    .LA64Cp16
+  ldp     x5, x6, [x0]
+  ldp     x7, x9, [x0, #16]
+  ldp     x10, x11, [x0, #32]
+  ldp     x12, x13, [x0, #48]
+  eor     x5, x5, x4
+  eor     x6, x6, x4
+  eor     x7, x7, x4
+  eor     x9, x9, x4
+  eor     x10, x10, x4
+  eor     x11, x11, x4
+  eor     x12, x12, x4
+  eor     x13, x13, x4
+  stp     x5, x6, [x1]
+  stp     x7, x9, [x1, #16]
+  stp     x10, x11, [x1, #32]
+  stp     x12, x13, [x1, #48]
+  add     x0, x0, #64
+  add     x1, x1, #64
+  sub     x2, x2, #64
+  b       .LA64Cp64
+.LA64Cp16:
+  cmp     x2, #16
+  b.lo    .LA64Cp8
+  ldp     x5, x6, [x0]
+  eor     x5, x5, x4
+  eor     x6, x6, x4
+  stp     x5, x6, [x1]
+  add     x0, x0, #16
+  add     x1, x1, #16
+  sub     x2, x2, #16
+  b       .LA64Cp16
+.LA64Cp8:
+  cmp     x2, #8
+  b.lo    .LA64CpTail
+  ldr     x5, [x0]
+  eor     x5, x5, x4
+  str     x5, [x1]
+  add     x0, x0, #8
+  add     x1, x1, #8
+  sub     x2, x2, #8
+.LA64CpTail:
+  cbz     x2, .LA64CpDone
+.LA64CpTailLoop:
+  ldrb    w5, [x0]
+  eor     w5, w5, w3
+  strb    w5, [x1]
+  add     x0, x0, #1
+  add     x1, x1, #1
+  ror     w3, w3, #8
+  subs    x2, x2, #1
+  b.ne    .LA64CpTailLoop
+.LA64CpDone:
+end;
+{$endif}
+
 procedure ApplyMask(P: PByte; ALen: PtrUInt; AKey: UInt32; AKeyOffset: PtrUInt);
 var
   RotKey: UInt32;
@@ -434,9 +662,14 @@ begin
     RotKey := AKey
   else
     RotKey := (AKey shr Shift) or (AKey shl (32 - Shift));
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
   if ALen >= 16 then
     UnmaskSSE2(P, ALen, RotKey)
+  else
+{$endif}
+{$ifdef CPUAARCH64}
+  if ALen >= 16 then
+    UnmaskAArch64(P, ALen, RotKey)
   else
 {$endif}
     UnmaskU64(P, ALen, RotKey);
@@ -454,9 +687,14 @@ begin
     RotKey := AKey
   else
     RotKey := (AKey shr Shift) or (AKey shl (32 - Shift));
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
   if ALen >= 16 then
     UnmaskCopySSE2(ASrc, ADst, ALen, RotKey)
+  else
+{$endif}
+{$ifdef CPUAARCH64}
+  if ALen >= 16 then
+    UnmaskCopyAArch64(ASrc, ADst, ALen, RotKey)
   else
 {$endif}
     UnmaskCopyU64(ASrc, ADst, ALen, RotKey);

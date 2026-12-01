@@ -10,7 +10,7 @@ unit WS.Deflate;
 // as they arrive off the wire, output accumulates in an internal buffer
 // with a hard cap — that cap is the compression-bomb guard.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -25,14 +25,21 @@ type
     FStrm: z_stream;
     FNoTakeover: Boolean;
     FLive: Boolean;
+    FBuf: TBytes;
   public
     constructor Create(AWindowBits: Integer; ANoTakeover: Boolean;
       ALevel: Integer = 6);
     destructor Destroy; override;
-    // Compress one whole message. Output has the 4-byte tail already
-    // stripped and is never empty (an empty message becomes #$00, §7.2.3.6).
+    // Compress one whole message into a fresh TBytes. Output has the
+    // 4-byte tail already stripped and is never empty (an empty message
+    // becomes #$00, §7.2.3.6).
     function CompressMessage(P: PByte; ALen: NativeInt;
       out AOut: TBytes): Boolean;
+    // Compress into the deflater's reusable scratch buffer (zero
+    // steady-state heap allocation on the hot send path). AOutPtr is
+    // valid until the next CompressTo / CompressMessage / Destroy call.
+    function CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
+      out AOutLen: NativeInt): Boolean;
   end;
 
   TWSInflater = class
@@ -68,6 +75,8 @@ uses
 
 const
   DeflateTail: array[0..3] of Byte = ($00, $00, $FF, $FF);
+  DeflateShrinkFloor = 512 * 1024;
+  InflaterInitialCap = 4096;
 
 { TWSDeflater }
 
@@ -86,13 +95,15 @@ begin
   inherited;
 end;
 
-function TWSDeflater.CompressMessage(P: PByte; ALen: NativeInt;
-  out AOut: TBytes): Boolean;
+function TWSDeflater.CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
+  out AOutLen: NativeInt): Boolean;
 var
   Cap, Have: NativeInt;
   R: Integer;
 begin
   Result := False;
+  AOutPtr := nil;
+  AOutLen := 0;
   if not FLive then Exit;
 
   // §7.2.3.6: emit the canonical single 0x00 (empty stored block header,
@@ -103,21 +114,27 @@ begin
   // therefore context takeover — is unaffected by skipping zlib.
   if ALen = 0 then
   begin
-    SetLength(AOut, 1);
-    AOut[0] := $00;
-    Result := True;
-    Exit;
+    if Length(FBuf) = 0 then SetLength(FBuf, 64);
+    FBuf[0] := $00;
+    AOutPtr := @FBuf[0];
+    AOutLen := 1;
+    Exit(True);
   end;
 
   // deflateBound-ish: worst case for incompressible data plus flush tail.
   Cap := ALen + (ALen shr 8) + 64;
-  SetLength(AOut, Cap);
+  if (Length(FBuf) > DeflateShrinkFloor) and (Cap <= DeflateShrinkFloor) then
+    SetLength(FBuf, Cap)
+  else if Cap > Length(FBuf) then
+    SetLength(FBuf, Cap)
+  else
+    Cap := Length(FBuf);
   Have := 0;
 
   FStrm.next_in := P;
   FStrm.avail_in := ALen;
   repeat
-    FStrm.next_out := @AOut[Have];
+    FStrm.next_out := @FBuf[Have];
     FStrm.avail_out := Cap - Have;
     R := deflate(FStrm, Z_SYNC_FLUSH);
     if (R <> Z_OK) and (R <> Z_BUF_ERROR) then Exit;
@@ -126,29 +143,42 @@ begin
     if FStrm.avail_out = 0 then
     begin
       Cap := Cap * 2;
-      SetLength(AOut, Cap);
+      SetLength(FBuf, Cap);
     end;
   until False;
 
   // §7.2.1: a sync flush always terminates with an empty stored block —
   // 0x00 0x00 0xFF 0xFF — which the wire format strips.
-  if (Have < 4) or not CompareMem(@AOut[Have - 4], @DeflateTail, 4) then
+  if (Have < 4) or not CompareMem(@FBuf[Have - 4], @DeflateTail, 4) then
     Exit;
   Dec(Have, 4);
 
   if Have = 0 then
   begin
     // §7.2.3.6: an empty deflate block so the receiver's inflate has input.
-    SetLength(AOut, 1);
-    AOut[0] := $00;
-  end
-  else
-    SetLength(AOut, Have);
+    FBuf[0] := $00;
+    Have := 1;
+  end;
 
   if FNoTakeover then
     if deflateReset(FStrm) <> Z_OK then Exit;
 
+  AOutPtr := @FBuf[0];
+  AOutLen := Have;
   Result := True;
+end;
+
+function TWSDeflater.CompressMessage(P: PByte; ALen: NativeInt;
+  out AOut: TBytes): Boolean;
+var
+  OutPtr: PByte;
+  OutLen: NativeInt;
+begin
+  AOut := nil;
+  Result := CompressTo(P, ALen, OutPtr, OutLen);
+  if not Result then Exit;
+  SetLength(AOut, OutLen);
+  if OutLen > 0 then Move(OutPtr^, AOut[0], OutLen);
 end;
 
 { TWSInflater }
@@ -204,6 +234,9 @@ end;
 procedure TWSInflater.BeginMessage;
 begin
   FOutSize := 0;
+  // Release a spike allocation once the previous message has been delivered.
+  if Length(FOut) > DeflateShrinkFloor then
+    SetLength(FOut, InflaterInitialCap);
 end;
 
 function TWSInflater.Pump(P: PByte; ALen: NativeInt): Boolean;

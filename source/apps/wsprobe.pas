@@ -9,7 +9,7 @@ program wsprobe;
 // a smoke tool against third-party servers and as the client half of
 // cross-implementation checks.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   Classes, SysUtils,

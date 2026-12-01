@@ -21,7 +21,7 @@ unit WS.Protocol;
 // Ingest is not re-entrant: do not call it from inside its own
 // callbacks.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -113,6 +113,7 @@ type
     function FinishMessage: Boolean;
     function FinishInPlace(P: PByte; ALen: NativeInt): Boolean;
     function DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
+    procedure ClearCarry; inline;
   public
     constructor Create(ARole: TWSRole; const ADeflate: TWSDeflateParams;
       AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE);
@@ -181,6 +182,14 @@ type
 function WSValidCloseCode(ACode: Word): Boolean;
 
 implementation
+
+const
+  // Release FOut / FMsg / FCarry back to nil once drained past this
+  // floor so a multi-megabyte message or backpressure spike does not
+  // pin megabytes for the rest of the connection's life, while normal
+  // payloads up to 256 KiB keep their steady-state buffer without
+  // reallocating per frame.
+  BufferShrinkFloor = 512 * 1024;
 
 function WSValidCloseCode(ACode: Word): Boolean;
 begin
@@ -303,6 +312,7 @@ begin
   begin
     FOutOff := 0;
     FOutLen := 0;
+    if Length(FOut) > BufferShrinkFloor then FOut := nil;
   end;
 end;
 
@@ -366,15 +376,14 @@ end;
 // refuse, or the direct (gather-write) path would skip it.
 procedure TWSProtocol.SendDataMessage(AOpcode: Byte; P: PByte; ALen: NativeInt);
 var
-  Z: TBytes;
   ZP: PByte;
+  ZLen: NativeInt;
 begin
   if FCloseSent then Exit;
   if FDeflater <> nil then
   begin
-    if not FDeflater.CompressMessage(P, ALen, Z) then Exit; // deflater dead
-    if Length(Z) > 0 then ZP := @Z[0] else ZP := nil;
-    SendFrame(AOpcode, True, ZP, Length(Z));
+    if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
+    SendFrame(AOpcode, True, ZP, ZLen);
   end
   else
     SendFrame(AOpcode, False, P, ALen);
@@ -512,6 +521,8 @@ begin
   FInMessage := False;
   FMsgLen := 0;
   if Assigned(FOnMessage) then FOnMessage(FMsgText, P, ALen);
+  // Release spike assembly buffer after delivery (P may point into FMsg).
+  if (FMsgLen = 0) and (Length(FMsg) > BufferShrinkFloor) then FMsg := nil;
 end;
 
 // An uncompressed message whose whole payload is one final frame sitting
@@ -653,6 +664,12 @@ begin
     if not Utf8Advance(FUtf8, Dst, ALen) then
       Exit(Fail(1007, 'invalid UTF-8'));
   Inc(FMsgLen, ALen);
+end;
+
+procedure TWSProtocol.ClearCarry;
+begin
+  FCarryLen := 0;
+  if Length(FCarry) > BufferShrinkFloor then FCarry := nil;
 end;
 
 function TWSProtocol.Ingest(P: PByte; ALen: NativeInt): Boolean;
@@ -827,7 +844,7 @@ begin
       FCarryLen := WLen - Off;
   end
   else
-    FCarryLen := 0;
+    ClearCarry;
 end;
 
 end.

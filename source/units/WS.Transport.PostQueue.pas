@@ -14,7 +14,7 @@ unit WS.Transport.PostQueue;
 // detaches them: walk the chain, deliver or drop each Data, and
 // Dispose each node.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
