@@ -60,31 +60,31 @@ ASCII UTF-8 validation, paired AArch64 `ldp`/`stp` masking, Windows x86_64
 SSE2 + `msvcrt.dll` `memcpy`, and gather sends on macOS Network.framework
 and Windows IOCP).
 
-### 0.8.0 component benchmarks (2026-12-01, Apple Silicon)
+### 0.8.0 component benchmarks (2026-12-01, Apple M5 Max)
 
-Single release run (`lwpt build --mode release && ./build/wsbench`) on
-Apple Silicon (`aarch64-Darwin`, FPC 3.2.4) for `0.8.0` — different
-hardware from the Zen 5 Linux tables above, reported separately:
+Median of three release runs (`lwpt build --mode=release wsbench && ./build/wsbench`)
+on Apple M5 Max (`aarch64-Darwin`, FPC 3.2.4, `0.8.0` commit `682492a` —
+different hardware from the Zen 5 Linux tables above, reported separately):
 
-| Subject | Result |
+| Subject | Result (median of 3) |
 |---|---|
-| Masking — naive byte loop | 1.83 GiB/s |
-| Masking — UInt64 XOR | 53.65 GiB/s |
-| Masking — AArch64 `ldp`/`stp` | **73.34 GiB/s** |
-| Payload copy, 16 KiB — RTL `Move` / `MovePayload` | 100.4 / 100.7 GB/s |
-| Masked chunk into a buffer, 16 KiB — copy+unmask / `ApplyMaskCopy` | 55.4 / **99.0 GB/s** |
-| Masked chunk into a buffer, 256 KiB — copy+unmask / `ApplyMaskCopy` | 38.1 / **88.2 GB/s** |
-| Frame header parse (mixed 7/16-bit lengths) | 116.8 M frames/s |
-| UTF-8 — 64-byte unrolled ASCII fast path | **81.34 GB/s** |
-| UTF-8 — pure Höhrmann DFA | 2.22 GB/s |
-| UTF-8 — mixed CJK/ASCII | 1.05 GB/s |
-| Opening handshake (parse + respond) | 842 k/s (1.2 µs each) |
-| Deflate compress (JSON-ish, ratio 6.2%) | 235.2 MB/s |
-| Inflate | 600.2 MB/s |
-| Protocol round-trip — 64 B | **14.63 M/s** (1.79 GB/s) |
-| Protocol round-trip — 1 KiB | **9.05 M/s** (17.68 GB/s) |
-| Protocol round-trip — 16 KiB | **1.19 M/s** (37.29 GB/s) |
-| Protocol round-trip — 256 KiB | **50.98 k/s** (25.49 GB/s) |
+| Masking — naive byte loop | 1.78 GiB/s |
+| Masking — UInt64 XOR | 51.52 GiB/s |
+| Masking — AArch64 `ldp`/`stp` | **69.47 GiB/s** |
+| Payload copy, 16 KiB — RTL `Move` / `MovePayload` | 94.8 / 87.8 GB/s |
+| Masked chunk into a buffer, 16 KiB — copy+unmask / `ApplyMaskCopy` | 54.1 / **95.9 GB/s** |
+| Masked chunk into a buffer, 256 KiB — copy+unmask / `ApplyMaskCopy` | 37.1 / **85.2 GB/s** |
+| Frame header parse (mixed 7/16-bit lengths) | 137.4 M frames/s |
+| UTF-8 — 64-byte unrolled ASCII fast path | **77.81 GB/s** |
+| UTF-8 — pure Höhrmann DFA | 2.06 GB/s |
+| UTF-8 — mixed CJK/ASCII | 0.84 GB/s |
+| Opening handshake (parse + respond) | 829 k/s (1.2 µs each) |
+| Deflate compress (JSON-ish, ratio 6.2%) | 236.2 MB/s |
+| Inflate | 591.9 MB/s |
+| Protocol round-trip — 64 B | **14.19 M/s** (1.82 GB/s) |
+| Protocol round-trip — 1 KiB | **8.64 M/s** (17.69 GB/s) |
+| Protocol round-trip — 16 KiB | **1.13 M/s** (37.03 GB/s) |
+| Protocol round-trip — 256 KiB | **48.66 k/s** (25.51 GB/s) |
 
 Full in-process round trip — two `TWSProtocol` machines piped
 back-to-back, so every message is masked, parsed, validated and
