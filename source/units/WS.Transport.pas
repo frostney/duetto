@@ -44,7 +44,16 @@ unit WS.Transport;
 
 interface
 
+uses
+  SysUtils;
+
 type
+  // Raised by TWSTransport.Run on a fatal transport/reactor failure
+  // (persistent epoll_wait error, Network.framework listener FAILED after
+  // READY, or broken IOCP completion port) so callers never mistake a
+  // broken transport for a normal Stop.
+  EWSTransport = class(Exception);
+
   TWSTransportConn = class
   private
     FId: NativeUInt;
@@ -253,7 +262,8 @@ type
     // Blocks until Stop; with ATimeoutMs >= 0 returns after at most that
     // long (the epoll transport additionally completes at most one
     // readiness round per call; queue-driven transports do their work on
-    // their own queues and simply wait here).
+    // their own queues and simply wait here). Raises EWSTransport on a
+    // fatal reactor or listener failure (sticky across subsequent calls).
     //
     // "At most" is literal, and server TLS makes it observable: while
     // any connection carries a TLS deadline (a handshake pending, a
@@ -267,6 +277,11 @@ type
     // Thread-safe. Unblocks Run and stops accepting new connections.
     // Connection teardown belongs to Shutdown/destruction.
     procedure Stop; virtual; abstract;
+
+    // True once Stop has been called or a fatal transport error stopped
+    // the listener. Allows bounded Run(N) loops to exit cleanly instead of
+    // spinning after Stop.
+    function IsStopped: Boolean; virtual;
 
     // Constructors bind and resolve Port but deliver no completions;
     // connections arriving before Open are not served (Network.framework
@@ -340,9 +355,6 @@ function WSFormatIPv4(AA0, AA1, AA2, AA3: Byte): string;
 function WSFormatIPv6(const ABytes: array of Byte): string;
 
 implementation
-
-uses
-  SysUtils;
 
 { TWSTransportConn }
 
@@ -589,6 +601,11 @@ end;
 procedure TWSTransport.Open;
 begin
   // Readiness-driven transports accept only inside Run; nothing to arm.
+end;
+
+function TWSTransport.IsStopped: Boolean;
+begin
+  Result := False;
 end;
 
 procedure TWSTransport.ReloadTls(const APkcs12Path, APassphrase: string);

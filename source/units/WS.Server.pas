@@ -374,6 +374,7 @@ type
     procedure HandleClosed(ATConn: TWSTransportConn);
     procedure HandlePost(ATConn: TWSTransportConn; AData: Pointer);
     function GetPort: Word;
+    function GetStopped: Boolean;
   public
     // ABindAddress selects the listening interface: '' (the default)
     // binds every interface exactly as before; an IPv4 dotted-quad
@@ -392,7 +393,8 @@ type
     destructor Destroy; override;
 
     // Blocks. ATimeoutMs >= 0 returns after one completion round (test
-    // use); -1 loops until Stop.
+    // use); -1 loops until Stop. Raises EWSTransport (from WS.Transport)
+    // on a fatal transport failure (sticky across subsequent Run calls).
     // Open the transport. Create binds and resolves Port but serves no
     // connection: assign the handlers, then Start (or just Run, which
     // starts first). Idempotent. Handlers assigned after Start race
@@ -420,12 +422,19 @@ type
     // (e.g. 120 fps frame producers). The latch clears immediately
     // before AProc runs so a producer event arriving mid-callback
     // schedules a fresh wake and never misses.
+    //
+    // Wake keeps a single proc per connection: calling Wake(id, ProcB)
+    // while ProcA is still pending drops ProcB (ProcA runs once). Use
+    // Wake with one stable drain callback per connection, and Post when
+    // distinct procs must all execute.
     procedure Wake(AConnId: NativeUInt; AProc: TWSConnProc);
     // Fan-out helper: posts AProc to every currently open connection
     // under a single registry-lock snapshot.
     procedure PostAll(AProc: TWSConnProc);
 
     property Port: Word read GetPort;
+    // True once Stop has been called or the transport stopped after a fatal error.
+    property Stopped: Boolean read GetStopped;
 
     // Resource bounds. Every one of these is judged on the connection's
     // own execution context, so a change takes effect for connections
@@ -496,18 +505,16 @@ type
     // Fires exactly once for every connection that saw OnOpen: when the
     // peer goes away, when the server drops it, and — for connections
     // still open at the time — from TWSServer.Destroy, on the thread
-    // calling Destroy once the transport is quiesced (there, sends and
-    // Close on any connection report False and Post is discarded). On
-    // Network.framework the transport's Shutdown cancels the connections
-    // and they arrive earlier, as ordinary remote closes on their own
-    // queues. Sends inside the handler report False (the connection is
-    // already being torn down). An exception escaping the handler is
-    // contained like one from any other handler (see OnError): the
-    // connection is still released and closed at the transport, and the
-    // server keeps serving every other connection — Destroy included,
-    // which always finishes. This reverses the 0.5 contract, under which
-    // it propagated out of Run on epoll and IOCP and terminated the
-    // process on Network.framework.
+    // calling Destroy once the transport is quiesced (Shutdown is silent
+    // on all three transports; there, sends and Close on any connection
+    // report False and Post is discarded). Sends inside the handler
+    // report False (the connection is already being torn down). An
+    // exception escaping the handler is contained like one from any other
+    // handler (see OnError): the connection is still released and closed
+    // at the transport, and the server keeps serving every other
+    // connection — Destroy included, which always finishes. This reverses
+    // the 0.5 contract, under which it propagated out of Run on epoll and
+    // IOCP and terminated the process on Network.framework.
     property OnClientClose: TWSServerNotify read FOnClose write FOnClose;
     // Handler containment. An exception escaping OnOpen, OnMessage,
     // OnClientClose or a Post proc is caught where the server called
@@ -608,12 +615,12 @@ const
   SweepIntervalMs = 100;
 
 type
-  // The one thread the session layer owns. It never touches a
-  // connection: it reads each one's FSweepAt under the registry lock
-  // and, for any that has lapsed, Posts CheckClock onto that
-  // connection's execution context — the seam's cross-thread hook —
-  // where the real judgement and any drop happen with the ordinary
-  // per-connection serialization (ADR-0003).
+  // The one thread the session layer owns. Under the registry lock it
+  // reads each connection's FSweepAt, checks/sets FSweepPosted to avoid
+  // duplicate posts, and Posts CheckClock onto that connection's
+  // execution context — the seam's cross-thread hook — where all real
+  // state changes, pings and drops happen with ordinary per-connection
+  // serialization (ADR-0003).
   TWSSweeper = class(TThread)
   private
     FServer: TWSServer;
@@ -818,6 +825,13 @@ procedure TWSUpgradeContext.AddHeader(const AName, AValue: string);
 begin
   if not HandshakeValidHeaderName(AName) then
     raise Exception.CreateFmt('invalid HTTP response header name ''%s''', [AName]);
+  if HandshakeIsReservedServerHeader(AName) then
+    raise Exception.CreateFmt('reserved HTTP response header ''%s''', [AName]);
+  // RFC 9110 §5.3 / RFC 6265 §3: multiple Set-Cookie headers cannot be folded
+  // into a single comma-separated value and are explicitly allowed.
+  if (not SameText(AName, 'Set-Cookie')) and
+     HandshakeHasHeaderName(ResponseHeaders, AName) then
+    raise Exception.CreateFmt('duplicate HTTP response header ''%s''', [AName]);
   if not HandshakeValidHeaderValue(AValue) then
     raise Exception.CreateFmt('invalid HTTP response header value for ''%s''', [AName]);
   ResponseHeaders := ResponseHeaders + AName + ': ' + AValue + #13#10;
@@ -826,9 +840,10 @@ end;
 function ValidateResponseHeaders(const ARaw: string): Boolean;
 var
   I, LineStart, Colon: Integer;
-  Line, Name_, Val_: string;
+  Line, Name_, Val_, Seen: string;
 begin
   if ARaw = '' then Exit(True);
+  Seen := '';
   LineStart := 1;
   I := 1;
   while I <= Length(ARaw) do
@@ -842,8 +857,11 @@ begin
       Name_ := Copy(Line, 1, Colon - 1);
       Val_ := Copy(Line, Colon + 1, MaxInt);
       if (not HandshakeValidHeaderName(Name_)) or
+         HandshakeIsReservedServerHeader(Name_) or
+         ((not SameText(Name_, 'Set-Cookie')) and HandshakeHasHeaderName(Seen, Name_)) or
          (not HandshakeValidHeaderValue(Val_)) then
         Exit(False);
+      Seen := Seen + Name_ + ': '#13#10;
       Inc(I, 2);
       LineStart := I;
     end
@@ -919,9 +937,10 @@ begin
       FProto.SendBinary(P, ALen);
     // Inside IngestAndFlush, coalesce small replies into the single
     // FlushConn at the end of the read (unless buffered bytes reach the
-    // flush threshold or output cap).
+    // flush threshold or output cap; MaxPendingOutput <= 0 means unbounded).
     if FCorked and (FProto.OutPending < CorkFlushThreshold) and
-       (FProto.OutPending < FServer.FMaxPendingOutput) then
+       ((FServer.FMaxPendingOutput <= 0) or
+        (FProto.OutPending < FServer.FMaxPendingOutput)) then
       Exit(True);
     Exit(FServer.FlushConn(Self));
   end;
@@ -1460,6 +1479,7 @@ var
   HS: TWSServerHandshake;
   Resp, HdrBlock: RawByteString;
   Ctx: TWSUpgradeContext;
+  ProtocolsSnap: array of string;
   Answered, Accepted: Boolean;
 begin
   Result := False;
@@ -1509,8 +1529,14 @@ begin
     Exit(DropConn(AConn));
   end;
 
-  if Length(FProtocols) > 0 then
-    HS.SelectedProtocol := HandshakeMatchProtocol(HS.Protocols, FProtocols);
+  FLock.Acquire;
+  try
+    ProtocolsSnap := FProtocols;
+  finally
+    FLock.Release;
+  end;
+  if Length(ProtocolsSnap) > 0 then
+    HS.SelectedProtocol := HandshakeMatchProtocol(HS.Protocols, ProtocolsSnap);
 
   if Assigned(FOnUpgradeRequest) then
   begin
@@ -1794,6 +1820,11 @@ begin
   Result := FTransport.Port;
 end;
 
+function TWSServer.GetStopped: Boolean;
+begin
+  Result := FTransport.IsStopped;
+end;
+
 procedure TWSServer.Start;
 begin
   if FStarted then Exit;
@@ -1819,11 +1850,18 @@ end;
 
 procedure TWSServer.SetProtocols(const AProtocols: array of string);
 var
+  Next: array of string;
   I: Integer;
 begin
-  SetLength(FProtocols, Length(AProtocols));
+  SetLength(Next, Length(AProtocols));
   for I := 0 to High(AProtocols) do
-    FProtocols[I] := AProtocols[I];
+    Next[I] := AProtocols[I];
+  FLock.Acquire;
+  try
+    FProtocols := Next;
+  finally
+    FLock.Release;
+  end;
 end;
 
 {$endif}

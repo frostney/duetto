@@ -96,6 +96,10 @@ function WSIocpDequeueBatch(ACompletionPort: THandle; ATimeout: DWORD;
 function WSIocpPostRetry(ACompletionPort: THandle; AKey: PtrUInt;
   AOverlapped: POverlapped): Boolean;
 
+// Wake ACompletionPort when AWasEmpty or a prior wake failed both retries.
+procedure WSIocpWakeIfNeeded(ACompletionPort: THandle; AKey: PtrUInt;
+  AWasEmpty: Boolean; var ARetryNeeded: LongInt);
+
 // Force-reset a socket (SO_LINGER 0 + CancelIoEx) so stalled peer sends
 // do not outlive the close-drain budget.
 procedure WSIocpAbortSocket(ASocket: TSocket);
@@ -160,6 +164,14 @@ begin
   if C_PostQueuedCompletionStatus(ACompletionPort, 0, AKey, AOverlapped) then
     Exit(True);
   Result := C_PostQueuedCompletionStatus(ACompletionPort, 0, AKey, AOverlapped);
+end;
+
+procedure WSIocpWakeIfNeeded(ACompletionPort: THandle; AKey: PtrUInt;
+  AWasEmpty: Boolean; var ARetryNeeded: LongInt);
+begin
+  if AWasEmpty or (InterLockedExchange(ARetryNeeded, 0) <> 0) then
+    if not WSIocpPostRetry(ACompletionPort, AKey, nil) then
+      InterLockedExchange(ARetryNeeded, 1);
 end;
 
 function WSIocpCreateListenSocket(APort: Word; const ABind: TWSBindAddress;
