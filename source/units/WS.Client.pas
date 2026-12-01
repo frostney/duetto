@@ -177,14 +177,19 @@ type
     procedure Connect(const AUrl: string; AOfferDeflate: Boolean = False;
       AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE);
 
+    // Whole-message sends. Raise EWSClient if not connected, if a fragmented
+    // BeginMessage stream is currently open, or if ALen < 0.
     procedure SendText(const S: RawByteString);
     procedure SendBinary(P: PByte; ALen: NativeInt);
     // Fragmented / streamed send (#42). Control frames (Ping/Close) may
-    // interleave between fragments.
+    // interleave between fragments; SendText/SendBinary raise EWSClient
+    // until EndMessage or SendFragment(..., AFinal=True) finishes the stream.
     function BeginMessage(AText: Boolean): Boolean;
     function SendFragment(P: PByte; ALen: NativeInt;
       AFinal: Boolean = False): Boolean;
     function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
+    // Application-initiated Ping (RFC 6455 §5.5). Raises EWSClient if not
+    // connected or if Length(S) > 125.
     procedure Ping(const S: RawByteString = '');
 
     // Blocks until a message arrives. False = connection closed (see
@@ -919,14 +924,22 @@ end;
 procedure TWSClient.SendText(const S: RawByteString);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  FProto.SendText(S);
+  try
+    FProto.SendText(S);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
 end;
 
 procedure TWSClient.SendBinary(P: PByte; ALen: NativeInt);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  FProto.SendBinary(P, ALen);
+  try
+    FProto.SendBinary(P, ALen);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
 end;
 
@@ -952,10 +965,14 @@ end;
 procedure TWSClient.Ping(const S: RawByteString);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  if S <> '' then
-    FProto.SendPing(@S[1], Length(S))
-  else
-    FProto.SendPing(nil, 0);
+  try
+    if S <> '' then
+      FProto.SendPing(@S[1], Length(S))
+    else
+      FProto.SendPing(nil, 0);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
 end;
 

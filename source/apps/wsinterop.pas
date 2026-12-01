@@ -51,7 +51,7 @@ uses
   SysUtils, Classes, Sockets,
   TransportSecurity,
   WS.Client, WS.Client.Connect, WS.Clock, WS.Frame, WS.Handshake,
-  WS.Server, WS.Transport, WS.Transport.TlsServer;
+  WS.Protocol, WS.Server, WS.Transport, WS.Transport.TlsServer;
 
 {$ifdef WINDOWS}
 // Declared here rather than pulling the whole Windows unit into a file
@@ -5549,6 +5549,8 @@ type
     FragCalls: LongInt;
     FragBody: RawByteString;
     ForceInvalidProto: Boolean;
+    MidFragRejected: Boolean;
+    OversizePingRejected: Boolean;
     function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
     procedure HandleOpen(AConn: TWSConnection);
     procedure HandleFragment(AConn: TWSConnection;
@@ -5572,11 +5574,22 @@ begin
   SeenOpenPort := AConn.PeerPort;
   SeenPath := AConn.Path;
   SeenSubproto := AConn.Subprotocol;
-  // Server-initiated Ping (#41) and fragmented reply (#42).
+  // Server-initiated Ping (#41) and fragmented reply (#42); verify misuse
+  // fails loudly with EWSProtocol instead of silently dropping.
   AConn.Ping('srv-ping');
+  try
+    AConn.Ping(StringOfChar('x', 126));
+  except
+    on EWSProtocol do OversizePingRejected := True;
+  end;
   if AConn.BeginMessage(True) then
   begin
     AConn.SendFragment(PByte(@RawByteString('frag-')[1]), 5, False);
+    try
+      AConn.SendText(PByte(@RawByteString('bad')[1]), 3);
+    except
+      on EWSProtocol do MidFragRejected := True;
+    end;
     AConn.EndMessage(PByte(@RawByteString('ok')[1]), 2);
   end;
 end;
@@ -5655,6 +5668,8 @@ begin
         IsText and (AsRaw(Data) = 'frag-ok');
       Check(GotFrag and (Host.SeenPath = '/stream'),
         'server-api: server Ping + fragmented BeginMessage/SendFragment/EndMessage');
+      Check(Host.MidFragRejected and Host.OversizePingRejected,
+        'server-api: mid-fragment SendText and >125 B Ping raise EWSProtocol');
       Cli_.SendText('via-fragment-cb');
       Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
         (AsRaw(Data) = 'via-fragment-cb') and (Host.FragCalls >= 1),
@@ -5742,11 +5757,26 @@ begin
         'client-api: Origin, custom header, and Sec-WebSocket-Protocol negotiation');
 
       Check(Cli_.BeginMessage(True) and
-        Cli_.SendFragment(PByte(@RawByteString('cli-')[1]), 4, False) and
+        Cli_.SendFragment(PByte(@RawByteString('cli-')[1]), 4, False),
+        'client-api: fragmented BeginMessage/SendFragment started');
+      Rejected := False;
+      try
+        Cli_.SendText('nope');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected and
         Cli_.EndMessage(PByte(@RawByteString('frag')[1]), 4) and
         (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
         IsText and (AsRaw(Data) = 'cli-frag'),
-        'client-api: fragmented BeginMessage/SendFragment/EndMessage echo');
+        'client-api: mid-fragment SendText raises EWSClient and stream finishes cleanly');
+      Rejected := False;
+      try
+        Cli_.Ping(StringOfChar('p', 126));
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: >125 B Ping raises EWSClient');
       Cli_.Close(1000, 'done');
     finally
       Cli_.Free;

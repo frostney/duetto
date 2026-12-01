@@ -40,6 +40,7 @@ const
   WS_DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
 
 type
+  EWSProtocol = class(Exception);
   TWSRole = (wsrServer, wsrClient);
 
   // Room for any frame header (DirectHeader), so callers need not know
@@ -134,16 +135,21 @@ type
     // flush the out queue, then close TCP.
     function Ingest(P: PByte; ALen: NativeInt): Boolean;
 
+    // Whole-message sends. Raise EWSProtocol if a fragmented BeginMessage
+    // stream is open (use SendFragment/EndMessage to finish it) or ALen < 0.
+    // Once a close frame has been queued, calls are a no-op.
     procedure SendText(const S: RawByteString); overload;
     procedure SendText(P: PByte; ALen: NativeInt); overload;
     procedure SendBinary(P: PByte; ALen: NativeInt);
     // Fragmented / streamed send (RFC 6455 §5.4, #42). Control frames
     // (SendPing/SendPong/SendClose) may interleave between fragments;
-    // SendText/SendBinary are ignored until EndMessage or AFinal=True.
+    // calling SendText/SendBinary while a stream is open raises EWSProtocol.
     function BeginMessage(AText: Boolean): Boolean;
     function SendFragment(P: PByte; ALen: NativeInt;
       AFinal: Boolean = False): Boolean;
     function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
+    // Control frames (RFC 6455 §5.5). Raise EWSProtocol if ALen < 0 or
+    // ALen > 125; once a close frame has been queued, calls are a no-op.
     procedure SendPing(P: PByte; ALen: NativeInt);
     procedure SendPong(P: PByte; ALen: NativeInt);
     // ACode is reported locally as CloseCode as given; on the wire only
@@ -406,7 +412,12 @@ var
   ZP: PByte;
   ZLen: NativeInt;
 begin
-  if FCloseSent or FOutInFragment then Exit;
+  if ALen < 0 then
+    raise EWSProtocol.Create('data message length cannot be negative');
+  if FOutInFragment then
+    raise EWSProtocol.Create(
+      'cannot send whole data message while a fragmented message is open');
+  if FCloseSent then Exit;
   if FDeflater <> nil then
   begin
     if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
@@ -469,13 +480,17 @@ end;
 
 procedure TWSProtocol.SendPing(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  if (ALen < 0) or (ALen > 125) then
+    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+  if not FCloseSent then
     SendFrame(WS_OP_PING, False, P, ALen);
 end;
 
 procedure TWSProtocol.SendPong(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  if (ALen < 0) or (ALen > 125) then
+    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+  if not FCloseSent then
     SendFrame(WS_OP_PONG, False, P, ALen);
 end;
 

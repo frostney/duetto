@@ -146,6 +146,7 @@ type
     procedure TestFragmentedSendWithPingInterleave;
     procedure TestOnFragmentStreamingReceive;
     procedure TestOnFragmentOversizeRejected;
+    procedure TestNoSilentSendDrops;
   end;
 
   TProtoDeflate = class(TTestSuite)
@@ -1744,11 +1745,77 @@ begin
   end;
 end;
 
+procedure TProtoStreaming.TestNoSilentSendDrops;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  P1, P2, Oversize: TBytes;
+  RaisedText, RaisedBin, RaisedPing, RaisedPong: Boolean;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    P1 := Bytes('a');
+    P2 := Bytes('b');
+    SetLength(Oversize, 126);
+    FillChar(Oversize[0], Length(Oversize), $58);
+
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
+    Expect<Boolean>(C.SendFragment(@P1[0], Length(P1), False)).ToBe(True);
+
+    // Whole data sends while a fragmented stream is open must fail loudly,
+    // not silently drop while leaving the caller believing they succeeded.
+    RaisedText := False;
+    try
+      C.SendText('x');
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], Length(P1));
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    // The open fragmented stream itself remains usable after the rejected calls.
+    Expect<Boolean>(C.EndMessage(@P2[0], Length(P2))).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.MsgCount).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('ab'))).ToBe(True);
+
+    // Control frames over RFC 6455's 125-byte cap must fail loudly too.
+    RaisedPing := False;
+    try
+      C.SendPing(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
 procedure TProtoStreaming.SetupTests;
 begin
   Test('fragmented send with interleaved ping', TestFragmentedSendWithPingInterleave);
   Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
   Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
+  Test('mid-fragment data sends and >125 B ping/pong fail loudly', TestNoSilentSendDrops);
 end;
 
 begin
