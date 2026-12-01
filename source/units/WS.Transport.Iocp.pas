@@ -143,6 +143,7 @@ type
     function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
       ASecondLen: NativeInt): NativeInt; override;
     function PendingBytes: NativeInt; override;
+    procedure PollInbound; override;
     procedure SubmitClose; override;
   end;
 
@@ -167,6 +168,7 @@ type
     FStopping: Boolean;
     FPortBroken: Boolean;
     FShutdownDone: Boolean;
+    FInWaitAndDispatch: Boolean;
     FWinSockStarted: Boolean;
     FNextId: NativeUInt;
     FFamily: Integer;          // AF_INET or AF_INET6, from the bind literal
@@ -203,6 +205,7 @@ type
     procedure DispatchEntry(ACompletionKey: PtrUInt; AOverlapped: POverlapped;
       ABytes: DWORD; ASucceeded: Boolean);
     procedure WaitAndDispatch(ATimeout: DWORD);
+    procedure DrainReadyCompletions;
     procedure DeliverPosts(AChain: PWSPostNode; ADropped: Boolean);
     procedure SweepPosts;
   public
@@ -427,6 +430,12 @@ begin
     Result := NativeInt(FSendPosted - FSendOffset);
   if FTls <> nil then
     Inc(Result, FTls.PendingCiphertext);
+end;
+
+procedure TWSIocpConn.PollInbound;
+begin
+  if FDead or FClosing then Exit;
+  FTransport.DrainReadyCompletions;
 end;
 
 function TWSIocpConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
@@ -1352,21 +1361,30 @@ begin
     FPortBroken := True;
     Exit;
   end;
-  for I := 0 to Integer(Removed) - 1 do
-  begin
-    CompletionKey := Entries[I].lpCompletionKey;
-    Overlapped := Entries[I].lpOverlapped;
-    if not UsedBatch then
-      Succeeded := SingleSucceeded
-    else if (CompletionKey = PostCompletionKey) or
-       (CompletionKey = SendReadyCompletionKey) or
-       (Overlapped = nil) then
-      Succeeded := True
-    else
-      Succeeded := (Overlapped^.Internal and $80000000) = 0;
-    DispatchEntry(CompletionKey, Overlapped,
-      Entries[I].dwNumberOfBytesTransferred, Succeeded);
+  FInWaitAndDispatch := True;
+  try
+    for I := 0 to Integer(Removed) - 1 do
+    begin
+      CompletionKey := Entries[I].lpCompletionKey;
+      Overlapped := Entries[I].lpOverlapped;
+      Succeeded := WSIocpEntrySucceeded(UsedBatch, SingleSucceeded,
+        CompletionKey, PostCompletionKey, SendReadyCompletionKey, Overlapped);
+      DispatchEntry(CompletionKey, Overlapped,
+        Entries[I].dwNumberOfBytesTransferred, Succeeded);
+    end;
+  finally
+    FInWaitAndDispatch := False;
   end;
+end;
+
+// Non-blocking drain of already-queued IOCP completions (#101): called
+// before idle-timeout verdicts and before SweepPosts so a timely pong
+// whose WSARecv completed while another handler held Run is credited
+// before CheckClock runs.
+procedure TWSIocpTransport.DrainReadyCompletions;
+begin
+  if FInWaitAndDispatch or FPortBroken or (not FRunning) then Exit;
+  WaitAndDispatch(0);
 end;
 
 // Completion-thread only (or Shutdown, with Run returned): serialized
@@ -1458,7 +1476,9 @@ end;
 // wake lost or post landing behind a drain on a live server.
 procedure TWSIocpTransport.SweepPosts;
 begin
-  if FPosts.HasPending then DeliverPosts(FPosts.Drain, False);
+  if not FPosts.HasPending then Exit;
+  DrainReadyCompletions;
+  DeliverPosts(FPosts.Drain, False);
 end;
 
 // A parked GetQueuedCompletionStatus cannot notice a deadline pass.

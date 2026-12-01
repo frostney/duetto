@@ -77,6 +77,15 @@ type
     // outbound backpressure.
     function PendingBytes: NativeInt; virtual;
 
+    // Non-blocking drain of inbound bytes/completions already waiting at
+    // the OS boundary for this connection (#101). Called on the
+    // connection's execution context right before an idle-timeout verdict
+    // so a pong that arrived while another handler held a shared reactor
+    // thread is credited before closing a live peer. May fire OnData or
+    // OnClosed synchronously; default is a no-op (per-connection queue
+    // transports serialize receives and posts on the same queue).
+    procedure PollInbound; virtual;
+
     // Teardown. The caller must drop every reference before calling and
     // receives no further completions; OnClosed does not fire. The
     // transport frees this object (possibly deferred — see the
@@ -338,6 +347,10 @@ uses
 function TWSTransportConn.PendingBytes: NativeInt;
 begin
   Result := 0;
+end;
+
+procedure TWSTransportConn.PollInbound;
+begin
 end;
 
 function TWSTransportConn.SupportsGather: Boolean;

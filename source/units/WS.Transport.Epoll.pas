@@ -112,6 +112,7 @@ type
     destructor Destroy; override;
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
     function PendingBytes: NativeInt; override;
+    procedure PollInbound; override;
     function SupportsGather: Boolean; override;
     function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
       ASecondLen: NativeInt): NativeInt; override;
@@ -132,6 +133,7 @@ type
     FRunning: Boolean;
     FStopping: Boolean;
     FShutdownDone: Boolean;
+    FInPollInbound: Boolean;
     FNextId: NativeUInt;
     // TLS: one context for the listener's whole life, nil when off.
     FTlsContext: TTransportSecurityServerContext;
@@ -442,6 +444,42 @@ begin
     Result := FTls.PendingCiphertext
   else
     Result := 0;
+end;
+
+procedure TWSEpollConn.PollInbound;
+var
+  T: TWSEpollTransport;
+  PFD: TPollFd;
+  R: Integer;
+begin
+  if (FFd < 0) or FDead or FClosing or FTransport.FInPollInbound then Exit;
+  PFD.fd := FFd;
+  PFD.events := POLLIN;
+  PFD.revents := 0;
+  R := FpPoll(@PFD, 1, 0);
+  if R <= 0 then Exit;
+  T := FTransport;
+  T.FInPollInbound := True;
+  try
+    if FTls <> nil then
+    begin
+      if (PFD.revents and POLLIN) <> 0 then
+        T.HandleReadableTls(Self)
+      else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+        T.RemoteClosed(Self);
+    end
+    else
+    begin
+      if (PFD.revents and POLLIN) <> 0 then
+        T.HandleReadable(Self)
+      else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+        T.RemoteClosed(Self);
+    end;
+  finally
+    // Self may have been freed by HandleReadable/RemoteClosed above; touch
+    // only the local T reference here.
+    T.FInPollInbound := False;
+  end;
 end;
 
 function TWSEpollConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;

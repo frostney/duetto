@@ -116,6 +116,11 @@ function WSIocpFinishAccept(AAcceptedSocket, AListenSocket: TSocket;
 function WSIocpBoundWait(ATimeout: DWORD; AHasAcceptBackoff: Boolean;
   ATimedCount: Integer; AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
 
+// Interpret per-entry completion status for both batch GQCSEx and single GQCS.
+function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
+  ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
+  AOverlapped: POverlapped): Boolean;
+
 {$endif}
 
 implementation
@@ -353,6 +358,17 @@ begin
   if ATimedCount <= 0 then Exit;
   if (Result = InfiniteWait) or (Result > ADeadlinePollMs) then
     Result := ADeadlinePollMs;
+end;
+
+function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
+  ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
+  AOverlapped: POverlapped): Boolean;
+begin
+  if not AUsedBatch then Exit(ASingleSucceeded);
+  if (ACompletionKey = APostKey) or (ACompletionKey = ASendReadyKey) or
+     (AOverlapped = nil) then
+    Exit(True);
+  Result := (AOverlapped^.Internal and $80000000) = 0;
 end;
 
 {$endif}

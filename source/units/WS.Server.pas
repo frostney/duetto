@@ -75,7 +75,7 @@ type
     // die) and by the successful single-shot plain-HTTP response (write
     // the body, then close — there is no keep-alive).
     FDropPending: Boolean;
-    FInDelivery: Boolean;      // inside Ingest/OnOpen/Post delivery — drops defer
+    FDeliveryDepth: Integer;   // nested Ingest/OnOpen/Post delivery depth — drops defer while > 0
     FDropping: Boolean;        // teardown running; re-entrant drops no-op
     FDropDeferred: Boolean;    // dropped mid-delivery; freed on unwind
     // A handler raised on this connection: 1011 is queued, the drop
@@ -480,9 +480,10 @@ type
     // queued: a server running behind its own schedule (a handler
     // holding the connection's context, a late sweep) pings before it
     // closes as idle, and the idle close moves back by as much as the
-    // ping was late. A pong is credited when the connection's context
-    // processes it, so a context still held past that later deadline
-    // can close a peer that answered in time.
+    // ping was late. Before closing an open connection as idle, the
+    // server also polls the transport non-blockingly so a pong already
+    // waiting at the OS boundary after another handler held the reactor
+    // thread is credited first (#101).
     property PingIntervalMs: Integer
       read FPingIntervalMs write FPingIntervalMs;
 
@@ -782,6 +783,18 @@ begin
   end;
   if (FDeadline <> 0) and (Now_ >= FDeadline) then
   begin
+    // #101: on shared-thread transports (epoll, IOCP), a peer's pong may
+    // already be waiting at the OS boundary after another connection's
+    // handler held Run past FDeadline. Poll non-blockingly before closing
+    // a live peer with 1001.
+    if (FState = wcsOpen) and (FTConn <> nil) then
+    begin
+      FTConn.PollInbound;
+      if FDropping or FDropDeferred or FFaulted or (FState <> wcsOpen) then
+        Exit;
+      Now_ := WSMonotonicMs;
+      if (FDeadline = 0) or (Now_ < FDeadline) then Exit;
+    end;
     FDeadline := 0;
     case FState of
       wcsHandshake:
@@ -1256,23 +1269,29 @@ end;
 function TWSServer.DeliverContained(AConn: TWSConnection;
   AProc: TWSConnProc): Boolean;
 begin
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
   try
     AProc(AConn);
   except
     HandlerRaised(AConn);
   end;
-  AConn.FInDelivery := False;
+  Dec(AConn.FDeliveryDepth);
   Result := SettleDelivery(AConn);
 end;
 
 function TWSServer.SettleDelivery(AConn: TWSConnection): Boolean;
 begin
+  if AConn.FDeliveryDepth > 0 then
+    Exit((not AConn.FDropDeferred) and (not AConn.FDropping) and
+      (not AConn.FFaulted));
   Result := False;
   if AConn.FDropDeferred then
   begin
     AConn.FDropDeferred := False;
-    DropConn(AConn);
+    if AConn.FTConn = nil then
+      ReleaseConn(AConn) // transport already closed and freed ATConn in HandleClosed
+    else
+      DropConn(AConn);
   end
   else if AConn.FFaulted then
     DrainThenDrop(AConn) // the 1011 out, then the drop
@@ -1397,7 +1416,7 @@ begin
   // caught. Defer: the callers' contract (False = do not touch the
   // reference again) already covers it, and the delivery site performs
   // the real teardown as soon as it unwinds.
-  if AConn.FInDelivery then
+  if AConn.FDeliveryDepth > 0 then
   begin
     AConn.FDropDeferred := True;
     Exit;
@@ -1576,7 +1595,7 @@ begin
   // live (a send inside OnMessage may find the peer dead with more
   // pipelined frames still unparsed); the deferred teardown runs here,
   // with Ingest unwound and the object safe to free.
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
   AConn.FCorked := True;
   // One exception frame per read, not one per message: a raising
   // OnMessage abandons the rest of this run mid-loop, and FFaulted keeps
@@ -1588,7 +1607,7 @@ begin
     IngestOk := False;
   end;
   AConn.FCorked := False;
-  AConn.FInDelivery := False;
+  Dec(AConn.FDeliveryDepth);
   // A handler fault settles here; a protocol failure below — both get
   // their close frame out, then die.
   if not SettleDelivery(AConn) then Exit;
@@ -1732,11 +1751,15 @@ begin
   Conn := TWSConnection(ATConn.UserData);
   if Conn = nil then Exit;
   ATConn.UserData := nil;
+  Conn.FTConn := nil;
   // Same teardown marker DropConn sets: a send or Close inside the
   // OnClientClose handler must return False, not flush into the dead
   // transport connection and release the session object a second time.
   Conn.FDropping := True;
-  ReleaseConn(Conn);
+  if Conn.FDeliveryDepth > 0 then
+    Conn.FDropDeferred := True
+  else
+    ReleaseConn(Conn);
   // The transport frees ATConn after this callback returns.
 end;
 
