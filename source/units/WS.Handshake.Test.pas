@@ -71,6 +71,8 @@ type
     procedure TestAcceptMismatch;
     procedure TestNon101;
     procedure TestUnofferedExtensionRejected;
+    procedure TestClientOriginHeadersAndSubprotocol;
+    procedure TestUnofferedOrMultipleSubprotocolRejected;
   end;
 
   TPlainClassification = class(TTestSuite)
@@ -328,6 +330,97 @@ begin
   HS.Deflate.Enabled := True; // malicious/buggy server
   Resp := ServerBuildResponse(HS);
   Expect<Boolean>(ClientParseResponse(Resp, Key, False, D, Err)).ToBe(False);
+end;
+
+procedure TClientRole.TestClientOriginHeadersAndSubprotocol;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/ws', Key, False,
+    'https://app.example.com', 'chat, graphql-ws',
+    'Authorization: Bearer secret' + CRLF);
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+  Expect<string>(HS.Origin).ToBe('https://app.example.com');
+  Expect<string>(HS.Protocols).ToBe('chat, graphql-ws');
+  Expect<string>(HeaderValue(Req, 'Authorization')).ToBe('Bearer secret');
+
+  HS.SelectedProtocol := 'graphql-ws';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, graphql-ws',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('graphql-ws');
+end;
+
+procedure TClientRole.TestUnofferedOrMultipleSubprotocolRejected;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/', Key, False, '', 'chat', '');
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+
+  // Server answers with a protocol not in the offer list.
+  HS.SelectedProtocol := 'other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with a protocol when client offered none.
+  HS.SelectedProtocol := 'chat';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, '',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with multiple subprotocols (§4.1 forbids).
+  HS.SelectedProtocol := 'chat, other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, other',
+    D, Selected, Err)).ToBe(False);
+
+  // Present but empty Sec-WebSocket-Protocol is forbidden (§4.1), whereas
+  // an absent header means no subprotocol was selected.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Duplicate Sec-WebSocket-Protocol headers (even if the first is empty).
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF +
+    'Sec-WebSocket-Protocol: chat' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Absent Sec-WebSocket-Protocol remains valid with empty selection.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('');
+
+  // Shared protocol offer joiner rejects duplicates and preserves order.
+  Expect<Boolean>(HandshakeJoinProtocols(['v1', 'chat'], Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('v1, chat');
+  Expect<Boolean>(HandshakeJoinProtocols(['chat', 'chat'], Selected, Err)).ToBe(False);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Protocol')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Origin')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Authorization')).ToBe(False);
 end;
 
 { ───────── plain-request classification ───────── }
@@ -849,6 +942,10 @@ begin
   Test('accept mismatch detected',               TestAcceptMismatch);
   Test('non-101 status rejected',                TestNon101);
   Test('unoffered server extension rejected',    TestUnofferedExtensionRejected);
+  Test('client Origin, custom headers, subprotocol round trip',
+                                                 TestClientOriginHeadersAndSubprotocol);
+  Test('unoffered or multiple subprotocols rejected',
+                                                 TestUnofferedOrMultipleSubprotocolRejected);
 end;
 
 procedure TPlainClassification.SetupTests;
