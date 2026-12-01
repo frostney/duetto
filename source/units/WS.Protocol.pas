@@ -49,9 +49,11 @@ type
   // P/Len point into protocol-owned buffers or into the buffer handed to
   // Ingest, valid only for the duration of the callback. Copy if you need
   // to keep the bytes.
-  TWSMessageEvent = procedure(AText: Boolean; P: PByte; Len: NativeInt) of object;
-  TWSControlEvent = procedure(P: PByte; Len: NativeInt) of object;
-  TWSCloseEvent   = procedure(ACode: Word; const AReason: string) of object;
+  TWSMessageEvent  = procedure(AText: Boolean; P: PByte; Len: NativeInt) of object;
+  TWSFragmentEvent = procedure(AText, AFirst, AFinal: Boolean; P: PByte;
+    Len: NativeInt) of object;
+  TWSControlEvent  = procedure(P: PByte; Len: NativeInt) of object;
+  TWSCloseEvent    = procedure(ACode: Word; const AReason: string) of object;
 
   TWSProtocol = class
   private
@@ -66,6 +68,7 @@ type
     FInMessage: Boolean;
     FMsgText: Boolean;
     FMsgCompressed: Boolean;
+    FMsgFragFirst: Boolean;
     FUtf8: UInt32;
 
     // data-frame payload being streamed (header already consumed). A
@@ -81,6 +84,9 @@ type
     // outbound queue
     FOut: TBytes;
     FOutOff, FOutLen: NativeInt;
+    FOutInFragment: Boolean;
+    FOutFragText: Boolean;
+    FOutFragStarted: Boolean;
 
     // close / failure state
     FCloseSent, FCloseReceived, FFailed, FDrain: Boolean;
@@ -95,12 +101,15 @@ type
     FRng: array[0..3] of UInt32;
 
     FOnMessage: TWSMessageEvent;
+    FOnFragment: TWSFragmentEvent;
     FOnPing, FOnPong: TWSControlEvent;
     FOnClose: TWSCloseEvent;
 
     function NextMaskKey: UInt32;
     function OutReserve(ALen: NativeInt): PByte;
     procedure OutAppend(P: PByte; ALen: NativeInt);
+    procedure SendFrameEx(AOpcode: Byte; AFin, ARsv1: Boolean; P: PByte;
+      ALen: NativeInt);
     procedure SendFrame(AOpcode: Byte; ARsv1: Boolean; P: PByte; ALen: NativeInt);
     procedure SendDataMessage(AOpcode: Byte; P: PByte; ALen: NativeInt);
     function Fail(ACode: Word; const AReason: string): Boolean;
@@ -112,6 +121,7 @@ type
     function AssembleMaskedChunk(P: PByte; ALen: NativeInt): Boolean;
     function FinishMessage: Boolean;
     function FinishInPlace(P: PByte; ALen: NativeInt): Boolean;
+    function DeliverFragment(AFinal: Boolean; P: PByte; ALen: NativeInt): Boolean;
     function DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
     procedure ClearCarry; inline;
   public
@@ -127,6 +137,13 @@ type
     procedure SendText(const S: RawByteString); overload;
     procedure SendText(P: PByte; ALen: NativeInt); overload;
     procedure SendBinary(P: PByte; ALen: NativeInt);
+    // Fragmented / streamed send (RFC 6455 §5.4, #42). Control frames
+    // (SendPing/SendPong/SendClose) may interleave between fragments;
+    // SendText/SendBinary are ignored until EndMessage or AFinal=True.
+    function BeginMessage(AText: Boolean): Boolean;
+    function SendFragment(P: PByte; ALen: NativeInt;
+      AFinal: Boolean = False): Boolean;
+    function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
     procedure SendPing(P: PByte; ALen: NativeInt);
     procedure SendPong(P: PByte; ALen: NativeInt);
     // ACode is reported locally as CloseCode as given; on the wire only
@@ -171,6 +188,10 @@ type
     property CloseReason: string read FCloseReason;
 
     property OnMessage: TWSMessageEvent read FOnMessage write FOnMessage;
+    // Opt-in streaming receive callback (#42). When assigned, uncompressed
+    // fragments are delivered as they arrive without copying into FMsg,
+    // while MaxMessage and streaming UTF-8 validation remain enforced.
+    property OnFragment: TWSFragmentEvent read FOnFragment write FOnFragment;
     property OnPing: TWSControlEvent read FOnPing write FOnPing;
     property OnPong: TWSControlEvent read FOnPong write FOnPong;
     property OnClose: TWSCloseEvent read FOnClose write FOnClose;
@@ -283,7 +304,7 @@ const
   Opcodes: array[Boolean] of Byte = (WS_OP_BINARY, WS_OP_TEXT);
 begin
   if (FRole <> wsrServer) or (FDeflater <> nil) or FCloseSent or
-     (FOutLen > FOutOff) then
+     FOutInFragment or (FOutLen > FOutOff) then
     Exit(0);
   Result := WriteFrameHeader(@AHdr[0], True, False, Opcodes[AText], False, 0,
     ALen);
@@ -348,7 +369,7 @@ begin
   MovePayload(P, OutReserve(ALen), ALen);
 end;
 
-procedure TWSProtocol.SendFrame(AOpcode: Byte; ARsv1: Boolean;
+procedure TWSProtocol.SendFrameEx(AOpcode: Byte; AFin, ARsv1: Boolean;
   P: PByte; ALen: NativeInt);
 var
   Hdr: array[0..WS_MAX_HEADER - 1] of Byte;
@@ -358,7 +379,7 @@ begin
   if FRole = wsrClient then
   begin
     Key := NextMaskKey;
-    HLen := WriteFrameHeader(@Hdr[0], True, ARsv1, AOpcode, True, Key, ALen);
+    HLen := WriteFrameHeader(@Hdr[0], AFin, ARsv1, AOpcode, True, Key, ALen);
     OutAppend(@Hdr[0], HLen);
     // Mask while copying into our out buffer — never the caller's.
     if ALen > 0 then
@@ -366,10 +387,16 @@ begin
   end
   else
   begin
-    HLen := WriteFrameHeader(@Hdr[0], True, ARsv1, AOpcode, False, 0, ALen);
+    HLen := WriteFrameHeader(@Hdr[0], AFin, ARsv1, AOpcode, False, 0, ALen);
     OutAppend(@Hdr[0], HLen);
     OutAppend(P, ALen);
   end;
+end;
+
+procedure TWSProtocol.SendFrame(AOpcode: Byte; ARsv1: Boolean;
+  P: PByte; ALen: NativeInt);
+begin
+  SendFrameEx(AOpcode, True, ARsv1, P, ALen);
 end;
 
 // Any payload transformation added here must also make DirectHeader
@@ -379,7 +406,7 @@ var
   ZP: PByte;
   ZLen: NativeInt;
 begin
-  if FCloseSent then Exit;
+  if FCloseSent or FOutInFragment then Exit;
   if FDeflater <> nil then
   begin
     if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
@@ -387,6 +414,39 @@ begin
   end
   else
     SendFrame(AOpcode, False, P, ALen);
+end;
+
+function TWSProtocol.BeginMessage(AText: Boolean): Boolean;
+begin
+  if FFailed or FCloseSent or FOutInFragment then Exit(False);
+  FOutInFragment := True;
+  FOutFragText := AText;
+  FOutFragStarted := False;
+  Result := True;
+end;
+
+function TWSProtocol.SendFragment(P: PByte; ALen: NativeInt;
+  AFinal: Boolean): Boolean;
+var
+  Op: Byte;
+begin
+  if (not FOutInFragment) or FFailed or FCloseSent or (ALen < 0) then
+    Exit(False);
+  if not FOutFragStarted then
+  begin
+    if FOutFragText then Op := WS_OP_TEXT else Op := WS_OP_BINARY;
+    FOutFragStarted := True;
+  end
+  else
+    Op := WS_OP_CONT;
+  SendFrameEx(Op, AFinal, False, P, ALen);
+  if AFinal then FOutInFragment := False;
+  Result := True;
+end;
+
+function TWSProtocol.EndMessage(P: PByte; ALen: NativeInt): Boolean;
+begin
+  Result := SendFragment(P, ALen, True);
 end;
 
 procedure TWSProtocol.SendText(const S: RawByteString);
@@ -514,6 +574,25 @@ begin
   end;
 end;
 
+function TWSProtocol.DeliverFragment(AFinal: Boolean; P: PByte;
+  ALen: NativeInt): Boolean;
+var
+  First: Boolean;
+begin
+  Result := True;
+  if AFinal then
+  begin
+    if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
+      Exit(Fail(1007, 'truncated UTF-8 at message end'));
+    FInMessage := False;
+    FMsgLen := 0;
+  end;
+  First := FMsgFragFirst;
+  FMsgFragFirst := False;
+  if Assigned(FOnFragment) then
+    FOnFragment(FMsgText, First, AFinal, P, ALen);
+end;
+
 // The one place a complete message leaves the machine.
 function TWSProtocol.DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
 begin
@@ -532,6 +611,8 @@ function TWSProtocol.FinishInPlace(P: PByte; ALen: NativeInt): Boolean;
 begin
   if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
     Exit(Fail(1007, 'truncated UTF-8 at message end'));
+  if Assigned(FOnFragment) then
+    Exit(DeliverFragment(True, P, ALen));
   Result := DeliverMessage(P, ALen);
 end;
 
@@ -561,11 +642,15 @@ begin
       if FUtf8 <> UTF8_ACCEPT then
         Exit(Fail(1007, 'truncated UTF-8 at message end'));
     end;
+    if Assigned(FOnFragment) then
+      Exit(DeliverFragment(True, P, N));
   end
   else
   begin
     if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
       Exit(Fail(1007, 'truncated UTF-8 at message end'));
+    if Assigned(FOnFragment) then
+      Exit(DeliverFragment(True, nil, 0));
     N := FMsgLen;
     if N > 0 then P := @FMsg[0] else P := nil;
   end;
@@ -588,6 +673,7 @@ begin
     FInMessage := True;
     FMsgText := H.Opcode = WS_OP_TEXT;
     FMsgCompressed := H.Rsv1;
+    FMsgFragFirst := True;
     FUtf8 := UTF8_ACCEPT;
     FMsgLen := 0;
     if FMsgCompressed then
@@ -632,6 +718,11 @@ begin
     if FMsgText then
       if not Utf8Advance(FUtf8, P, ALen) then
         Exit(Fail(1007, 'invalid UTF-8'));
+    if Assigned(FOnFragment) then
+    begin
+      Inc(FMsgLen, ALen);
+      Exit(DeliverFragment(False, P, ALen));
+    end;
     MovePayload(P, MsgReserve(ALen), ALen);
     Inc(FMsgLen, ALen);
   end;
@@ -651,13 +742,23 @@ end;
 
 // Assembly of a masked, uncompressed payload chunk: unmask straight
 // into the assembly buffer (one pass instead of unmask-then-copy), then
-// validate UTF-8 over the unmasked bytes.
+// validate UTF-8 over the unmasked bytes. When OnFragment is assigned,
+// unmask in place and deliver directly without copying into FMsg.
 function TWSProtocol.AssembleMaskedChunk(P: PByte; ALen: NativeInt): Boolean;
 var
   Dst: PByte;
 begin
   Result := True;
   if ALen = 0 then Exit;
+  if Assigned(FOnFragment) then
+  begin
+    ApplyMask(P, ALen, FStreamKey, FStreamOff);
+    if FMsgText then
+      if not Utf8Advance(FUtf8, P, ALen) then
+        Exit(Fail(1007, 'invalid UTF-8'));
+    Inc(FMsgLen, ALen);
+    Exit(DeliverFragment(False, P, ALen));
+  end;
   Dst := MsgReserve(ALen);
   ApplyMaskCopy(P, Dst, ALen, FStreamKey, FStreamOff);
   if FMsgText then

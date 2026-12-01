@@ -285,6 +285,13 @@ function WSTlsResolvePolicy(const ATls: TWSTransportTls): TWSTlsPolicy;
 function WSTlsCreateServerContext(const ATls: TWSTransportTls;
   const APolicy: TWSTlsPolicy): TTransportSecurityServerContext;
 
+// Thread-safe certificate rotation on an existing server context (#82).
+// Raises EWSTlsServer on nil context, empty path, or invalid PKCS#12
+// (leaving the existing snapshot serving).
+procedure WSTlsReloadServerContext(
+  const AContext: TTransportSecurityServerContext;
+  const APkcs12Path, APassphrase: string);
+
 implementation
 
 { TWSTlsCarry }
@@ -441,6 +448,23 @@ begin
     on E: Exception do
       raise EWSTlsServer.CreateFmt('server TLS identity %s: %s',
         [ATls.Pkcs12Path, E.Message]);
+  end;
+end;
+
+procedure WSTlsReloadServerContext(
+  const AContext: TTransportSecurityServerContext;
+  const APkcs12Path, APassphrase: string);
+begin
+  if AContext = nil then
+    raise EWSTlsServer.Create('ReloadTls called on a listener without TLS');
+  if APkcs12Path = '' then
+    raise EWSTlsServer.Create('ReloadTls needs a PKCS#12 identity path');
+  try
+    AContext.Reload(APkcs12Path, UnicodeString(APassphrase));
+  except
+    on E: Exception do
+      raise EWSTlsServer.CreateFmt('server TLS reload %s: %s',
+        [APkcs12Path, E.Message]);
   end;
 end;
 

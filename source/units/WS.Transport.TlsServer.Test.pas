@@ -45,6 +45,7 @@ type
     procedure TestGuardDefaultsAndFloor;
     procedure TestBudgetTracksWidenedInput;
     procedure TestContextGuards;
+    procedure TestReloadGuards;
   end;
 
   TTlsCarryTests = class(TTestSuite)
@@ -266,6 +267,19 @@ begin
   Expect<Boolean>(CreateContextRaises(Tls)).ToBe(True);
 end;
 
+procedure TTlsPolicyTests.TestReloadGuards;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    WSTlsReloadServerContext(nil, 'identity.p12', '');
+  except
+    on EWSTlsServer do Raised := True;
+  end;
+  Expect<Boolean>(Raised).ToBe(True);
+end;
+
 procedure TTlsPolicyTests.SetupTests;
 begin
   Test('zero fields resolve to the documented defaults',
@@ -286,6 +300,8 @@ begin
     TestBudgetTracksWidenedInput);
   Test('context builder rejects disabled TLS and a missing identity',
     TestContextGuards);
+  Test('reload rejects nil server context',
+    TestReloadGuards);
 end;
 
 { ───────── carry buffer ───────── }

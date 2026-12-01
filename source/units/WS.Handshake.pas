@@ -50,6 +50,8 @@ type
     Key: string;
     Version: Integer;
     Protocols: string;          // raw Sec-WebSocket-Protocol value (app decides)
+    SelectedProtocol: string;   // chosen subprotocol echoed in 101 ('' = none)
+    ExtraHeaders: string;       // validated 'Name: Value'#13#10 lines appended to 101
     Origin: string;             // raw Origin value ('' when absent; app decides)
     Deflate: TWSDeflateParams;  // negotiated result (Enabled=False if none)
     Kind: TWSRequestKind;       // classification (valid even when parse fails)
@@ -77,6 +79,16 @@ function ComputeAccept(const AKey: string): string;
 // first empty line: whatever follows the header block is a body or a
 // pipelined request, never a header of this message.
 function HeaderValue(const ARaw, AName: string): string;
+
+// Header / subprotocol helpers for RFC 6455 §4.1 / §4.2.2 validation.
+function HandshakeValidHeaderName(const S: string): Boolean;
+function HandshakeValidHeaderValue(const S: string): Boolean;
+// Case-sensitive exact token match against a comma-separated
+// Sec-WebSocket-Protocol offer list (RFC 6455 §4.1).
+function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
+// Pick the first offered subprotocol present in AAllowed ('' if none).
+function HandshakeMatchProtocol(const AOffered: string;
+  const AAllowed: array of string): string;
 
 // --- server role ---------------------------------------------------------
 function ServerParseRequest(const ARaw: RawByteString; AAllowDeflate: Boolean;
@@ -310,6 +322,86 @@ begin
       Rest := Copy(Rest, P + 1, MaxInt);
     end;
     if SameTextTrim(Item, AToken) then Exit(True);
+  end;
+end;
+
+function HandshakeValidHeaderName(const S: string): Boolean;
+var
+  I: Integer;
+  C: AnsiChar;
+begin
+  if S = '' then Exit(False);
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    // RFC 7230 tchar subset: printable ASCII minus separators/delimiters.
+    if (Ord(C) <= 32) or (Ord(C) >= 127) or
+       (C in ['(', ')', '<', '>', '@', ',', ';', ':', '\', '"',
+              '/', '[', ']', '?', '=', '{', '}']) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+function HandshakeValidHeaderValue(const S: string): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to Length(S) do
+    if S[I] in [#0, #10, #13] then Exit(False);
+  Result := True;
+end;
+
+function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
+var
+  Rest, Item: string;
+  P: Integer;
+begin
+  Result := False;
+  if (AOffered = '') or (ASelected = '') then Exit;
+  Rest := AOffered;
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P = 0 then
+    begin
+      Item := Trim(Rest);
+      Rest := '';
+    end
+    else
+    begin
+      Item := Trim(Copy(Rest, 1, P - 1));
+      Rest := Copy(Rest, P + 1, MaxInt);
+    end;
+    if Item = ASelected then Exit(True);
+  end;
+end;
+
+function HandshakeMatchProtocol(const AOffered: string;
+  const AAllowed: array of string): string;
+var
+  Rest, Item: string;
+  P, I: Integer;
+begin
+  Result := '';
+  if (AOffered = '') or (Length(AAllowed) = 0) then Exit;
+  Rest := AOffered;
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P = 0 then
+    begin
+      Item := Trim(Rest);
+      Rest := '';
+    end
+    else
+    begin
+      Item := Trim(Copy(Rest, 1, P - 1));
+      Rest := Copy(Rest, P + 1, MaxInt);
+    end;
+    if Item = '' then Continue;
+    for I := 0 to High(AAllowed) do
+      if Item = AAllowed[I] then Exit(Item);
   end;
 end;
 
@@ -731,6 +823,13 @@ begin
     'Sec-WebSocket-Accept: ');
   B.App(ComputeAccept(AHS.Key));
   B.App(#13#10);
+  if (AHS.SelectedProtocol <> '') and
+     HandshakeValidHeaderValue(AHS.SelectedProtocol) then
+  begin
+    B.App('Sec-WebSocket-Protocol: ');
+    B.App(AHS.SelectedProtocol);
+    B.App(#13#10);
+  end;
   if AHS.Deflate.Enabled then
   begin
     B.App('Sec-WebSocket-Extensions: permessage-deflate');
@@ -747,6 +846,8 @@ begin
     end;
     B.App(#13#10);
   end;
+  if AHS.ExtraHeaders <> '' then
+    B.App(AHS.ExtraHeaders);
   B.App(#13#10);
   Result := B.Done;
 end;

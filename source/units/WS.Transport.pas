@@ -48,6 +48,8 @@ type
   TWSTransportConn = class
   private
     FId: NativeUInt;
+    FPeerAddress: string;
+    FPeerPort: Word;
   public
     // The session layer's per-connection object; opaque to the transport.
     UserData: Pointer;
@@ -83,6 +85,10 @@ type
 
     // Transport-neutral monotonic connection identifier.
     property Id: NativeUInt read FId write FId;
+    // Peer IP literal (IPv4 dotted-quad or compressed IPv6, without brackets)
+    // and port captured at accept. Pure transport data; no DNS resolution.
+    property PeerAddress: string read FPeerAddress write FPeerAddress;
+    property PeerPort: Word read FPeerPort write FPeerPort;
   end;
 
   TWSTransportAcceptEvent = procedure(AConn: TWSTransportConn) of object;
@@ -289,6 +295,12 @@ type
     // and no-leak guarantees hold either way.
     procedure Shutdown; virtual; abstract;
 
+    // Thread-safe TLS certificate rotation (#82): affects handshakes
+    // beginning after the call returns; open connections keep their
+    // existing identity. Raises on plaintext listeners, after Shutdown,
+    // or if the new identity cannot be loaded (keeping the old one).
+    procedure ReloadTls(const APkcs12Path, APassphrase: string); virtual;
+
     // The bound port (kernel-assigned when the transport was created
     // with port 0); valid as soon as the constructor returns.
     property Port: Word read FPort;
@@ -310,6 +322,11 @@ function WSTransportNoTls: TWSTransportTls;
 // Pure string work shared by every transport so the three platforms
 // agree byte for byte on what is and is not a literal.
 function WSParseBindAddress(const AText: string): TWSBindAddress;
+
+// Format a network-order IPv4 or IPv6 address into a canonical string
+// literal (IPv4-mapped IPv6 ::ffff:a.b.c.d is rendered as IPv4 a.b.c.d).
+function WSFormatIPv4(AA0, AA1, AA2, AA3: Byte): string;
+function WSFormatIPv6(const ABytes: array of Byte): string;
 
 implementation
 
@@ -492,9 +509,76 @@ begin
       'never resolved)', [AText]);
 end;
 
+function WSFormatIPv4(AA0, AA1, AA2, AA3: Byte): string;
+begin
+  Result := IntToStr(AA0) + '.' + IntToStr(AA1) + '.' +
+    IntToStr(AA2) + '.' + IntToStr(AA3);
+end;
+
+function WSFormatIPv6(const ABytes: array of Byte): string;
+var
+  Words: array[0..7] of Word;
+  I, BestStart, BestLen, CurStart, CurLen: Integer;
+begin
+  if Length(ABytes) < 16 then Exit('');
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d) -> canonical dotted-quad.
+  if (ABytes[0] = 0) and (ABytes[1] = 0) and (ABytes[2] = 0) and
+     (ABytes[3] = 0) and (ABytes[4] = 0) and (ABytes[5] = 0) and
+     (ABytes[6] = 0) and (ABytes[7] = 0) and (ABytes[8] = 0) and
+     (ABytes[9] = 0) and (ABytes[10] = $FF) and (ABytes[11] = $FF) then
+    Exit(WSFormatIPv4(ABytes[12], ABytes[13], ABytes[14], ABytes[15]));
+
+  for I := 0 to 7 do
+    Words[I] := (Word(ABytes[I * 2]) shl 8) or ABytes[I * 2 + 1];
+
+  BestStart := -1;
+  BestLen := 1;
+  CurStart := -1;
+  CurLen := 0;
+  for I := 0 to 7 do
+  begin
+    if Words[I] = 0 then
+    begin
+      if CurStart < 0 then CurStart := I;
+      Inc(CurLen);
+      if CurLen > BestLen then
+      begin
+        BestStart := CurStart;
+        BestLen := CurLen;
+      end;
+    end
+    else
+    begin
+      CurStart := -1;
+      CurLen := 0;
+    end;
+  end;
+
+  Result := '';
+  I := 0;
+  while I < 8 do
+  begin
+    if (BestStart >= 0) and (I = BestStart) then
+    begin
+      if Result = '' then Result := '::' else Result := Result + '::';
+      Inc(I, BestLen);
+      Continue;
+    end;
+    if (Result <> '') and (Result[Length(Result)] <> ':') then
+      Result := Result + ':';
+    Result := Result + LowerCase(IntToHex(Words[I], 1));
+    Inc(I);
+  end;
+end;
+
 procedure TWSTransport.Open;
 begin
   // Readiness-driven transports accept only inside Run; nothing to arm.
+end;
+
+procedure TWSTransport.ReloadTls(const APkcs12Path, APassphrase: string);
+begin
+  raise Exception.Create('TLS is not enabled on this transport');
 end;
 
 procedure TWSTransport.SetPort(AValue: Word);

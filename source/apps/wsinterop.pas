@@ -4353,6 +4353,12 @@ begin
   Sizes.Free;
 end;
 
+function AsRaw(const B: TBytes): RawByteString;
+begin
+  Result := '';
+  if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
+end;
+
 procedure RunServerTlsSection;
 {$ifdef LINUX}
 var
@@ -4755,6 +4761,40 @@ begin
       end;
       FreeAndNil(TlsCli);
       Check(TlsOk, 'tls: the listener still serves wss after both guards fired');
+
+      // Live certificate rotation (#82): bad reload raises EWSTlsServer
+      // and leaves the server serving; valid reload keeps an open
+      // connection echoing and serves new handshakes on the rotated cert.
+      StressPhase := 'tls section: ReloadTls';
+      TlsOk := False;
+      try
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity.p12', 'wrong-passphrase');
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: ReloadTls with bad passphrase raises EWSTlsServer');
+
+      TlsCli := nil;
+      try
+        TlsCli := TWSClient.Create;
+        TlsCli.Connect(TlsUrl);
+        TlsCli.SendText('before-reload');
+        TlsOk := TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'before-reload');
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity.p12', TlsPassphrase);
+        TlsCli.SendText('after-reload');
+        TlsOk := TlsOk and TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'after-reload');
+        TlsCli.Close(1000, '');
+      except
+        on E: Exception do
+        begin
+          TlsOk := False;
+          WriteLn('       reload probe: ', E.Message);
+        end;
+      end;
+      FreeAndNil(TlsCli);
+      Check(TlsOk, 'tls: ReloadTls keeps open wss connection echoing');
     finally
       StressPhase := 'tls section: teardown';
       if TlsSrvT <> nil then
@@ -5255,13 +5295,6 @@ var
   S1, S2: RawByteString;
   I: Integer;
   Deadline: QWord;
-
-  function AsRaw(const B: TBytes): RawByteString;
-  begin
-    Result := '';
-    if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
-  end;
-
 begin
   AStressPhase := 'server-push section';
   Host := TPushHost.Create;
@@ -5333,6 +5366,154 @@ begin
   end;
 end;
 
+type
+  TApiHost = class
+  public
+    SeenUpgradePeer: string;
+    SeenUpgradePort: Word;
+    SeenOpenPeer: string;
+    SeenOpenPort: Word;
+    SeenPath: string;
+    SeenSubproto: string;
+    FragCalls: LongInt;
+    FragBody: RawByteString;
+    ForceInvalidProto: Boolean;
+    function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+    procedure HandleOpen(AConn: TWSConnection);
+    procedure HandleFragment(AConn: TWSConnection;
+      AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+  end;
+
+function TApiHost.HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+begin
+  SeenUpgradePeer := AContext.PeerAddress;
+  SeenUpgradePort := AContext.PeerPort;
+  if ForceInvalidProto then
+    AContext.SelectedProtocol := 'not-offered'
+  else
+    AContext.AddHeader('X-Duetto-Test', 'ok');
+  Result := True;
+end;
+
+procedure TApiHost.HandleOpen(AConn: TWSConnection);
+begin
+  SeenOpenPeer := AConn.PeerAddress;
+  SeenOpenPort := AConn.PeerPort;
+  SeenPath := AConn.Path;
+  SeenSubproto := AConn.Subprotocol;
+  // Server-initiated Ping (#41) and fragmented reply (#42).
+  AConn.Ping('srv-ping');
+  if AConn.BeginMessage(True) then
+  begin
+    AConn.SendFragment(PByte(@RawByteString('frag-')[1]), 5, False);
+    AConn.EndMessage(PByte(@RawByteString('ok')[1]), 2);
+  end;
+end;
+
+procedure TApiHost.HandleFragment(AConn: TWSConnection;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+var
+  S: RawByteString;
+begin
+  InterLockedIncrement(FragCalls);
+  if Len > 0 then
+  begin
+    SetLength(S, Len);
+    Move(P^, S[1], Len);
+    FragBody := FragBody + S;
+  end;
+  if AFinal then
+    AConn.SendText(@FragBody[1], Length(FragBody));
+end;
+
+procedure RunServerApiSection(var AStressPhase: ShortString);
+var
+  ApiSrvT: TServerThread;
+  Host: TApiHost;
+  ApiPort: Word;
+  Fd: Tsocket;
+  Head, Wire, Resp: RawByteString;
+  Eof, ReloadRejected, GotFrag: Boolean;
+  Cli_: TWSClient;
+  IsText: Boolean;
+  Data: TBytes;
+begin
+  AStressPhase := 'server-api section';
+  Host := TApiHost.Create;
+  ApiSrvT := TServerThread.Create(True);
+  ApiSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  ApiSrvT.Srv.SetProtocols(['chat', 'graphql-ws']);
+  ApiSrvT.Srv.OnUpgradeRequest := Host.HandleUpgrade;
+  ApiSrvT.Srv.OnOpen := Host.HandleOpen;
+  ApiSrvT.Srv.OnFragment := Host.HandleFragment;
+  ApiPort := ApiSrvT.Srv.Port;
+  ApiSrvT.Start;
+
+  try
+    // Raw upgrade with Sec-WebSocket-Protocol to verify 101 headers + custom header.
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd,
+      'Sec-WebSocket-Protocol: other, graphql-ws'#13#10, Eof);
+    CloseSocket(Fd);
+    Check(Is101(Head) and
+      (HeaderValue(Head, 'Sec-WebSocket-Protocol') = 'graphql-ws') and
+      (HeaderValue(Head, 'X-Duetto-Test') = 'ok'),
+      'server-api: subprotocol negotiation and custom 101 response header');
+    Check((Host.SeenUpgradePeer = '127.0.0.1') and (Host.SeenUpgradePort > 0) and
+      (Host.SeenOpenPeer = '127.0.0.1') and (Host.SeenOpenPort > 0) and
+      (Host.SeenPath = '/') and (Host.SeenSubproto = 'graphql-ws'),
+      'server-api: PeerAddress/PeerPort, Path and Subprotocol populated');
+
+    // Invalid SelectedProtocol (not offered by client) must be refused 403.
+    Host.ForceInvalidProto := True;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, 'Sec-WebSocket-Protocol: chat'#13#10, Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: unoffered SelectedProtocol refused 403');
+    Host.ForceInvalidProto := False;
+
+    // Client receives server Ping (auto-ponged) + server fragmented 'frag-ok',
+    // then sends a message handled by OnFragment and gets it echoed back.
+    Host.FragCalls := 0;
+    Host.FragBody := '';
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.Connect(Format('ws://127.0.0.1:%d/stream', [ApiPort]));
+      GotFrag := (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'frag-ok');
+      Check(GotFrag and (Host.SeenPath = '/stream'),
+        'server-api: server Ping + fragmented BeginMessage/SendFragment/EndMessage');
+      Cli_.SendText('via-fragment-cb');
+      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        (AsRaw(Data) = 'via-fragment-cb') and (Host.FragCalls >= 1),
+        'server-api: OnFragment streams inbound messages');
+      Cli_.Close(1000, 'done');
+    finally
+      Cli_.Free;
+    end;
+
+    // ReloadTls on a plaintext server must raise.
+    ReloadRejected := False;
+    try
+      ApiSrvT.Srv.ReloadTls('missing.p12', '');
+    except
+      on Exception do ReloadRejected := True;
+    end;
+    Check(ReloadRejected, 'server-api: ReloadTls on plaintext server raises');
+  finally
+    ApiSrvT.Terminate;
+    ApiSrvT.Srv.Stop;
+    ApiSrvT.WaitFor;
+    ApiSrvT.Srv.Free;
+    ApiSrvT.Free;
+    Host.Free;
+  end;
+  Wire := '';
+  Resp := '';
+  if Wire <> Resp then ;
+end;
+
 begin
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
@@ -5390,6 +5571,7 @@ begin
   RunHandlerFaultSection(StressPhase);
   RunStartSection(StressPhase);
   RunServerPushSection(StressPhase);
+  RunServerApiSection(StressPhase);
   RunServerTlsSection;
   RunStressSection;
   for I := 0 to High(Linger) do

@@ -106,6 +106,16 @@ function WSIocpArmAccept(AListenSocket: TSocket; AFamily: Integer;
   ABuffer: Pointer; AOverlapped: POverlapped;
   out AAcceptSocket: TSocket): Boolean;
 
+// Finalize an AcceptEx socket (SO_UPDATE_ACCEPT_CONTEXT, TCP_NODELAY)
+// and read its peer IP literal and port. Returns False if
+// SO_UPDATE_ACCEPT_CONTEXT failed.
+function WSIocpFinishAccept(AAcceptedSocket, AListenSocket: TSocket;
+  out AAddr: string; out APort: Word): Boolean;
+
+// Shorten ATimeout while an accept backoff or connection deadline is live.
+function WSIocpBoundWait(ATimeout: DWORD; AHasAcceptBackoff: Boolean;
+  ATimedCount: Integer; AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
+
 {$endif}
 
 implementation
@@ -292,6 +302,57 @@ begin
     AAcceptSocket := INVALID_SOCKET;
     if (Err <> WSAECONNRESET) and (Err <> WSAECONNABORTED) then Exit;
   until False;
+end;
+
+function WSIocpFinishAccept(AAcceptedSocket, AListenSocket: TSocket;
+  out AAddr: string; out APort: Word): Boolean;
+var
+  Buf: array[0..127] of Byte;
+  Len, One: Integer;
+  SA: PSockAddrIn;
+  SA6: PSockAddrIn6;
+  B4: PByte;
+  B6: array[0..15] of Byte;
+begin
+  AAddr := '';
+  APort := 0;
+  if WinSock2.setsockopt(AAcceptedSocket, SOL_SOCKET,
+      SO_UPDATE_ACCEPT_CONTEXT, @AListenSocket,
+      SizeOf(AListenSocket)) <> 0 then
+    Exit(False);
+  One := 1;
+  WinSock2.setsockopt(AAcceptedSocket, IPPROTO_TCP, TCP_NODELAY,
+    @One, SizeOf(One));
+  Result := True;
+  Len := SizeOf(Buf);
+  if WinSock2.getpeername(AAcceptedSocket, PSockAddr(@Buf[0])^, Len) <> 0 then Exit;
+  if Len < SizeOf(Word) then Exit;
+  SA := @Buf[0];
+  if (SA^.sin_family = AF_INET) and (Len >= SizeOf(TSockAddrIn)) then
+  begin
+    B4 := @SA^.sin_addr;
+    AAddr := WSFormatIPv4(B4[0], B4[1], B4[2], B4[3]);
+    APort := ntohs(SA^.sin_port);
+  end
+  else if (SA^.sin_family = AF_INET6) and (Len >= SizeOf(TSockAddrIn6)) then
+  begin
+    SA6 := @Buf[0];
+    Move(SA6^.sin6_addr, B6[0], 16);
+    AAddr := WSFormatIPv6(B6);
+    APort := ntohs(SA6^.sin6_port);
+  end;
+end;
+
+function WSIocpBoundWait(ATimeout: DWORD; AHasAcceptBackoff: Boolean;
+  ATimedCount: Integer; AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
+begin
+  Result := ATimeout;
+  if AHasAcceptBackoff then
+    if (Result = InfiniteWait) or (Result > AAcceptBackoffMs) then
+      Result := AAcceptBackoffMs;
+  if ATimedCount <= 0 then Exit;
+  if (Result = InfiniteWait) or (Result > ADeadlinePollMs) then
+    Result := ADeadlinePollMs;
 end;
 
 {$endif}
