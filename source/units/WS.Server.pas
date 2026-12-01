@@ -812,7 +812,10 @@ begin
     raise Exception.CreateFmt('invalid HTTP response header name ''%s''', [AName]);
   if HandshakeIsReservedServerHeader(AName) then
     raise Exception.CreateFmt('reserved HTTP response header ''%s''', [AName]);
-  if HandshakeHasHeaderName(ResponseHeaders, AName) then
+  // RFC 9110 §5.3 / RFC 6265 §3: multiple Set-Cookie headers cannot be folded
+  // into a single comma-separated value and are explicitly allowed.
+  if (not SameText(AName, 'Set-Cookie')) and
+     HandshakeHasHeaderName(ResponseHeaders, AName) then
     raise Exception.CreateFmt('duplicate HTTP response header ''%s''', [AName]);
   if not HandshakeValidHeaderValue(AValue) then
     raise Exception.CreateFmt('invalid HTTP response header value for ''%s''', [AName]);
@@ -840,7 +843,7 @@ begin
       Val_ := Copy(Line, Colon + 1, MaxInt);
       if (not HandshakeValidHeaderName(Name_)) or
          HandshakeIsReservedServerHeader(Name_) or
-         HandshakeHasHeaderName(Seen, Name_) or
+         ((not SameText(Name_, 'Set-Cookie')) and HandshakeHasHeaderName(Seen, Name_)) or
          (not HandshakeValidHeaderValue(Val_)) then
         Exit(False);
       Seen := Seen + Name_ + ': '#13#10;

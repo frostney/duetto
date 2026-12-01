@@ -1024,6 +1024,10 @@ begin
   if not ForceDirectories(ADir) then Exit;
   Cnf := TStringList.Create;
   try
+    // [req] + [req_dn] required by macOS built-in LibreSSL openssl req -config.
+    Cnf.Add('[req]');
+    Cnf.Add('distinguished_name = req_dn');
+    Cnf.Add('[req_dn]');
     Cnf.Add('[ca_ext]');
     Cnf.Add('basicConstraints = critical, CA:TRUE');
     Cnf.Add('keyUsage = critical, keyCertSign, cRLSign');
@@ -2581,7 +2585,7 @@ var
   Url, Error: string;
   I, Elapsed, RaceMs, ShortRaceMs: Integer;
   T0: QWord;
-  Full, RaceOk, ShortRaceOk: Boolean;
+  Full, RaceOk, ShortRaceOk, MultiSlotRaceOk: Boolean;
 begin
   Listener := OpenLoopbackListener(ListenPort);
   if Listener < 0 then
@@ -2620,6 +2624,7 @@ begin
   // pending.
   RaceOk := False;
   ShortRaceOk := False;
+  MultiSlotRaceOk := False;
   RaceMs := -1;
   ShortRaceMs := -1;
   LiveListener := OpenLoopbackListener(LivePort);
@@ -2659,6 +2664,26 @@ begin
               WriteLn('       happy-eyeballs short-budget race: ', E.Message);
           end;
         end;
+        // >8 concurrent pending slots (MaxRaceSlots = 64): 9 pending
+        // endpoints ahead of a 10th live endpoint must still launch and win.
+        CloseSocket(LiveListener);
+        LiveListener := OpenLoopbackListener(LivePort);
+        if LiveListener >= 0 then
+        begin
+          try
+            RaceSock := WSClientConnectEndpoints(
+              ['127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1',
+               '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1'],
+              [ListenPort, ListenPort, ListenPort, ListenPort, ListenPort,
+               ListenPort, ListenPort, ListenPort, ListenPort, LivePort], 3500);
+            MultiSlotRaceOk := (RaceSock <> WSSocketInvalid) and
+              (WaitSocket(LiveListener, False, 200) > 0);
+            CloseSocketHandle(RaceSock);
+          except
+            on E: Exception do
+              WriteLn('       happy-eyeballs 10-slot race: ', E.Message);
+          end;
+        end;
       end;
     finally
       if LiveListener >= 0 then CloseSocket(LiveListener);
@@ -2680,6 +2705,8 @@ begin
       'client: Happy Eyeballs v2 connects fallback while first address stays pending');
     Check(ShortRaceOk,
       'client: Happy Eyeballs v2 shortens stagger when ConnectTimeoutMs < 250 ms');
+    Check(MultiSlotRaceOk,
+      'client: Happy Eyeballs v2 launches 10th endpoint past 9 pending slots (MaxRaceSlots = 64)');
   end;
 end;
 
@@ -5845,6 +5872,8 @@ type
     FragCalls: LongInt;
     FragBody: RawByteString;
     ForceInvalidProto: Boolean;
+    HeaderMode: Integer; // 0=normal, 1=multi Set-Cookie, 2=reserved, 3=dup
+    CorkPendingObserved: NativeInt;
     function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
     procedure HandleOpen(AConn: TWSConnection);
     procedure HandleFragment(AConn: TWSConnection;
@@ -5857,6 +5886,15 @@ begin
   SeenUpgradePort := AContext.PeerPort;
   if ForceInvalidProto then
     AContext.SelectedProtocol := 'not-offered'
+  else if HeaderMode = 1 then
+  begin
+    AContext.AddHeader('Set-Cookie', 'a=1; Path=/');
+    AContext.AddHeader('Set-Cookie', 'b=2; Path=/');
+  end
+  else if HeaderMode = 2 then
+    AContext.ResponseHeaders := 'Content-Length: 0'#13#10
+  else if HeaderMode = 3 then
+    AContext.ResponseHeaders := 'X-Dup: 1'#13#10'x-dup: 2'#13#10
   else
     AContext.AddHeader('X-Duetto-Test', 'ok');
   Result := True;
@@ -5890,7 +5928,12 @@ begin
     FragBody := FragBody + S;
   end;
   if AFinal then
+  begin
     AConn.SendText(@FragBody[1], Length(FragBody));
+    // Inside IngestAndFlush with MaxPendingOutput = 0 (unbounded), a small
+    // reply stays corked in FProto.OutPending until the read finishes.
+    CorkPendingObserved := AConn.PendingOutput;
+  end;
 end;
 
 procedure RunServerApiSection(var AStressPhase: ShortString);
@@ -5941,10 +5984,39 @@ begin
       'server-api: unoffered SelectedProtocol refused 403');
     Host.ForceInvalidProto := False;
 
+    // Multiple Set-Cookie response headers are allowed (RFC 9110 §5.3 / RFC 6265 §3).
+    Host.HeaderMode := 1;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Is101(Head) and
+      (Pos('Set-Cookie: a=1; Path=/', Head) > 0) and
+      (Pos('Set-Cookie: b=2; Path=/', Head) > 0),
+      'server-api: multiple Set-Cookie response headers allowed');
+
+    // Reserved or duplicate non-Set-Cookie ResponseHeaders are refused 403.
+    Host.HeaderMode := 2;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: reserved ResponseHeaders refused 403');
+
+    Host.HeaderMode := 3;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: duplicate non-Set-Cookie ResponseHeaders refused 403');
+    Host.HeaderMode := 0;
+
     // Client receives server Ping (auto-ponged) + server fragmented 'frag-ok',
     // then sends a message handled by OnFragment and gets it echoed back.
+    // MaxPendingOutput = 0 (unbounded) must keep write corking active.
+    ApiSrvT.Srv.MaxPendingOutput := 0;
     Host.FragCalls := 0;
     Host.FragBody := '';
+    Host.CorkPendingObserved := 0;
     Cli_ := TWSClient.Create;
     try
       Cli_.Connect(Format('ws://127.0.0.1:%d/stream', [ApiPort]));
@@ -5956,6 +6028,8 @@ begin
       Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
         (AsRaw(Data) = 'via-fragment-cb') and (Host.FragCalls >= 1),
         'server-api: OnFragment streams inbound messages');
+      Check(Host.CorkPendingObserved > 0,
+        'server-api: write corking stays active when MaxPendingOutput = 0');
       Cli_.Close(1000, 'done');
     finally
       Cli_.Free;
@@ -5969,10 +6043,12 @@ begin
       on Exception do ReloadRejected := True;
     end;
     Check(ReloadRejected, 'server-api: ReloadTls on plaintext server raises');
+    Check(not ApiSrvT.Srv.Stopped, 'server-api: Stopped is False while running');
   finally
     ApiSrvT.Terminate;
     ApiSrvT.Srv.Stop;
     ApiSrvT.WaitFor;
+    Check(ApiSrvT.Srv.Stopped, 'server-api: Stopped is True after Stop');
     ApiSrvT.Srv.Free;
     ApiSrvT.Free;
     Host.Free;
@@ -6231,21 +6307,33 @@ begin
 end;
 {$endif}{$endif}
 
-// Connect/close churn test (#108): warm up 50 cycles, then run 300
-// connect -> echo -> close cycles and assert resident memory stays flat
-// (growth < 8 MiB on platforms that report RSS).
+// Connect/close churn test (#108): run 1,000 warm-up cycles then 1,000
+// measured connect -> echo -> close cycles, asserting the slope between N
+// and 2N:
+// - FPC heap growth < 256 B/connection on every platform (catches any
+//   duetto/Pascal connection or timer retention, including the old 10 s
+//   dispatch_after hold on macOS).
+// - Process RSS growth < 1 KiB/connection on Linux (catches C/OpenSSL/kernel
+//   leaks as well). On macOS, Network.framework itself retains ~7.5 KiB per
+//   accepted ephemeral client port in NWConcrete_nw_association even in a
+//   minimal C ARC nw_listener; its RSS delta is logged for visibility while
+//   duetto's own FPC heap slope is strictly gated.
 procedure RunChurnRssSection;
 const
-  WarmupCycles = 50;
-  ChurnCycles = 300;
-  MaxRssGrowthBytes = 8 * 1024 * 1024;
+  WarmupCycles = 1000;
+  ChurnCycles = 1000;
+  MaxHeapGrowthBytes = 256 * ChurnCycles;
+  {$ifdef LINUX}
+  MaxLinuxRssGrowthBytes = 1024 * ChurnCycles;
+  {$endif}
 var
   ChurnSrvT: TServerThread;
   ChurnEcho: TEcho;
   ChurnCli: TWSClient;
   ChurnUrl: string;
   Cycle: Integer;
-  RssBefore, RssAfter, Growth: Int64;
+  HeapBefore, HeapAfter, HeapGrowth: Int64;
+  RssBefore, RssAfter, RssGrowth: Int64;
   AllOk, TextFlag: Boolean;
   Reply: TBytes;
 begin
@@ -6272,7 +6360,8 @@ begin
         ChurnCli.Free;
       end;
     end;
-    Sleep(50);
+    Sleep(100);
+    HeapBefore := Int64(GetFPCHeapStatus.CurrHeapUsed);
     RssBefore := CurrentRssBytes;
     for Cycle := 1 to ChurnCycles do
     begin
@@ -6288,18 +6377,31 @@ begin
         ChurnCli.Free;
       end;
     end;
-    Sleep(100);
+    Sleep(200);
+    HeapAfter := Int64(GetFPCHeapStatus.CurrHeapUsed);
     RssAfter := CurrentRssBytes;
+    HeapGrowth := HeapAfter - HeapBefore;
+    Check(AllOk and (HeapGrowth < MaxHeapGrowthBytes),
+      Format('churn: %d->%d connect/close cycles stay flat in FPC heap (before=%d KiB, after=%d KiB, delta=%d B) (#108)',
+        [WarmupCycles, WarmupCycles + ChurnCycles,
+         HeapBefore div 1024, HeapAfter div 1024, HeapGrowth]));
+    {$ifdef LINUX}
     if (RssBefore > 0) and (RssAfter > 0) then
     begin
-      Growth := RssAfter - RssBefore;
-      Check(AllOk and (Growth < MaxRssGrowthBytes),
-        Format('churn: %d connect/close cycles stay flat in RSS (before=%d KiB, after=%d KiB, delta=%d KiB) (#108)',
-          [ChurnCycles, RssBefore div 1024, RssAfter div 1024, Growth div 1024]));
-    end
-    else
-      Check(AllOk, Format('churn: %d connect/close cycles all succeeded (#108)',
-        [ChurnCycles]));
+      RssGrowth := RssAfter - RssBefore;
+      Check(RssGrowth < MaxLinuxRssGrowthBytes,
+        Format('churn: %d->%d connect/close cycles stay flat in Linux RSS (before=%d KiB, after=%d KiB, delta=%d KiB) (#108)',
+          [WarmupCycles, WarmupCycles + ChurnCycles,
+           RssBefore div 1024, RssAfter div 1024, RssGrowth div 1024]));
+    end;
+    {$else}
+    if (RssBefore > 0) and (RssAfter > 0) then
+    begin
+      RssGrowth := RssAfter - RssBefore;
+      WriteLn(Format('       churn RSS diagnostic (OS Network.framework association cache): before=%d KiB, after=%d KiB, delta=%d KiB',
+        [RssBefore div 1024, RssAfter div 1024, RssGrowth div 1024]));
+    end;
+    {$endif}
   finally
     StopServerThread(ChurnSrvT);
     ChurnEcho.Free;

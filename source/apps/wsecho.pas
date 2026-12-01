@@ -328,6 +328,11 @@ begin
                 WriteLn(ErrOutput, 'wsecho: TLS reload failed: ', E.Message);
             end;
         end;
+        // wsecho never calls Srv.Stop itself, so reaching Srv.Stopped means
+        // the listener failed (for example after a failed TLS reload rollback);
+        // exit non-zero so a supervisor restarts it.
+        if Srv.Stopped then
+          ExitCode := 1;
       end
       else
       {$endif}

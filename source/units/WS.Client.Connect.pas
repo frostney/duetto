@@ -45,10 +45,10 @@ function WaitSocket(ASock: TWSPlatformSocket; AWrite: Boolean;
 function WSClientResolveAndConnect(const AUrl: TWSUrl;
   ATimeoutMs: Integer): TWSPlatformSocket;
 
-// Race an explicit ordered list of (Host, Port) endpoints through the
-// same Happy Eyeballs v2 racer as WSClientResolveAndConnect. Returns a
-// blocking, configured socket for the first winner or raises
-// EWSClientConnect.
+// Supported low-level endpoint racer (also used by wsinterop to exercise
+// RFC 8305 Happy Eyeballs v2 deterministically without DNS): races an
+// explicit ordered list of (Host, Port) endpoints and returns a blocking,
+// configured socket for the first winner or raises EWSClientConnect.
 function WSClientConnectEndpoints(const AHosts: array of string;
   const APorts: array of Word; ATimeoutMs: Integer): TWSPlatformSocket;
 

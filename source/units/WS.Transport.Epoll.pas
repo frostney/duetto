@@ -132,6 +132,7 @@ type
     FRunning: Boolean;
     FStopping: Boolean;
     FShutdownDone: Boolean;
+    FFatalError: string;
     FNextId: NativeUInt;
     // TLS: one context for the listener's whole life, nil when off.
     FTlsContext: TTransportSecurityServerContext;
@@ -1375,6 +1376,9 @@ var
   Wake: UInt64;
   HadWake: Boolean;
 begin
+  // Sticky fatal error: matches IOCP and Network.framework (ADR-0007).
+  if FFatalError <> '' then
+    raise EWSTransport.Create(FFatalError);
   // Sticky Stop: matches IOCP and Network.framework (#47).
   if FStopping then Exit;
   FRunning := True;
@@ -1397,10 +1401,11 @@ begin
       if Err = ESysEINTR then Continue;
       // Report persistent epoll_wait errors rather than returning silently
       // as if Stop had been called (#48).
+      FFatalError := Format('epoll_wait failed: %s (%d)',
+        [SysErrorMessage(Err), Err]);
       FRunning := False;
       FStopping := True;
-      raise EWSTransport.CreateFmt('epoll_wait failed: %s (%d)',
-        [SysErrorMessage(Err), Err]);
+      raise EWSTransport.Create(FFatalError);
     end;
     if (FAcceptBackoffUntil <> 0) and (WSMonotonicMs >= FAcceptBackoffUntil) then
       ListenerArm(True);
