@@ -113,6 +113,7 @@ type
     // queued for this connection, cleared just before AProc runs so a
     // concurrent producer event schedules a fresh wake and never misses.
     FWakePending: LongInt;
+    FCorked: Boolean;
     procedure Reschedule;
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
@@ -546,6 +547,7 @@ const
   // two-element sendmsg ran ~2% behind copy + send at 20 B, and the two
   // were level at 1 KiB.
   DirectSendMin = 1024;
+  CorkFlushThreshold = 32 * 1024;
   RegistryGrowth = 64;
   DefaultHandshakeTimeoutMs = 10000;
   DefaultCloseTimeoutMs = 10000;
@@ -784,6 +786,12 @@ begin
       FProto.SendText(P, ALen)
     else
       FProto.SendBinary(P, ALen);
+    // Inside IngestAndFlush, coalesce small replies into the single
+    // FlushConn at the end of the read (unless buffered bytes reach the
+    // flush threshold or output cap).
+    if FCorked and (FProto.OutPending < CorkFlushThreshold) and
+       (FProto.OutPending < FServer.FMaxPendingOutput) then
+      Exit(True);
     Exit(FServer.FlushConn(Self));
   end;
   // Same drop contract as FlushConn: -1 = dead, dropped here.
@@ -1394,6 +1402,7 @@ begin
   // pipelined frames still unparsed); the deferred teardown runs here,
   // with Ingest unwound and the object safe to free.
   AConn.FInDelivery := True;
+  AConn.FCorked := True;
   // One exception frame per read, not one per message: a raising
   // OnMessage abandons the rest of this run mid-loop, and FFaulted keeps
   // the abandoned machine from ever being fed again (HandleData).
@@ -1403,6 +1412,7 @@ begin
     HandlerRaised(AConn);
     IngestOk := False;
   end;
+  AConn.FCorked := False;
   AConn.FInDelivery := False;
   // A handler fault settles here; a protocol failure below — both get
   // their close frame out, then die.

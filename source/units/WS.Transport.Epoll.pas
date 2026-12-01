@@ -130,6 +130,7 @@ type
     FRecv: TBytes;                   // shared read buffer
     FPosts: TWSPostQueue;            // cross-thread SubmitPost hand-off
     FRunning: Boolean;
+    FStopping: Boolean;
     FShutdownDone: Boolean;
     FNextId: NativeUInt;
     // TLS: one context for the listener's whole life, nil when off.
@@ -187,7 +188,10 @@ implementation
 
 const
   ConnTableGrowth = 64;
-  EFD_NONBLOCK = $800;
+  EFD_NONBLOCK = O_NONBLOCK;
+  EFD_CLOEXEC = O_CLOEXEC;
+  IPPROTO_IPV6_LIN = 41;
+  IPV6_V6ONLY_LIN = 26;
   // Granularity of the deadline sweep. Only ever shortens an
   // epoll_wait that would otherwise park, and only while at least one
   // connection carries a deadline — a plaintext listener never sees it.
@@ -244,6 +248,15 @@ var
 begin
   Fl := FpFcntl(AFd, F_GETFL, 0);
   FpFcntl(AFd, F_SETFL, Fl or O_NONBLOCK);
+end;
+
+procedure SetCloExec(AFd: Integer);
+var
+  Fl: Integer;
+begin
+  Fl := FpFcntl(AFd, F_GETFD, 0);
+  if Fl >= 0 then
+    FpFcntl(AFd, F_SETFD, Fl or FD_CLOEXEC);
 end;
 
 procedure SetNoDelay(AFd: Integer);
@@ -657,8 +670,12 @@ begin
   if Bind.Family = wbfInet6 then Family := AF_INET6 else Family := AF_INET;
   FListenFd := fpSocket(Family, SOCK_STREAM, 0);
   if FListenFd < 0 then raise Exception.Create('socket() failed');
+  SetCloExec(FListenFd);
   One := 1;
   fpSetSockOpt(FListenFd, SOL_SOCKET, SO_REUSEADDR, @One, SizeOf(One));
+  if Bind.Family = wbfInet6 then
+    // Explicit IPV6_V6ONLY=1 aligns '::' bind with Windows IOCP (#47).
+    fpSetSockOpt(FListenFd, IPPROTO_IPV6_LIN, IPV6_V6ONLY_LIN, @One, SizeOf(One));
 
   // Accept never interprets the peer address (fpAccept with nil), so
   // the family only has to be right here and in the getsockname below.
@@ -705,22 +722,24 @@ begin
 
   FEpFd := epoll_create(1024);
   if FEpFd < 0 then raise Exception.Create('epoll_create failed');
+  SetCloExec(FEpFd);
   Ev.events := EPOLLIN;
   // Special fds ride the same u64 as connection events with a zero
   // generation tag; Ev is a stack local, so data.fd alone would leave
   // garbage in the tag half.
   Ev.data.u64 := QWord(Cardinal(FListenFd));
-  epoll_ctl(FEpFd, EPOLL_CTL_ADD, FListenFd, @Ev);
+  if epoll_ctl(FEpFd, EPOLL_CTL_ADD, FListenFd, @Ev) < 0 then
+    raise Exception.Create('epoll_ctl(ADD listen) failed');
 
   // Stop() must unblock a Run(-1) parked in epoll_wait from another
   // thread; an eventfd in the interest set is the wakeup channel.
-  FWakeFd := C_eventfd(0, EFD_NONBLOCK);
-  if FWakeFd >= 0 then
-  begin
-    Ev.events := EPOLLIN;
-    Ev.data.u64 := QWord(Cardinal(FWakeFd));
-    epoll_ctl(FEpFd, EPOLL_CTL_ADD, FWakeFd, @Ev);
-  end;
+  FWakeFd := C_eventfd(0, EFD_NONBLOCK or EFD_CLOEXEC);
+  if FWakeFd < 0 then
+    raise Exception.Create('eventfd failed');
+  Ev.events := EPOLLIN;
+  Ev.data.u64 := QWord(Cardinal(FWakeFd));
+  if epoll_ctl(FEpFd, EPOLL_CTL_ADD, FWakeFd, @Ev) < 0 then
+    raise Exception.Create('epoll_ctl(ADD eventfd) failed');
   // Last: with one descriptor left, the reserve must not be what takes
   // it from the eventfd.
   OpenReserveFd;
@@ -936,7 +955,12 @@ var
 begin
   Shed := 0;
   repeat
+    {$if declared(syscall_nr_accept4)}
+    Fd := Do_SysCall(syscall_nr_accept4, TSysParam(FListenFd), 0, 0,
+      TSysParam(O_NONBLOCK or O_CLOEXEC));
+    {$else}
     Fd := fpAccept(FListenFd, nil, nil);
+    {$endif}
     if Fd < 0 then
     begin
       Err := fpGetErrno;
@@ -965,7 +989,10 @@ begin
         Exit; // EAGAIN: drained
       end;
     end;
+    {$if not declared(syscall_nr_accept4)}
     SetNonBlocking(Fd);
+    SetCloExec(Fd);
+    {$endif}
     SetNoDelay(Fd);
     Conn := TWSEpollConn.Create;
     Conn.FTransport := Self;
@@ -996,7 +1023,13 @@ begin
     Track(Conn);
     Ev.events := EPOLLIN;
     Ev.data.u64 := ConnEventData(Conn);
-    epoll_ctl(FEpFd, EPOLL_CTL_ADD, Fd, @Ev);
+    if epoll_ctl(FEpFd, EPOLL_CTL_ADD, Fd, @Ev) < 0 then
+    begin
+      // ENOSPC / max_user_watches: do not leave a deaf fd tracked (#48).
+      Untrack(Conn);
+      Conn.Free;
+      Continue;
+    end;
     // The handshake clock starts at accept and is enforced by the
     // reactor, not by lwpt: a peer that connects and says nothing is
     // exactly the case no TLS engine can time out for us.
@@ -1296,7 +1329,10 @@ var
   Conn: TWSEpollConn;
   Gen: NativeUInt;
   Wake: UInt64;
+  HadWake: Boolean;
 begin
+  // Sticky Stop: matches IOCP and Network.framework (#47).
+  if FStopping then Exit;
   FRunning := True;
   repeat
     // A parked Run(-1) cannot notice a deadline pass. While any
@@ -1311,18 +1347,26 @@ begin
     if FAcceptBackoffUntil <> 0 then
       if (Wait < 0) or (Wait > AcceptBackoffMs) then Wait := AcceptBackoffMs;
     N := epoll_wait(FEpFd, @Evs[0], Length(Evs), Wait);
+    if N < 0 then
+    begin
+      if fpGetErrno = ESysEINTR then Continue;
+      // Guard persistent epoll_wait errors against spinning (#48).
+      FRunning := False;
+      Break;
+    end;
     if (FAcceptBackoffUntil <> 0) and (WSMonotonicMs >= FAcceptBackoffUntil) then
       ListenerArm(True);
+    HadWake := False;
     for I := 0 to N - 1 do
     begin
       Fd := Integer(Cardinal(Evs[I].data.u64)); // low half: the fd
       if Fd = FWakeFd then
       begin
         fpRead(FWakeFd, Wake, SizeOf(Wake)); // drain the counter
-        // The eventfd serves two producers: Stop (the loop condition
-        // sees FRunning = False) and SubmitPost (deliver now, on this
-        // thread, serialized with every other completion).
-        DeliverPosts(FPosts.Drain, False);
+        // Defer DeliverPosts until after socket events in this batch so
+        // timely inbound traffic (e.g. a pong) updates activity before a
+        // queued sweeper CheckClock runs (#101).
+        HadWake := True;
         Continue;
       end;
       if Fd = FListenFd then
@@ -1353,27 +1397,27 @@ begin
       end;
       if (Evs[I].events and EPOLLOUT) <> 0 then
       begin
+        // Leave EPOLLOUT armed in the kernel across OnSendReady: if the
+        // callback hits EAGAIN again, SendFailed re-sets FWantWrite and
+        // ApplyInterest sees no mask change (zero epoll_ctl syscalls
+        // under steady backpressure). If the write drained, ApplyInterest
+        // below drops EPOLLOUT once.
         Conn.FWantWrite := False;
-        Conn.ApplyInterest;
         // Same invariant as HandleReadable: the fd stays ours only
         // while the table occupant is the generation we dispatched.
         // Capture the Id before the callback — Conn may be freed by it.
         Gen := Conn.Id;
         if Assigned(OnSendReady) then OnSendReady(Conn);
         if (FConns[Fd] = nil) or (FConns[Fd].Id <> Gen) then Continue;
+        Conn.ApplyInterest;
       end;
       if (Evs[I].events and EPOLLIN) <> 0 then
         HandleReadable(Conn);
     end;
     MaybeSweepDeadlines;
-    // Wake-independent backstop (once per batch, never per event): a
-    // post whose eventfd wake was lost, or that landed after this
-    // round's drain, is picked up on the next readiness event. Not
-    // absolute: an idle Run(-1) reactor with a lost wake produces no
-    // batch, so that post waits for traffic or Shutdown — acceptable
-    // because eventfd loss is only the (self-healing) saturated-counter
-    // case. The dirty HasPending read costs one branch per epoll_wait.
-    if FPosts.HasPending then DeliverPosts(FPosts.Drain, False);
+    // Deliver posts after socket events in this batch (#101); also acts
+    // as the wake-independent backstop via HasPending.
+    if HadWake or FPosts.HasPending then DeliverPosts(FPosts.Drain, False);
   until (not FRunning) or (ATimeoutMs >= 0);
 end;
 
@@ -1381,6 +1425,7 @@ procedure TWSEpollTransport.Stop;
 var
   One: UInt64;
 begin
+  FStopping := True;
   FRunning := False;
   if FWakeFd >= 0 then
   begin
