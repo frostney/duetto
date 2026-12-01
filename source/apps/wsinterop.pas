@@ -6426,13 +6426,26 @@ end;
 // server, Network.framework GCD queues, IOCP workers).
 var
   GBaseMM: TMemoryManager;
+  {$ifdef CPU64}
   GLiveHeapBytes: Int64;
+  {$else}
+  GLiveHeapBytes: LongInt;
+  {$endif}
+
+function AddLiveHeapBytes(ADelta: PtrInt): Int64;
+begin
+  {$ifdef CPU64}
+  Result := InterLockedExchangeAdd64(GLiveHeapBytes, Int64(ADelta));
+  {$else}
+  Result := InterLockedExchangeAdd(GLiveHeapBytes, LongInt(ADelta));
+  {$endif}
+end;
 
 function TrackGetMem(ASize: PtrUInt): Pointer;
 begin
   Result := GBaseMM.GetMem(ASize);
   if Result <> nil then
-    InterLockedExchangeAdd64(GLiveHeapBytes, Int64(GBaseMM.MemSize(Result)));
+    AddLiveHeapBytes(PtrInt(GBaseMM.MemSize(Result)));
 end;
 
 function TrackFreeMem(APtr: Pointer): PtrUInt;
@@ -6442,7 +6455,7 @@ begin
   if APtr <> nil then
   begin
     Sz := GBaseMM.MemSize(APtr);
-    InterLockedExchangeAdd64(GLiveHeapBytes, -Int64(Sz));
+    AddLiveHeapBytes(-PtrInt(Sz));
   end;
   Result := GBaseMM.FreeMem(APtr);
 end;
@@ -6454,7 +6467,7 @@ begin
   if APtr <> nil then
   begin
     Sz := GBaseMM.MemSize(APtr);
-    InterLockedExchangeAdd64(GLiveHeapBytes, -Int64(Sz));
+    AddLiveHeapBytes(-PtrInt(Sz));
   end;
   Result := GBaseMM.FreeMemSize(APtr, ASize);
 end;
@@ -6474,7 +6487,7 @@ begin
   Result := GBaseMM.ReAllocMem(APtr, ASize);
   if Result <> nil then NewSz := GBaseMM.MemSize(Result) else NewSz := 0;
   if NewSz <> OldSz then
-    InterLockedExchangeAdd64(GLiveHeapBytes, Int64(NewSz) - Int64(OldSz));
+    AddLiveHeapBytes(PtrInt(NewSz) - PtrInt(OldSz));
 end;
 
 procedure InstallTrackingMemoryManager;
@@ -6493,7 +6506,7 @@ end;
 
 function CurrentLiveHeapBytes: Int64;
 begin
-  Result := InterLockedExchangeAdd64(GLiveHeapBytes, 0);
+  Result := AddLiveHeapBytes(0);
 end;
 
 // Connect/close churn test (#108): run 1,000 warm-up cycles then 1,000
