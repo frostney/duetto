@@ -190,6 +190,7 @@ const
   ConnTableGrowth = 64;
   EFD_NONBLOCK = O_NONBLOCK;
   EFD_CLOEXEC = O_CLOEXEC;
+  FD_CLOEXEC_LIN = 1;
   IPPROTO_IPV6_LIN = 41;
   IPV6_V6ONLY_LIN = 26;
   // Granularity of the deadline sweep. Only ever shortens an
@@ -256,7 +257,7 @@ var
 begin
   Fl := FpFcntl(AFd, F_GETFD, 0);
   if Fl >= 0 then
-    FpFcntl(AFd, F_SETFD, Fl or FD_CLOEXEC);
+    FpFcntl(AFd, F_SETFD, Fl or FD_CLOEXEC_LIN);
 end;
 
 procedure SetNoDelay(AFd: Integer);

@@ -124,13 +124,16 @@ var
 procedure EnsureGQCSEx;
 var
   Kernel32: HMODULE;
+  Proc: Pointer;
 begin
   if GQCSExResolved then Exit;
   GQCSExResolved := True;
   Kernel32 := GetModuleHandle('kernel32.dll');
   if Kernel32 <> 0 then
-    Pointer(C_GetQueuedCompletionStatusEx) :=
-      GetProcAddress(Kernel32, 'GetQueuedCompletionStatusEx');
+  begin
+    Proc := GetProcAddress(Kernel32, 'GetQueuedCompletionStatusEx');
+    C_GetQueuedCompletionStatusEx := TGetQueuedCompletionStatusExFn(Proc);
+  end;
 end;
 
 function WSIocpPostRetry(ACompletionPort: THandle; AKey: PtrUInt;
