@@ -130,6 +130,24 @@ type
     procedure TestRemainderForEveryTakenCount;
   end;
 
+  TFragSink = class
+  public
+    Calls: Integer;
+    FirstFlags: array of Boolean;
+    FinalFlags: array of Boolean;
+    Collected: RawByteString;
+    LastText: Boolean;
+    procedure OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
+  end;
+
+  TProtoStreaming = class(TTestSuite)
+  public
+    procedure SetupTests; override;
+    procedure TestFragmentedSendWithPingInterleave;
+    procedure TestOnFragmentStreamingReceive;
+    procedure TestOnFragmentOversizeRejected;
+  end;
+
   TProtoDeflate = class(TTestSuite)
   public
     procedure SetupTests; override;
@@ -1621,6 +1639,118 @@ begin
   Test('untaken tail queued for every taken count', TestRemainderForEveryTakenCount);
 end;
 
+procedure TFragSink.OnFrag(AText, AFirst, AFinal: Boolean; P: PByte;
+  ALen: NativeInt);
+var
+  S: RawByteString;
+begin
+  LastText := AText;
+  SetLength(FirstFlags, Calls + 1);
+  SetLength(FinalFlags, Calls + 1);
+  FirstFlags[Calls] := AFirst;
+  FinalFlags[Calls] := AFinal;
+  Inc(Calls);
+  if ALen > 0 then
+  begin
+    SetLength(S, ALen);
+    Move(P^, S[1], ALen);
+    Collected := Collected + S;
+  end;
+end;
+
+procedure TProtoStreaming.TestFragmentedSendWithPingInterleave;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  P1, P2, PingB: TBytes;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    P1 := Bytes('hello ');
+    P2 := Bytes('world');
+    PingB := Bytes('hb');
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
+    // Double BeginMessage rejected.
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(False);
+    Expect<Boolean>(C.SendFragment(@P1[0], Length(P1), False)).ToBe(True);
+    // Control frame interleaved mid-message (§5.4).
+    C.SendPing(@PingB[0], Length(PingB));
+    Expect<Boolean>(C.EndMessage(@P2[0], Length(P2))).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.Pings).ToBe(1);
+    Expect<Integer>(SS.MsgCount).ToBe(1);
+    Expect<Boolean>(SS.LastText).ToBe(True);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('hello world'))).ToBe(True);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestOnFragmentStreamingReceive;
+var
+  S: TWSProtocol;
+  FS: TFragSink;
+  Wire_: TBytes;
+  Euro1, Euro2: TBytes;
+begin
+  FS := TFragSink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate);
+  S.OnFragment := FS.OnFrag;
+  try
+    // Split UTF-8 euro sign ($E2 $82 $AC) across two masked fragments.
+    SetLength(Euro1, 2); Euro1[0] := $E2; Euro1[1] := $82;
+    SetLength(Euro2, 1); Euro2[0] := $AC;
+    Wire_ := Concat(
+      BuildFrame(WS_OP_TEXT, False, False, False, True, Euro1, $11223344),
+      BuildFrame(WS_OP_CONT, True, False, False, True, Euro2, $55667788));
+    Expect<Boolean>(S.Ingest(@Wire_[0], Length(Wire_))).ToBe(True);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Boolean>(FS.LastText).ToBe(True);
+    Expect<Boolean>(FS.Calls >= 2).ToBe(True);
+    Expect<Boolean>(FS.FirstFlags[0]).ToBe(True);
+    Expect<Boolean>(FS.FinalFlags[FS.Calls - 1]).ToBe(True);
+    Expect<Integer>(Length(FS.Collected)).ToBe(3);
+    Expect<Integer>(Ord(FS.Collected[1])).ToBe($E2);
+    Expect<Integer>(Ord(FS.Collected[2])).ToBe($82);
+    Expect<Integer>(Ord(FS.Collected[3])).ToBe($AC);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestOnFragmentOversizeRejected;
+var
+  S: TWSProtocol;
+  FS: TFragSink;
+  P1, P2, Wire_: TBytes;
+begin
+  FS := TFragSink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate, 10);
+  S.OnFragment := FS.OnFrag;
+  try
+    P1 := Bytes('123456');
+    P2 := Bytes('78901'); // total 11 > cap 10
+    Wire_ := Concat(
+      BuildFrame(WS_OP_BINARY, False, False, False, True, P1, $01020304),
+      BuildFrame(WS_OP_CONT, True, False, False, True, P2, $05060708));
+    Expect<Boolean>(S.Ingest(@Wire_[0], Length(Wire_))).ToBe(False);
+    Expect<Boolean>(S.Failed).ToBe(True);
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1009);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.SetupTests;
+begin
+  Test('fragmented send with interleaved ping', TestFragmentedSendWithPingInterleave);
+  Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
+  Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
+end;
+
 begin
   NoDeflate.Reset;
   TestRunnerProgram.AddSuite(TProtoEcho.Create('Protocol: echo'));
@@ -1629,6 +1759,7 @@ begin
   TestRunnerProgram.AddSuite(TProtoClose.Create('Protocol: close handshake'));
   TestRunnerProgram.AddSuite(TProtoDelivery.Create('Protocol: payload delivery'));
   TestRunnerProgram.AddSuite(TProtoDirect.Create('Protocol: direct send'));
+  TestRunnerProgram.AddSuite(TProtoStreaming.Create('Protocol: streaming fragments'));
   TestRunnerProgram.AddSuite(TProtoDeflate.Create('Protocol: permessage-deflate'));
   TestRunnerProgram.Run;
   ExitCode := TestResultToExitCode;

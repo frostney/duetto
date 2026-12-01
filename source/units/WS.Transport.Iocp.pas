@@ -216,6 +216,7 @@ type
     procedure Stop; override;
     procedure Open; override;
     procedure Shutdown; override;
+    procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
   end;
 
@@ -886,8 +887,9 @@ procedure TWSIocpTransport.HandleAcceptCompletion(ASucceeded: Boolean);
 var
   AcceptedSocket: TSocket;
   Conn: TWSIocpConn;
-  One: Integer;
   TlsFailed: Boolean;
+  PeerAddr: string;
+  PeerPort: Word;
 begin
   FAcceptPending := False;
   AcceptedSocket := FAcceptSocket;
@@ -900,17 +902,15 @@ begin
   try
   if ASucceeded and (not FStopping) then
   begin
-    if WinSock2.setsockopt(AcceptedSocket, SOL_SOCKET,
-        SO_UPDATE_ACCEPT_CONTEXT, @FListenSocket,
-        SizeOf(FListenSocket)) = 0 then
+    if WSIocpFinishAccept(AcceptedSocket, FListenSocket,
+        PeerAddr, PeerPort) then
     begin
-      One := 1;
-      WinSock2.setsockopt(AcceptedSocket, IPPROTO_TCP, TCP_NODELAY,
-        @One, SizeOf(One));
       Conn := TWSIocpConn.Create;
       Conn.FLiveIndex := -1;
       Conn.FTransport := Self;
       Conn.FSocket := AcceptedSocket;
+      Conn.PeerAddress := PeerAddr;
+      Conn.PeerPort := PeerPort;
       if C_CreateIoCompletionPort(THandle(AcceptedSocket), FCompletionPort,
           PtrUInt(Pointer(Conn)), 0) <> 0 then
       begin
@@ -1468,13 +1468,8 @@ end;
 // the wait is untouched.
 function TWSIocpTransport.DeadlineBoundedWait(ATimeout: DWORD): DWORD;
 begin
-  Result := ATimeout;
-  if FAcceptBackoffUntil <> 0 then
-    if (Result = InfiniteWait) or (Result > DWORD(AcceptBackoffMs)) then
-      Result := DWORD(AcceptBackoffMs);
-  if FTimedCount <= 0 then Exit;
-  if (Result = InfiniteWait) or (Result > DWORD(DeadlinePollMs)) then
-    Result := DWORD(DeadlinePollMs);
+  Result := WSIocpBoundWait(ATimeout, FAcceptBackoffUntil <> 0, FTimedCount,
+    DWORD(AcceptBackoffMs), DWORD(DeadlinePollMs));
 end;
 
 // A backed-off listener is re-armed from the completion thread once
@@ -1511,6 +1506,13 @@ begin
   FStopping := True;
   FRunning := False;
   WSIocpPostRetry(FCompletionPort, WakeCompletionKey, nil);
+end;
+
+procedure TWSIocpTransport.ReloadTls(const APkcs12Path, APassphrase: string);
+begin
+  if FShutdownDone then
+    raise EWSTlsServer.Create('ReloadTls called after Shutdown');
+  WSTlsReloadServerContext(FTlsContext, APkcs12Path, APassphrase);
 end;
 
 procedure TWSIocpTransport.Shutdown;

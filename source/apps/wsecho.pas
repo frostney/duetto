@@ -50,7 +50,7 @@ program wsecho;
 {$I WS.Shared.inc}
 
 uses
-  {$ifdef UNIX} cthreads, {$endif}
+  {$ifdef UNIX} BaseUnix, cthreads, {$endif}
   Classes, SysUtils,
 
   CLI.Help, CLI.Options, CLI.Parser,
@@ -209,6 +209,17 @@ begin
       [PassphraseSourceName(Result)]);
 end;
 
+{$ifdef UNIX}
+var
+  ReloadRequested: LongInt = 0;
+
+procedure HandleSighup(ASig: LongInt); cdecl;
+begin
+  if ASig = SIGHUP then
+    InterLockedExchange(ReloadRequested, 1);
+end;
+{$endif}
+
 var
   PortOpt: TIntegerOption;
   BindOpt, Pkcs12Opt, Pkcs12PassOpt, Pkcs12PassFileOpt: TStringOption;
@@ -299,7 +310,28 @@ begin
         Srv.OnOpen := Echo.OnOpen;
       WriteLn('listening on ', Srv.Port);
       Flush(Output);
-      Srv.Run;
+      {$ifdef UNIX}
+      if Pkcs12Opt.Present then
+      begin
+        FpSignal(SIGHUP, @HandleSighup);
+        while True do
+        begin
+          Srv.Run(250);
+          if InterLockedExchange(ReloadRequested, 0) <> 0 then
+            try
+              Srv.ReloadTls(Pkcs12Opt.ValueOr(''),
+                ReadPassphrase(PassphraseSource));
+              if not QuietOpt.Present then
+                WriteLn('wsecho: reloaded TLS identity');
+            except
+              on E: Exception do
+                WriteLn(ErrOutput, 'wsecho: TLS reload failed: ', E.Message);
+            end;
+        end;
+      end
+      else
+      {$endif}
+        Srv.Run;
     finally
       Srv.Free;
       Echo.Free;

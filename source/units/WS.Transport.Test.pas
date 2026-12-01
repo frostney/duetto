@@ -33,6 +33,7 @@ type
     procedure TestInet6Compressed;
     procedure TestInet6EmbeddedInet4;
     procedure TestRejections;
+    procedure TestFormatPeerAddresses;
   end;
 
   // Scripted SubmitSend: takes up to Budget bytes per call (-1 = dead),
@@ -285,6 +286,23 @@ begin
       .ToBe('rejected ''' + RejectedLiterals[I] + '''');
 end;
 
+procedure TBindLiterals.TestFormatPeerAddresses;
+var
+  A: TWSBindAddress;
+begin
+  Expect<string>(WSFormatIPv4(127, 0, 0, 1)).ToBe('127.0.0.1');
+  Expect<string>(WSFormatIPv4(100, 64, 1, 254)).ToBe('100.64.1.254');
+
+  A := WSParseBindAddress('::1');
+  Expect<string>(WSFormatIPv6(A.Bytes)).ToBe('::1');
+  A := WSParseBindAddress('::');
+  Expect<string>(WSFormatIPv6(A.Bytes)).ToBe('::');
+  A := WSParseBindAddress('2001:db8::1');
+  Expect<string>(WSFormatIPv6(A.Bytes)).ToBe('2001:db8::1');
+  A := WSParseBindAddress('::ffff:127.0.0.1');
+  Expect<string>(WSFormatIPv6(A.Bytes)).ToBe('127.0.0.1');
+end;
+
 procedure TBindLiterals.SetupTests;
 begin
   Test('empty string is every interface',       TestEmptyIsAny);
@@ -293,6 +311,7 @@ begin
   Test('IPv6 :: compression',                    TestInet6Compressed);
   Test('IPv6 with embedded IPv4',                TestInet6EmbeddedInet4);
   Test('rejection matrix names the input',       TestRejections);
+  Test('peer address formatters',                TestFormatPeerAddresses);
 end;
 
 begin

@@ -114,13 +114,22 @@ type
     // concurrent producer event schedules a fresh wake and never misses.
     FWakePending: LongInt;
     FCorked: Boolean;
+    FHandshake: TWSServerHandshake;
+    FPeerAddress: string;
+    FPeerPort: Word;
     procedure Reschedule;
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
     procedure NoteActivity;
     procedure CheckClock(AConn: TWSConnection);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure ProtoFragment(AText, AFirst, AFinal: Boolean; P: PByte;
+      ALen: NativeInt);
     function GetId: NativeUInt;
+    function GetPath: string;
+    function GetHost: string;
+    function GetOrigin: string;
+    function GetSubprotocol: string;
     // SendText/SendBinary. Where the transport can gather and the
     // protocol allows it, header + the caller's payload go out in one
     // write and only what the transport did not take is queued — no copy
@@ -153,6 +162,16 @@ type
     // without queueing anything.
     function SendText(P: PByte; ALen: NativeInt): Boolean;
     function SendBinary(P: PByte; ALen: NativeInt): Boolean;
+    // Queue and flush an application-initiated WebSocket Ping frame (#41).
+    // Follows the same Boolean liveness contract as SendText/SendBinary.
+    function Ping(P: PByte; ALen: NativeInt): Boolean; overload;
+    function Ping(const APayload: RawByteString = ''): Boolean; overload;
+    // Fragmented / streamed send (#42). Control frames (Ping/Close) may
+    // interleave between fragments.
+    function BeginMessage(AText: Boolean): Boolean;
+    function SendFragment(P: PByte; ALen: NativeInt;
+      AFinal: Boolean = False): Boolean;
+    function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
     // Same contract as SendText/SendBinary: False = the transport
     // declared the connection dead while the close frame flushed and
     // the connection was dropped (freed before Close returns, or right
@@ -190,6 +209,13 @@ type
     procedure Post(AProc: TWSConnProc);
     property Proto: TWSProtocol read FProto;
     property Id: NativeUInt read GetId;
+    property PeerAddress: string read FPeerAddress;
+    property PeerPort: Word read FPeerPort;
+    property Handshake: TWSServerHandshake read FHandshake;
+    property Path: string read GetPath;
+    property Host: string read GetHost;
+    property Origin: string read GetOrigin;
+    property Subprotocol: string read GetSubprotocol;
   end;
 
   // P/Len are valid only for the duration of the callback: they may point
@@ -198,6 +224,8 @@ type
   // including before handing them to Post.
   TWSServerMessage = procedure(AConn: TWSConnection; AText: Boolean;
     P: PByte; Len: NativeInt) of object;
+  TWSServerFragment = procedure(AConn: TWSConnection;
+    AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt) of object;
   TWSServerNotify = procedure(AConn: TWSConnection) of object;
   // See TWSServer.OnError. AError is the exception that escaped a
   // handler on AConn, or nil when the raised object is not an Exception.
@@ -256,6 +284,13 @@ type
     RawRequest: RawByteString;
     Reason: string;
     UserData: Pointer;
+    PeerAddress: string;
+    PeerPort: Word;
+    SelectedProtocol: string;
+    ResponseHeaders: string;
+    // Append a validated 'Name: Value'#13#10 header line to the 101
+    // response. Raises on invalid header name or CR/LF injection.
+    procedure AddHeader(const AName, AValue: string);
   end;
 
   // Veto point on the opening handshake (see TWSServer.OnUpgradeRequest).
@@ -278,10 +313,12 @@ type
     FById: TWSConnMap;
     FLock: TCriticalSection;
     FOnMessage: TWSServerMessage;
+    FOnFragment: TWSServerFragment;
     FOnOpen, FOnClose: TWSServerNotify;
     FOnError: TWSServerError;
     FOnPlainRequest: TWSPlainRequestEvent;
     FOnUpgradeRequest: TWSUpgradeRequestEvent;
+    FProtocols: array of string;
     FMaxPendingOutput: NativeInt;
     FMaxConnections: Integer;
     FHandshakeTimeoutMs: Integer;
@@ -365,6 +402,13 @@ type
     procedure Start;
     procedure Run(ATimeoutMs: Integer = -1);
     procedure Stop;
+    // Thread-safe TLS certificate rotation (#82): affects new handshakes
+    // after this call returns while keeping open connections alive.
+    procedure ReloadTls(const APkcs12Path, APassphrase: string);
+    // Configure server-supported Sec-WebSocket-Protocol allow-list (#37).
+    // The first client-offered token present in AProtocols is selected
+    // automatically (OnUpgradeRequest may override SelectedProtocol).
+    procedure SetProtocols(const AProtocols: array of string);
 
     // Thread-safe ID-addressed cross-thread hand-off. Unlike Conn.Post,
     // callers need only store the NativeUInt Conn.Id (no raw pointer
@@ -443,6 +487,10 @@ type
       read FPingIntervalMs write FPingIntervalMs;
 
     property OnMessage: TWSServerMessage read FOnMessage write FOnMessage;
+    // Opt-in streaming receive callback (#42). When assigned, uncompressed
+    // frames are delivered as fragments without copying into a full-message
+    // assembly buffer; MaxMessage and streaming UTF-8 remain enforced.
+    property OnFragment: TWSServerFragment read FOnFragment write FOnFragment;
     property OnOpen: TWSServerNotify read FOnOpen write FOnOpen;
     // Fires exactly once for every connection that saw OnOpen: when the
     // peer goes away, when the server drops it, and — for connections
@@ -753,6 +801,48 @@ begin
   end;
 end;
 
+procedure TWSUpgradeContext.AddHeader(const AName, AValue: string);
+begin
+  if not HandshakeValidHeaderName(AName) then
+    raise Exception.CreateFmt('invalid HTTP response header name ''%s''', [AName]);
+  if not HandshakeValidHeaderValue(AValue) then
+    raise Exception.CreateFmt('invalid HTTP response header value for ''%s''', [AName]);
+  ResponseHeaders := ResponseHeaders + AName + ': ' + AValue + #13#10;
+end;
+
+function ValidateResponseHeaders(const ARaw: string): Boolean;
+var
+  I, LineStart, Colon: Integer;
+  Line, Name_, Val_: string;
+begin
+  if ARaw = '' then Exit(True);
+  LineStart := 1;
+  I := 1;
+  while I <= Length(ARaw) do
+  begin
+    if (ARaw[I] = #13) and (I < Length(ARaw)) and (ARaw[I + 1] = #10) then
+    begin
+      Line := Copy(ARaw, LineStart, I - LineStart);
+      if Line = '' then Exit(False);
+      Colon := Pos(':', Line);
+      if Colon <= 1 then Exit(False);
+      Name_ := Copy(Line, 1, Colon - 1);
+      Val_ := Copy(Line, Colon + 1, MaxInt);
+      if (not HandshakeValidHeaderName(Name_)) or
+         (not HandshakeValidHeaderValue(Val_)) then
+        Exit(False);
+      Inc(I, 2);
+      LineStart := I;
+    end
+    else if ARaw[I] in [#0, #10, #13] then
+      Exit(False)
+    else
+      Inc(I);
+  end;
+  // Must terminate with CRLF so every line is well-formed.
+  Result := LineStart > Length(ARaw);
+end;
+
 procedure TWSConnection.ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
 begin
   // A send inside an earlier OnMessage of this same ingest run may have
@@ -761,6 +851,34 @@ begin
   if FDropDeferred then Exit;
   if Assigned(FServer.FOnMessage) then
     FServer.FOnMessage(Self, AText, P, ALen);
+end;
+
+procedure TWSConnection.ProtoFragment(AText, AFirst, AFinal: Boolean;
+  P: PByte; ALen: NativeInt);
+begin
+  if FDropDeferred then Exit;
+  if Assigned(FServer.FOnFragment) then
+    FServer.FOnFragment(Self, AText, AFirst, AFinal, P, ALen);
+end;
+
+function TWSConnection.GetPath: string;
+begin
+  Result := FHandshake.Path;
+end;
+
+function TWSConnection.GetHost: string;
+begin
+  Result := FHandshake.Host;
+end;
+
+function TWSConnection.GetOrigin: string;
+begin
+  Result := FHandshake.Origin;
+end;
+
+function TWSConnection.GetSubprotocol: string;
+begin
+  Result := FHandshake.SelectedProtocol;
 end;
 
 function TWSConnection.SendData(AText: Boolean; P: PByte;
@@ -813,6 +931,44 @@ end;
 function TWSConnection.SendBinary(P: PByte; ALen: NativeInt): Boolean;
 begin
   Result := SendData(False, P, ALen);
+end;
+
+function TWSConnection.Ping(P: PByte; ALen: NativeInt): Boolean;
+begin
+  if FDropping then Exit(False);
+  Result := True;
+  if FState <> wcsOpen then Exit;
+  FProto.SendPing(P, ALen);
+  Result := FServer.FlushConn(Self);
+end;
+
+function TWSConnection.Ping(const APayload: RawByteString): Boolean;
+begin
+  if APayload <> '' then
+    Result := Ping(PByte(@APayload[1]), Length(APayload))
+  else
+    Result := Ping(nil, 0);
+end;
+
+function TWSConnection.BeginMessage(AText: Boolean): Boolean;
+begin
+  if FDropping then Exit(False);
+  if FState <> wcsOpen then Exit(False);
+  Result := FProto.BeginMessage(AText);
+end;
+
+function TWSConnection.SendFragment(P: PByte; ALen: NativeInt;
+  AFinal: Boolean): Boolean;
+begin
+  if FDropping then Exit(False);
+  if FState <> wcsOpen then Exit(True);
+  if not FProto.SendFragment(P, ALen, AFinal) then Exit(False);
+  Result := FServer.FlushConn(Self);
+end;
+
+function TWSConnection.EndMessage(P: PByte; ALen: NativeInt): Boolean;
+begin
+  Result := SendFragment(P, ALen, True);
 end;
 
 function TWSConnection.PendingOutput: NativeInt;
@@ -1334,6 +1490,9 @@ begin
     Exit(DropConn(AConn));
   end;
 
+  if Length(FProtocols) > 0 then
+    HS.SelectedProtocol := HandshakeMatchProtocol(HS.Protocols, FProtocols);
+
   if Assigned(FOnUpgradeRequest) then
   begin
     // The hook gets a copy of HS: the 101 below is built from HS itself,
@@ -1341,6 +1500,9 @@ begin
     Ctx := Default(TWSUpgradeContext);
     Ctx.Request := HS;
     Ctx.RawRequest := HdrBlock;
+    Ctx.PeerAddress := AConn.FPeerAddress;
+    Ctx.PeerPort := AConn.FPeerPort;
+    Ctx.SelectedProtocol := HS.SelectedProtocol;
     try
       Accepted := FOnUpgradeRequest(Ctx);
     except
@@ -1349,6 +1511,14 @@ begin
       // connection half-built and take the execution context with it.
       Accepted := False;
     end;
+    // RFC 6455 §4.2.2: SelectedProtocol must be one of the offered tokens,
+    // and ResponseHeaders must carry no CR/LF injection.
+    if Accepted and (Ctx.SelectedProtocol <> '') then
+      if (not HandshakeHasProtocol(HS.Protocols, Ctx.SelectedProtocol)) or
+         (not HandshakeValidHeaderValue(Ctx.SelectedProtocol)) then
+        Accepted := False;
+    if Accepted and (not ValidateResponseHeaders(Ctx.ResponseHeaders)) then
+      Accepted := False;
     if not Accepted then
     begin
       if Ctx.Reason = '' then Ctx.Reason := 'forbidden';
@@ -1363,11 +1533,16 @@ begin
       // Still wcsHandshake: no OnOpen ever fired, so no OnClientClose.
       Exit;
     end;
+    HS.SelectedProtocol := Ctx.SelectedProtocol;
+    HS.ExtraHeaders := Ctx.ResponseHeaders;
     AConn.UserData := Ctx.UserData;
   end;
 
+  AConn.FHandshake := HS;
   AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
   AConn.FProto.OnMessage := AConn.ProtoMessage;
+  if Assigned(FOnFragment) then
+    AConn.FProto.OnFragment := AConn.ProtoFragment;
 
   // Hand the 101 to the protocol's out queue so a partial send shares
   // the one backpressure path (ordered before any frame the open
@@ -1459,6 +1634,8 @@ begin
   Conn.FServer := Self;
   Conn.FTConn := ATConn;
   Conn.FId := ATConn.Id;
+  Conn.FPeerAddress := ATConn.PeerAddress;
+  Conn.FPeerPort := ATConn.PeerPort;
   Conn.FState := wcsHandshake;
   Conn.ArmDeadline(FHandshakeTimeoutMs);
   ATConn.UserData := Conn;
@@ -1610,6 +1787,20 @@ end;
 procedure TWSServer.Stop;
 begin
   FTransport.Stop;
+end;
+
+procedure TWSServer.ReloadTls(const APkcs12Path, APassphrase: string);
+begin
+  FTransport.ReloadTls(APkcs12Path, APassphrase);
+end;
+
+procedure TWSServer.SetProtocols(const AProtocols: array of string);
+var
+  I: Integer;
+begin
+  SetLength(FProtocols, Length(AProtocols));
+  for I := 0 to High(AProtocols) do
+    FProtocols[I] := AProtocols[I];
 end;
 
 {$endif}

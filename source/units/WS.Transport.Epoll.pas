@@ -177,6 +177,7 @@ type
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
     procedure Shutdown; override;
+    procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
   end;
 
@@ -789,6 +790,13 @@ begin
       FConns[I].ForceClose;
 end;
 
+procedure TWSEpollTransport.ReloadTls(const APkcs12Path, APassphrase: string);
+begin
+  if FShutdownDone then
+    raise EWSTlsServer.Create('ReloadTls called after Shutdown');
+  WSTlsReloadServerContext(FTlsContext, APkcs12Path, APassphrase);
+end;
+
 // Run-thread only (or Shutdown, with Run returned): serialized with
 // every other completion by construction. ADropped skips the conn
 // lookup so shutdown reclaims envelopes without touching connections.
@@ -948,19 +956,50 @@ begin
   OpenReserveFd;
 end;
 
+procedure ExtractPeerAddress(const ABuf: array of Byte; ALen: TSockLen;
+  out AAddr: string; out APort: Word);
+var
+  SA: PInetSockAddr;
+  SA6: PInetSockAddr6;
+  B4: PByte;
+begin
+  AAddr := '';
+  APort := 0;
+  if ALen < SizeOf(Word) then Exit;
+  SA := @ABuf[0];
+  if (SA^.sin_family = AF_INET) and (ALen >= SizeOf(TInetSockAddr)) then
+  begin
+    B4 := @SA^.sin_addr;
+    AAddr := WSFormatIPv4(B4[0], B4[1], B4[2], B4[3]);
+    APort := ntohs(SA^.sin_port);
+  end
+  else if (SA^.sin_family = AF_INET6) and (ALen >= SizeOf(TInetSockAddr6)) then
+  begin
+    SA6 := @ABuf[0];
+    AAddr := WSFormatIPv6(SA6^.sin6_addr.u6_addr8);
+    APort := ntohs(SA6^.sin6_port);
+  end;
+end;
+
 procedure TWSEpollTransport.AcceptPending;
 var
   Fd, Err, Shed: Integer;
   Conn: TWSEpollConn;
   Ev: TEPoll_Event;
+  PeerBuf: array[0..127] of Byte;
+  PeerLen: TSockLen;
+  PeerAddr: string;
+  PeerPort: Word;
 begin
   Shed := 0;
   repeat
+    PeerLen := SizeOf(PeerBuf);
     {$if declared(syscall_nr_accept4)}
-    Fd := Do_SysCall(syscall_nr_accept4, TSysParam(FListenFd), 0, 0,
+    Fd := Do_SysCall(syscall_nr_accept4, TSysParam(FListenFd),
+      TSysParam(@PeerBuf[0]), TSysParam(@PeerLen),
       TSysParam(O_NONBLOCK or O_CLOEXEC));
     {$else}
-    Fd := fpAccept(FListenFd, nil, nil);
+    Fd := fpAccept(FListenFd, @PeerBuf[0], @PeerLen);
     {$endif}
     if Fd < 0 then
     begin
@@ -995,9 +1034,12 @@ begin
     SetCloExec(Fd);
     {$endif}
     SetNoDelay(Fd);
+    ExtractPeerAddress(PeerBuf, PeerLen, PeerAddr, PeerPort);
     Conn := TWSEpollConn.Create;
     Conn.FTransport := Self;
     Conn.FFd := Fd;
+    Conn.PeerAddress := PeerAddr;
+    Conn.PeerPort := PeerPort;
     Conn.FInterest := EPOLLIN;
     // NativeUInt is 32-bit on a 32-bit target (CI builds i386-win32, and
     // any i386-linux build too), so the 2^32-th accept would trap under

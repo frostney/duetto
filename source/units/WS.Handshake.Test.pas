@@ -110,6 +110,7 @@ type
     procedure TestOriginAbsent;
     procedure TestForbiddenGoldenBytes;
     procedure TestTooLargeGoldenBytes;
+    procedure TestProtocolMatchingAndResponse;
   end;
 
   TLongContent = class(TTestSuite)
@@ -876,6 +877,40 @@ begin
   Test('Connection: Upgrade alone is wrkPlain',  TestConnectionUpgradeAloneIsPlain);
 end;
 
+procedure TRawBlockHelpers.TestProtocolMatchingAndResponse;
+var
+  HS: TWSServerHandshake;
+  Resp: RawByteString;
+begin
+  Expect<Boolean>(HandshakeValidHeaderName('X-Custom-Token')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderName('Bad Name')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderName('')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('ok-value')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad' + #13#10 + 'X: 1')).ToBe(False);
+
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'graphql-ws')).ToBe(True);
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'GraphQL-WS')).ToBe(False);
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'other')).ToBe(False);
+  Expect<string>(HandshakeMatchProtocol('v1, graphql-ws, chat',
+    ['chat', 'graphql-ws'])).ToBe('graphql-ws');
+  Expect<string>(HandshakeMatchProtocol('v1, v2', ['chat'])).ToBe('');
+
+  Expect<Boolean>(ServerParseRequest(
+    'GET /ws HTTP/1.1' + CRLF +
+    'Host: example.com' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' + CRLF +
+    'Sec-WebSocket-Version: 13' + CRLF +
+    'Sec-WebSocket-Protocol: chat, superchat' + CRLF + CRLF,
+    False, HS)).ToBe(True);
+  HS.SelectedProtocol := 'superchat';
+  HS.ExtraHeaders := 'X-Server-Tag: duetto' + CRLF;
+  Resp := ServerBuildResponse(HS);
+  Expect<string>(HeaderValue(Resp, 'Sec-WebSocket-Protocol')).ToBe('superchat');
+  Expect<string>(HeaderValue(Resp, 'X-Server-Tag')).ToBe('duetto');
+end;
+
 procedure TRawBlockHelpers.SetupTests;
 begin
   Test('HeaderValue stops at the blank line',    TestHeaderValueStopsAtBlankLine);
@@ -885,6 +920,7 @@ begin
   Test('absent Origin is the empty string',      TestOriginAbsent);
   Test('403 refusal is byte-identical',          TestForbiddenGoldenBytes);
   Test('431 refusal is byte-identical',          TestTooLargeGoldenBytes);
+  Test('subprotocol matching and custom 101 headers', TestProtocolMatchingAndResponse);
 end;
 
 procedure TLongContent.SetupTests;
