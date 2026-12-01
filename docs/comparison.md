@@ -55,15 +55,36 @@ Median of three release runs.
 | Deflate compress (JSON-ish, ratio 6.2%) | 267 MB/s |
 | Inflate | 1.83 GB/s |
 
-The UInt64 loop is the only unmask path on aarch64, macOS and Windows.
-Its previous form counted a length down in 32-byte passes, and its speed
-on this CPU depended on things outside its code: where it was placed (a
-static harness shifting it through eight 8-byte offsets read 35.6–52.5
-GB/s) and how the binary was linked (the same bytes at the same address
-read ~52 GB/s static and ~36 with libc linked). The current loop runs 64
-bytes per pass up to an end pointer and read 52–58 GB/s in every one of
-those configurations. The main build before the series happens to read
-36.8 GB/s with the old loop.
+The 2026-09 table above preceded the `0.8.0` kernel series (64-byte unrolled
+ASCII UTF-8 validation, paired AArch64 `ldp`/`stp` masking, Windows x86_64
+SSE2 + `msvcrt.dll` `memcpy`, and gather sends on macOS Network.framework
+and Windows IOCP).
+
+### 0.8.0 component benchmarks (2026-12-01, Apple Silicon)
+
+Single release run (`lwpt build --mode release && ./build/wsbench`) on
+Apple Silicon (`aarch64-Darwin`, FPC 3.2.4) for `0.8.0` — different
+hardware from the Zen 5 Linux tables above, reported separately:
+
+| Subject | Result |
+|---|---|
+| Masking — naive byte loop | 1.83 GiB/s |
+| Masking — UInt64 XOR | 53.65 GiB/s |
+| Masking — AArch64 `ldp`/`stp` | **73.34 GiB/s** |
+| Payload copy, 16 KiB — RTL `Move` / `MovePayload` | 100.4 / 100.7 GB/s |
+| Masked chunk into a buffer, 16 KiB — copy+unmask / `ApplyMaskCopy` | 55.4 / **99.0 GB/s** |
+| Masked chunk into a buffer, 256 KiB — copy+unmask / `ApplyMaskCopy` | 38.1 / **88.2 GB/s** |
+| Frame header parse (mixed 7/16-bit lengths) | 116.8 M frames/s |
+| UTF-8 — 64-byte unrolled ASCII fast path | **81.34 GB/s** |
+| UTF-8 — pure Höhrmann DFA | 2.22 GB/s |
+| UTF-8 — mixed CJK/ASCII | 1.05 GB/s |
+| Opening handshake (parse + respond) | 842 k/s (1.2 µs each) |
+| Deflate compress (JSON-ish, ratio 6.2%) | 235.2 MB/s |
+| Inflate | 600.2 MB/s |
+| Protocol round-trip — 64 B | **14.63 M/s** (1.79 GB/s) |
+| Protocol round-trip — 1 KiB | **9.05 M/s** (17.68 GB/s) |
+| Protocol round-trip — 16 KiB | **1.19 M/s** (37.29 GB/s) |
+| Protocol round-trip — 256 KiB | **50.98 k/s** (25.49 GB/s) |
 
 Full in-process round trip — two `TWSProtocol` machines piped
 back-to-back, so every message is masked, parsed, validated and
@@ -215,13 +236,14 @@ above.
 
 ## Correctness, cross-checked
 
-- Every co-located unit suite green — eight at the time of measurement:
+- Every co-located unit suite green (12 suites as of `0.8.0`):
   frame (RFC §5.7 vectors, strictness, masking and copy equivalence),
   UTF-8 (16.8 M-case exhaustive differential), handshake, deflate
-  (including the bomb cap), protocol (conformance with wire close codes
-  in both roles, payload delivery, direct send), transport (bind
-  literals, gather default), TLS server flow control, and the post
-  queue.
+  (including the bomb cap and buffer shrink), protocol (conformance with
+  wire close codes in both roles, payload delivery, direct send,
+  fragmented send/receive), transport (bind literals, `PeerAddress`
+  normalization, gather default), TLS server flow control, post queue,
+  connection map, IOCP buffer pool, URL, and monotonic clock.
 - `wsinterop` over real TCP, including raw-socket violations (unmasked
   frame → 1002, invalid close code → 1002, fragmented ping → 1002,
   invalid UTF-8 → 1007) and an egress-backpressure probe.
@@ -243,7 +265,7 @@ above.
 
 | Library | Language | I/O shape | Masking | Spec posture |
 |---|---|---|---|---|
-| **duetto** | FreePascal | sans-I/O core; epoll / IOCP / Network.framework server, blocking client | SSE2 / UInt64, in place or fused with the copy | strict; violations close with correct codes |
+| **duetto** | FreePascal | sans-I/O core; epoll / IOCP / Network.framework server (gather send on all three), blocking Happy Eyeballs v2 client | SSE2 (Linux & Windows x86_64) / AArch64 `ldp`/`stp` / UInt64, in place or fused with the copy | strict; violations close with correct codes |
 | tokio-websockets | Rust | tokio reactor | SIMD (AVX2/SSE2/NEON) | strict, passes Autobahn without relaxations |
 | fastwebsockets | Rust | hyper/tokio | SIMD UTF-8 via simdutf8 | non-strict per tokio-websockets' bench notes, which also flag soundness caveats |
 | tungstenite | Rust | sync (or tokio via wrapper) | scalar | popular baseline; non-strict per the same notes |
@@ -268,9 +290,9 @@ here at 20 B and 1 KiB on separate cores (5× at 16 KiB).
 ## What I'd measure next
 
 p50/p99 latency rather than throughput alone, RSS at 10 k idle
-connections, TLS (`wss://`) throughput, tokio-websockets as the
-reactor-shaped Rust peer, and the macOS / Windows transports (every
-socket number above is epoll; the gather send is epoll-only and
-`MovePayload` is RTL `Move` on Windows). Also the portable UInt64 loop
-on aarch64, and whether the shared-core large-payload cost of the read
-bound shows up anywhere outside a loopback benchmark.
+connections (especially comparing IOCP's new slab buffer pool against the
+previous per-connection buffers), TLS (`wss://`) throughput,
+tokio-websockets as the reactor-shaped Rust peer, and end-to-end socket
+throughput on macOS Network.framework and Windows IOCP. Also whether the
+shared-core large-payload cost of the epoll read bound shows up anywhere
+outside a loopback benchmark.

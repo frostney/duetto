@@ -97,12 +97,12 @@ configured server
 - **`TWSTransportTls.HandshakeDeadlineMs`.** Defaults to 10 s. It bounds
   the TLS handshake on epoll and IOCP, and the transport's close drain
   after the session has dropped a connection: TLS connections on epoll,
-  every graceful close on IOCP, any close deferred behind a send on macOS.
-  A peer that stops reading can therefore hold a descriptor for up to
-  `CloseTimeoutMs` plus this value, since this budget starts only once the
-  session has dropped the connection. The exception is an IOCP TLS
-  connection closed while a send is in flight: its drain deadline starts
-  only when that send completes, so that wait has no bound. A plaintext listener on Windows or
+  every graceful close on IOCP (including TLS connections closed while a
+  send is in flight, duetto#99), and any close deferred behind a send on
+  macOS (via a cancellable dispatch source timer, duetto#108). A peer that
+  stops reading can therefore hold a descriptor for up to `CloseTimeoutMs`
+  plus this value, since this budget starts only once the session has
+  dropped the connection. A plaintext listener on Windows or
   macOS sets it by passing a record with `Enabled = False` to the TLS
   constructor overload. The other `TWSTransportTls` fields bound
   per-connection TLS buffers on epoll and IOCP; their defaults are
@@ -177,3 +177,23 @@ safe shape:
 - The two passphrase flags are mutually exclusive, and either one
   overrides `WSECHO_PKCS12_PASS`. Any passphrase source without
   `--pkcs12` is refused rather than served as plaintext.
+
+### Live certificate rotation (`ReloadTls` / `SIGHUP`)
+
+`TWSServer.ReloadTls(ATls)` rotates the TLS identity on a running `wss://`
+listener from any thread without dropping active connections (duetto#82):
+
+- **Validation before swap.** The new PKCS#12 bundle and passphrase are
+  loaded and validated first. If loading fails (bad passphrase, corrupt or
+  missing file, plaintext server), `ReloadTls` raises `EWSTlsServer` and
+  leaves the existing certificate active.
+- **Transport behavior.** On Linux (epoll) and Windows (IOCP), lwpt's
+  `TTransportSecurityServerContext.Reload` swaps the server context in
+  place for subsequent handshakes. On macOS (Network.framework), a new
+  `nw_listener` is created with the refreshed `SecIdentity` while existing
+  connections stay open on their dispatch queues.
+- **`wsecho` on Unix.** Sending `SIGHUP` (`kill -HUP <pid>`) to a TLS
+  `wsecho` process reloads the configured `--pkcs12` bundle and passphrase
+  source in place and logs the outcome. Windows has no `SIGHUP` signal
+  trigger; Windows servers invoke `TWSServer.ReloadTls` directly from
+  their own admin endpoint or file watcher.

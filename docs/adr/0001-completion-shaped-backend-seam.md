@@ -36,3 +36,19 @@ readiness loop; IOCP and Network.framework implement it natively.
   is written and justified.
 - Protocol behaviour stays in `WS.Protocol` (sans-I/O); the seam moves
   bytes and lifecycle events only.
+
+## Amendment (2026-12-01, 0.8.0 / duetto#47, #41, #82)
+
+All three transports (epoll, Network.framework, IOCP) now implement the
+same unified contract on the seam:
+
+- **Lifecycle:** `Stop` before `Run` is sticky (prevents `Run` from
+  blocking), and `Shutdown` tears down silently without firing
+  `OnDisconnect` after shutdown starts.
+- **Sockets & identity:** IPv6 wildcard listeners set `IPV6_V6ONLY=1`
+  consistently, and every connection exposes normalized `PeerAddress` /
+  `PeerPort` (`::ffff:a.b.c.d` mapped to dotted-quad IPv4).
+- **Flow & gather:** Every connection exposes `PendingBytes`, and all
+  three transports support `SubmitSendV` gather sends.
+- **Live TLS reload:** `ReloadTls` rotates server credentials on a running
+  `wss://` listener without closing established sessions.
