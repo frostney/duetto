@@ -423,6 +423,8 @@ begin
   if HandshakeIsReservedClientHeader(AName) then
     raise EWSClient.CreateFmt('reserved handshake header ''%s''; use the ' +
       'typed client options instead', [AName]);
+  if HandshakeHasHeaderName(FExtraHeaders, AName) then
+    raise EWSClient.CreateFmt('duplicate request header ''%s''', [AName]);
   if not HandshakeValidHeaderValue(AValue) then
     raise EWSClient.CreateFmt('invalid request header value for ''%s''', [AName]);
   FExtraHeaders := FExtraHeaders + AName + ': ' + AValue + #13#10;
@@ -625,6 +627,13 @@ end;
 
 function TWSClient.BuildTlsOptions: TTransportSecurityClientOptions;
 begin
+  if (FTlsOptions.CaFile <> '') and (Length(FTlsOptions.TrustAnchorsPem) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either CaFile or TrustAnchorsPem, not both');
+  if (FTlsOptions.ClientPkcs12Path <> '') and
+     (Length(FTlsOptions.ClientPkcs12) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either ClientPkcs12Path or ClientPkcs12, not both');
   Result := DefaultTransportSecurityClientOptions;
   if FTlsOptions.CaFile <> '' then
     Result.TrustAnchors := ReadFileBytes(FTlsOptions.CaFile)

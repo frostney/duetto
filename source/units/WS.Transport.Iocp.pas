@@ -167,6 +167,7 @@ type
     FStopping: Boolean;
     FPortBroken: Boolean;
     FShutdownDone: Boolean;
+    FWakeRetryNeeded: LongInt;
     FWinSockStarted: Boolean;
     FNextId: NativeUInt;
     FFamily: Integer;          // AF_INET or AF_INET6, from the bind literal
@@ -214,6 +215,7 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
+    function IsStopped: Boolean; override;
     procedure Open; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
@@ -1436,9 +1438,10 @@ begin
     if Assigned(OnPost) then OnPost(nil, AData);
     Exit;
   end;
-  // Wake the completion-port thread only on the empty -> non-empty edge.
-  if WasEmpty then
-    WSIocpPostRetry(FCompletionPort, PostCompletionKey, nil);
+  // Wake the completion-port thread on the empty -> non-empty edge, or
+  // retry if a previous wake failed both PostQueuedCompletionStatus tries.
+  WSIocpWakeIfNeeded(FCompletionPort, PostCompletionKey, WasEmpty,
+    FWakeRetryNeeded);
 end;
 
 procedure TWSIocpTransport.Open;
@@ -1482,23 +1485,25 @@ begin
 end;
 
 procedure TWSIocpTransport.Run(ATimeoutMs: Integer);
+var
+  Timeout: DWORD;
 begin
+  if FPortBroken then
+    raise EWSTransport.Create('IOCP completion port failed');
   if FStopping then Exit;
   FRunning := True;
-  if ATimeoutMs < 0 then
-    repeat
-      WaitAndDispatch(DeadlineBoundedWait(InfiniteWait));
-      MaybeRearmAccept;
-      SweepPosts;
-      MaybeSweepDeadlines;
-    until not FRunning
-  else
-  begin
-    WaitAndDispatch(DeadlineBoundedWait(DWORD(ATimeoutMs)));
+  if ATimeoutMs < 0 then Timeout := InfiniteWait else Timeout := DWORD(ATimeoutMs);
+  repeat
+    WaitAndDispatch(DeadlineBoundedWait(Timeout));
+    if FPortBroken then
+    begin
+      FStopping := True;
+      raise EWSTransport.Create('IOCP completion port failed');
+    end;
     MaybeRearmAccept;
     SweepPosts;
     MaybeSweepDeadlines;
-  end;
+  until (not FRunning) or (ATimeoutMs >= 0);
 end;
 
 procedure TWSIocpTransport.Stop;
@@ -1506,6 +1511,11 @@ begin
   FStopping := True;
   FRunning := False;
   WSIocpPostRetry(FCompletionPort, WakeCompletionKey, nil);
+end;
+
+function TWSIocpTransport.IsStopped: Boolean;
+begin
+  Result := FStopping;
 end;
 
 procedure TWSIocpTransport.ReloadTls(const APkcs12Path, APassphrase: string);
