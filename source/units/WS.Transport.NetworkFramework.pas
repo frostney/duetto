@@ -119,12 +119,12 @@ type
     FTempKeychain: Pointer;    // private import keychain (see LoadIdentity)
     FListenerState: Integer;
     FListenerWasReady: Boolean;
-    FListenerFailed: Boolean;
+    FListenerFailed: LongInt;  // atomic 0/1; published before FStopping
     FReloading: Boolean;
     FActive: LongInt;          // live nw connections (finalize pending)
     FPostsPending: LongInt;    // SubmitPost deliveries not yet completed
     FNextId: NativeUInt;       // listener-queue confined
-    FStopping: Boolean;
+    FStopping: LongInt;        // atomic 0/1
     FOpen: Boolean;            // accepts refused until the session wires up
     FShutdownDone: Boolean;
     FLive: array of TWSNwConn; // for Shutdown's cancel sweep
@@ -473,8 +473,8 @@ begin
         Dispatch_semaphore_signal(T.FReadySem);
         if T.FListenerWasReady and (not T.FReloading) then
         begin
-          T.FListenerFailed := True;
-          T.FStopping := True;
+          InterLockedExchange(T.FListenerFailed, 1);
+          InterLockedExchange(T.FStopping, 1);
           Dispatch_semaphore_signal(T.FStopSem);
         end;
       end;
@@ -626,7 +626,7 @@ begin
   T := TWSNetworkFrameworkTransport(ABlock^.Ctx);
   // Refuse connections while stopping — or before Open, when no session
   // events are wired and an accepted connection could never progress.
-  if T.FStopping or (not T.FOpen) then
+  if (InterLockedExchangeAdd(T.FStopping, 0) <> 0) or (not T.FOpen) then
   begin
     Nw_connection_cancel(ANwConn);
     Exit;
@@ -1039,7 +1039,7 @@ begin
   try
     if FShutdownDone then Exit;
     FShutdownDone := True;
-    FStopping := True;
+    InterLockedExchange(FStopping, 1);
     CancelListener;
   finally
     FReloadLock.Release;
@@ -1098,7 +1098,7 @@ begin
   // post that already passed it; PostDone runs on every path.
   InterLockedIncrement(FPostsPending);
   C := nil;
-  if not FStopping then
+  if InterLockedExchangeAdd(FStopping, 0) = 0 then
   begin
     FLiveLock.Acquire;
     try
@@ -1238,7 +1238,7 @@ begin
   try
     if not FTlsEnabled then
       raise EWSTlsServer.Create('ReloadTls called on a listener without TLS');
-    if FShutdownDone or FStopping then
+    if FShutdownDone or (InterLockedExchangeAdd(FStopping, 0) <> 0) then
       raise EWSTlsServer.Create('ReloadTls called after Shutdown');
     if APkcs12Path = '' then
       raise EWSTlsServer.Create('ReloadTls needs a PKCS#12 identity path');
@@ -1276,8 +1276,8 @@ begin
           except
             on RollbackErr: Exception do
             begin
-              FListenerFailed := True;
-              FStopping := True;
+              InterLockedExchange(FListenerFailed, 1);
+              InterLockedExchange(FStopping, 1);
               Dispatch_semaphore_signal(FStopSem);
               raise EWSTlsServer.CreateFmt(
                 'server TLS reload %s: %s (rollback failed: %s; listener stopped)',
@@ -1416,28 +1416,33 @@ end;
 
 procedure TWSNetworkFrameworkTransport.Run(ATimeoutMs: Integer);
 begin
-  if FListenerFailed then
-    raise EWSTransport.Create('Network.framework listener failed');
-  // Sticky Stop: matches IOCP and Epoll (#47).
-  if FStopping then Exit;
+  // Check FStopping before FListenerFailed: fatal listener callbacks publish
+  // FListenerFailed before FStopping, so observing FStopping guarantees
+  // FListenerFailed is visible and never returns silently on a fatal stop.
+  if InterLockedExchangeAdd(FStopping, 0) <> 0 then
+  begin
+    if InterLockedExchangeAdd(FListenerFailed, 0) <> 0 then
+      raise EWSTransport.Create('Network.framework listener failed');
+    Exit;
+  end;
   if ATimeoutMs < 0 then
     Dispatch_semaphore_wait(FStopSem, DISPATCH_TIME_FOREVER)
   else
     Dispatch_semaphore_wait(FStopSem,
       Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
-  if FListenerFailed then
+  if InterLockedExchangeAdd(FListenerFailed, 0) <> 0 then
     raise EWSTransport.Create('Network.framework listener failed');
 end;
 
 procedure TWSNetworkFrameworkTransport.Stop;
 begin
-  FStopping := True;
+  InterLockedExchange(FStopping, 1);
   Dispatch_semaphore_signal(FStopSem);
 end;
 
 function TWSNetworkFrameworkTransport.IsStopped: Boolean;
 begin
-  Result := FStopping;
+  Result := InterLockedExchangeAdd(FStopping, 0) <> 0;
 end;
 
 initialization

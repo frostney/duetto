@@ -74,7 +74,8 @@ run_server_suite() {
   ECHO_PID=$!
   "$ROOT/build/wsecho" --port=9003 --quiet --no-deflate &
   ECHO_NODEFLATE_PID=$!
-  trap 'kill "$ECHO_PID" "$ECHO_NODEFLATE_PID" 2>/dev/null || true' EXIT
+  CNAME=""
+  trap 'if [ -n "$CNAME" ]; then docker rm -f "$CNAME" >/dev/null 2>&1 || true; fi; kill "$ECHO_PID" "$ECHO_NODEFLATE_PID" 2>/dev/null || true' EXIT
   wait_for_port 9002
   wait_for_port 9003
 
@@ -92,6 +93,7 @@ run_server_suite() {
     ps -p "$ECHO_PID","$ECHO_NODEFLATE_PID" -o pid,rss,vsz,stat,args >&2 || true
   fi
   docker rm -f "$CNAME" >/dev/null 2>&1 || true
+  CNAME=""
   if [ "$RC" -ne 0 ]; then
     exit "$RC"
   fi

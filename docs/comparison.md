@@ -81,10 +81,10 @@ different hardware from the Zen 5 Linux tables above, reported separately):
 | Opening handshake (parse + respond) | 829 k/s (1.2 µs each) |
 | Deflate compress (JSON-ish, ratio 6.2%) | 236.2 MB/s |
 | Inflate | 591.9 MB/s |
-| Protocol round-trip — 64 B | **14.19 M/s** (1.73 GB/s) |
-| Protocol round-trip — 1 KiB | **8.64 M/s** (16.87 GB/s) |
-| Protocol round-trip — 16 KiB | **1.13 M/s** (35.30 GB/s) |
-| Protocol round-trip — 256 KiB | **48.66 k/s** (24.33 GB/s) |
+| Protocol round-trip — 64 B | **14.19 M/s** (1.82 GB/s) |
+| Protocol round-trip — 1 KiB | **8.64 M/s** (17.69 GB/s) |
+| Protocol round-trip — 16 KiB | **1.13 M/s** (37.03 GB/s) |
+| Protocol round-trip — 256 KiB | **48.66 k/s** (25.51 GB/s) |
 
 Full in-process round trip — two `TWSProtocol` machines piped
 back-to-back, so every message is masked, parsed, validated and

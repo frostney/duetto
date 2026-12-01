@@ -6370,6 +6370,9 @@ function MachTaskSelfTrap: UInt32; cdecl; external name 'task_self_trap';
 function MachTaskInfo(ATargetTask: UInt32; AFlavor: LongInt;
   AInfo: Pointer; var ACount: UInt32): LongInt; cdecl; external name 'task_info';
 {$endif}
+{$ifdef LINUX}
+function LinuxGetPageSize: cint; cdecl; external 'c' name 'getpagesize';
+{$endif}
 
 function CurrentRssBytes: Int64;
 {$ifdef DARWIN}
@@ -6390,7 +6393,7 @@ var
   F: TextFile;
   Line, Tok: string;
   P1, P2: Integer;
-  Pages: Int64;
+  Pages, PageSz: Int64;
 begin
   Result := -1;
   try
@@ -6408,7 +6411,11 @@ begin
       P2 := Pos(' ', Line);
       if P2 > 0 then Tok := Copy(Line, 1, P2 - 1) else Tok := Line;
       if TryStrToInt64(Trim(Tok), Pages) then
-        Result := Pages * 4096;
+      begin
+        PageSz := LinuxGetPageSize;
+        if PageSz <= 0 then PageSz := 4096;
+        Result := Pages * PageSz;
+      end;
     end;
   except
     Result := -1;
