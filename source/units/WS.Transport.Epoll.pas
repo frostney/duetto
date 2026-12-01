@@ -463,20 +463,15 @@ begin
   T := FTransport;
   T.FInPollInbound := True;
   try
-    if FTls <> nil then
+    if (PFD.revents and POLLIN) <> 0 then
     begin
-      if (PFD.revents and POLLIN) <> 0 then
+      if FTls <> nil then
         T.HandleReadableTls(Self)
-      else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
-        T.RemoteClosed(Self);
+      else
+        T.HandleReadable(Self);
     end
-    else
-    begin
-      if (PFD.revents and POLLIN) <> 0 then
-        T.HandleReadable(Self)
-      else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
-        T.RemoteClosed(Self);
-    end;
+    else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+      T.RemoteClosed(Self);
   finally
     // Self may have been freed by HandleReadable/RemoteClosed above; touch
     // only the local T reference here.

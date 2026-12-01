@@ -437,7 +437,7 @@ end;
 
 procedure TWSIocpConn.PollInbound;
 begin
-  if FDead or FClosing then Exit;
+  if FDead then Exit;
   FTransport.DrainReadyCompletions;
 end;
 
