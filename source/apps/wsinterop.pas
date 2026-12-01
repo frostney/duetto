@@ -50,7 +50,8 @@ uses
   syncobjs,
   SysUtils, Classes, Sockets,
   TransportSecurity,
-  WS.Client, WS.Frame, WS.Handshake, WS.Server, WS.Transport;
+  WS.Client, WS.Frame, WS.Handshake, WS.Server, WS.Transport,
+  WS.Transport.TlsServer;
 
 {$ifdef WINDOWS}
 // Declared here rather than pulling the whole Windows unit into a file
