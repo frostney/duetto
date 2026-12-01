@@ -3282,18 +3282,16 @@ end;
 // relay breaks the stream according to AMode. Reading (garbage or
 // corrupt+RST) or sending (reset) must end the connection through the
 // client's own contract — wrrClosed, Open False — with no lwpt exception
-// escaping ReadMessage, SendText or Close. When AUnderSigDfl is True,
+// escaping ReadMessage, SendText or Close. When ADefaultSigPipe is True,
 // SIGPIPE is temporarily restored to SIG_DFL to verify the per-thread
 // TlsRead SIGPIPE shield (#79).
 procedure RunClientTlsFailureCase(ATlsPort: Word; AMode: TTlsCutMode;
-  const ALabel: string; const ACaFile: string = '';
-  AUnderSigDfl: Boolean = False);
+  const ALabel: string; ADefaultSigPipe: Boolean = False);
 var
   Relay: TTlsCutRelay;
   Listener: Tsocket;
   RelayPort: Word;
   Client: TWSClient;
-  CliTls: TWSClientTls;
   Escaped: string;
   Echoed: Boolean;
   Res: TWSReadResult;
@@ -3311,17 +3309,10 @@ begin
   Escaped := '';
   Echoed := False;
   Res := wrrTimeout;
-  if AUnderSigDfl then
+  if ADefaultSigPipe then
     fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
   try
     try
-      if ACaFile <> '' then
-      begin
-        CliTls := WSClientDefaultTls;
-        CliTls.CaFile := ACaFile;
-        CliTls.TrustMode := wtmAnchorsOnly;
-        Client.TlsOptions := CliTls;
-      end;
       Client.Connect(Format('wss://127.0.0.1:%d/', [RelayPort]));
       Client.SendText(RobustPeerMessage);
       Echoed := Client.ReadMessage(IsText, Data, 5000) = wrrMessage;
@@ -3348,7 +3339,7 @@ begin
       (not Client.Open), ALabel);
   finally
     Client.Free;
-    if AUnderSigDfl then
+    if ADefaultSigPipe then
       fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
   end;
   if not Relay.Finished then
@@ -4657,6 +4648,9 @@ begin
       RunClientTlsFailureCase(TlsPort, tcmReset,
         'tls: a reset under a wss send ends the client connection ' +
         '(wrrClosed, Open False), nothing escapes SendText or Close');
+      RunClientTlsFailureCase(TlsPort, tcmCorruptThenReset,
+        'tls: Linux wss:// survives alert write during TlsRead with SIGPIPE=SIG_DFL (#79)',
+        True);
 
       // close_notify before FIN, observed from a probe that keeps its
       // socket open past the WebSocket close: lwpt's blocking read
@@ -4959,13 +4953,6 @@ begin
         C_setenv('SSL_CERT_FILE', PAnsiChar(AnsiString(TlsDir + 'ca.crt')), 1);
       end;
       Check(TlsOk, 'tls: TWSClient TlsOptions.CaFile (wtmAnchorsOnly) + PeerCertificate');
-
-      // SIGPIPE guard regression (#79, read path): corrupt record + RST so
-      // OpenSSL writes a fatal alert inside SSL_read with SIGPIPE=SIG_DFL.
-      StressPhase := 'tls section: SIGPIPE read guard (#79)';
-      RunClientTlsFailureCase(TlsPort, tcmCorruptThenReset,
-        'tls: Linux wss:// survives alert write during TlsRead with SIGPIPE=SIG_DFL (#79)',
-        TlsDir + 'ca.crt', True);
 
       // SIGPIPE guard regression (#79, write path): restore SIG_DFL temporarily and
       // write into a peer whose server was torn down; process must survive
