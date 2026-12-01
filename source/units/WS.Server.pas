@@ -75,7 +75,7 @@ type
     // die) and by the successful single-shot plain-HTTP response (write
     // the body, then close — there is no keep-alive).
     FDropPending: Boolean;
-    FInDelivery: Boolean;      // inside Ingest/OnOpen/Post delivery — drops defer
+    FDeliveryDepth: Integer;   // nested Ingest/OnOpen/Post delivery depth — drops defer while > 0
     FDropping: Boolean;        // teardown running; re-entrant drops no-op
     FDropDeferred: Boolean;    // dropped mid-delivery; freed on unwind
     // A handler raised on this connection: 1011 is queued, the drop
@@ -101,6 +101,7 @@ type
     // no connection carries an armed clock.
     FDeadline: QWord;
     FPingDue: QWord;
+    FTrimDue: QWord;
     FSweepAt: QWord;
     FSweepPosted: Boolean;
     FClockArmed: Boolean;
@@ -121,6 +122,7 @@ type
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
     procedure NoteActivity;
+    procedure UpdateTrimClock;
     procedure CheckClock(AConn: TWSConnection);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
     procedure ProtoFragment(AText, AFirst, AFinal: Boolean; P: PByte;
@@ -333,6 +335,7 @@ type
     FCloseTimeoutMs: Integer;
     FIdleTimeoutMs: Integer;
     FPingIntervalMs: Integer;
+    FBufferTrimIdleMs: Integer;
     FSweeper: TThread;
     FSweepWake: TEvent;
     FArmedClocks: LongInt;
@@ -497,11 +500,19 @@ type
     // queued: a server running behind its own schedule (a handler
     // holding the connection's context, a late sweep) pings before it
     // closes as idle, and the idle close moves back by as much as the
-    // ping was late. A pong is credited when the connection's context
-    // processes it, so a context still held past that later deadline
-    // can close a peer that answered in time.
+    // ping was late. Before closing an open connection as idle, the
+    // server also polls the transport non-blockingly so a pong already
+    // waiting at the OS boundary after another handler held the reactor
+    // thread is credited first (#101).
     property PingIntervalMs: Integer
       read FPingIntervalMs write FPingIntervalMs;
+    // Milliseconds of quiet after which a connection holding >512 KiB
+    // protocol buffers releases them via TWSProtocol.TrimBuffers (default
+    // 5 s; 0 = count-only hysteresis). Only armed for connections whose
+    // buffers currently exceed the shrink floor, so idle servers with
+    // small traffic still incur zero sweeper wakeups.
+    property BufferTrimIdleMs: Integer
+      read FBufferTrimIdleMs write FBufferTrimIdleMs;
 
     property OnMessage: TWSServerMessage read FOnMessage write FOnMessage;
     // Opt-in streaming receive callback (#42). When assigned, uncompressed
@@ -614,6 +625,7 @@ const
   RegistryGrowth = 64;
   DefaultHandshakeTimeoutMs = 10000;
   DefaultCloseTimeoutMs = 10000;
+  DefaultBufferTrimIdleMs = 5000;
   MinPendingOutput = 1024 * 1024;
   PendingOutputFactor = 4;
   // How often the sweeper looks for lapsed clocks. Coarse on purpose:
@@ -682,10 +694,11 @@ procedure TWSConnection.Reschedule;
 var
   Armed: Boolean;
 begin
-  if (FDeadline = 0) or ((FPingDue <> 0) and (FPingDue < FDeadline)) then
-    FSweepAt := FPingDue
-  else
-    FSweepAt := FDeadline;
+  FSweepAt := FDeadline;
+  if (FPingDue <> 0) and ((FSweepAt = 0) or (FPingDue < FSweepAt)) then
+    FSweepAt := FPingDue;
+  if (FTrimDue <> 0) and ((FSweepAt = 0) or (FTrimDue < FSweepAt)) then
+    FSweepAt := FTrimDue;
   Armed := FSweepAt <> 0;
   if Armed <> FClockArmed then
   begin
@@ -721,6 +734,7 @@ begin
   if FDropPending then Exit;
   FDropPending := True;
   FPingDue := 0;
+  FTrimDue := 0;
   ArmDeadline(FServer.FCloseTimeoutMs);
 end;
 
@@ -759,6 +773,20 @@ begin
   Reschedule;
 end;
 
+procedure TWSConnection.UpdateTrimClock;
+var
+  Oversize: Boolean;
+begin
+  Oversize := FProto.HasOversizeBuffers;
+  if (FTrimDue = 0) and (not Oversize) then Exit;
+  if (FState = wcsOpen) and (not FDropPending) and
+     (FServer.FBufferTrimIdleMs > 0) and Oversize then
+    FTrimDue := WSMonotonicMs + QWord(FServer.FBufferTrimIdleMs)
+  else
+    FTrimDue := 0;
+  Reschedule;
+end;
+
 // Posted by the sweeper; runs on this connection's execution context.
 // AConn is Self (the Post signature), kept for the method-pointer shape.
 procedure TWSConnection.CheckClock(AConn: TWSConnection);
@@ -768,6 +796,13 @@ begin
   FSweepPosted := False;
   if FDropping then Exit;
   Now_ := WSMonotonicMs;
+  if (FTrimDue <> 0) and (Now_ >= FTrimDue) then
+  begin
+    FTrimDue := 0;
+    if (FState = wcsOpen) and (FProto <> nil) then
+      FProto.TrimBuffers;
+    Reschedule;
+  end;
   if (FPingDue <> 0) and (Now_ >= FPingDue) then
   begin
     // One ping per quiet period: the next is scheduled by the peer's
@@ -797,6 +832,18 @@ begin
   end;
   if (FDeadline <> 0) and (Now_ >= FDeadline) then
   begin
+    // #101: on shared-thread transports (epoll, IOCP), a peer's pong may
+    // already be waiting at the OS boundary after another connection's
+    // handler held Run past FDeadline. Poll non-blockingly before closing
+    // a live peer with 1001.
+    if (FState = wcsOpen) and (FTConn <> nil) then
+    begin
+      FTConn.PollInbound;
+      if FDropping or FDropDeferred or FFaulted or (FState <> wcsOpen) then
+        Exit;
+      Now_ := WSMonotonicMs;
+      if (FDeadline = 0) or (Now_ < FDeadline) then Exit;
+    end;
     FDeadline := 0;
     case FState of
       wcsHandshake:
@@ -1023,6 +1070,7 @@ begin
     FProto.SendClose(ACode, AReason);
     FState := wcsClosing;
     FPingDue := 0;
+    FTrimDue := 0;
     ArmDeadline(FServer.FCloseTimeoutMs);
     Result := FServer.FlushConn(Self);
   end;
@@ -1047,6 +1095,7 @@ begin
     FMaxPendingOutput := MinPendingOutput;
   FHandshakeTimeoutMs := DefaultHandshakeTimeoutMs;
   FCloseTimeoutMs := DefaultCloseTimeoutMs;
+  FBufferTrimIdleMs := DefaultBufferTrimIdleMs;
   FLock := TCriticalSection.Create;
   FSweepWake := TEvent.Create(nil, False, False, '');
   {$ifdef LINUX}
@@ -1285,23 +1334,29 @@ end;
 function TWSServer.DeliverContained(AConn: TWSConnection;
   AProc: TWSConnProc): Boolean;
 begin
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
   try
     AProc(AConn);
   except
     HandlerRaised(AConn);
   end;
-  AConn.FInDelivery := False;
+  Dec(AConn.FDeliveryDepth);
   Result := SettleDelivery(AConn);
 end;
 
 function TWSServer.SettleDelivery(AConn: TWSConnection): Boolean;
 begin
+  if AConn.FDeliveryDepth > 0 then
+    Exit((not AConn.FDropDeferred) and (not AConn.FDropping) and
+      (not AConn.FFaulted));
   Result := False;
   if AConn.FDropDeferred then
   begin
     AConn.FDropDeferred := False;
-    DropConn(AConn);
+    if AConn.FTConn = nil then
+      ReleaseConn(AConn) // transport already closed and freed ATConn in HandleClosed
+    else
+      DropConn(AConn);
   end
   else if AConn.FFaulted then
     DrainThenDrop(AConn) // the 1011 out, then the drop
@@ -1426,7 +1481,7 @@ begin
   // caught. Defer: the callers' contract (False = do not touch the
   // reference again) already covers it, and the delivery site performs
   // the real teardown as soon as it unwinds.
-  if AConn.FInDelivery then
+  if AConn.FDeliveryDepth > 0 then
   begin
     AConn.FDropDeferred := True;
     Exit;
@@ -1462,6 +1517,7 @@ begin
   if (FMaxPendingOutput > 0) and not AConn.FDropPending
     and (AConn.FProto.OutPending > FMaxPendingOutput) then
     Exit(DropConn(AConn));
+  AConn.UpdateTrimClock;
 end;
 
 function TWSServer.FinishHandshake(AConn: TWSConnection;
@@ -1612,7 +1668,7 @@ begin
   // live (a send inside OnMessage may find the peer dead with more
   // pipelined frames still unparsed); the deferred teardown runs here,
   // with Ingest unwound and the object safe to free.
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
   AConn.FCorked := True;
   // One exception frame per read, not one per message: a raising
   // OnMessage abandons the rest of this run mid-loop, and FFaulted keeps
@@ -1624,7 +1680,7 @@ begin
     IngestOk := False;
   end;
   AConn.FCorked := False;
-  AConn.FInDelivery := False;
+  Dec(AConn.FDeliveryDepth);
   // A handler fault settles here; a protocol failure below — both get
   // their close frame out, then die.
   if not SettleDelivery(AConn) then Exit;
@@ -1634,6 +1690,7 @@ begin
     Exit;
   end;
   if not FlushConn(AConn) then Exit;
+  AConn.UpdateTrimClock;
   if AConn.FProto.CloseDone then
   begin
     if AConn.FProto.OutPending = 0 then
@@ -1768,11 +1825,15 @@ begin
   Conn := TWSConnection(ATConn.UserData);
   if Conn = nil then Exit;
   ATConn.UserData := nil;
+  Conn.FTConn := nil;
   // Same teardown marker DropConn sets: a send or Close inside the
   // OnClientClose handler must return False, not flush into the dead
   // transport connection and release the session object a second time.
   Conn.FDropping := True;
-  ReleaseConn(Conn);
+  if Conn.FDeliveryDepth > 0 then
+    Conn.FDropDeferred := True
+  else
+    ReleaseConn(Conn);
   // The transport frees ATConn after this callback returns.
 end;
 

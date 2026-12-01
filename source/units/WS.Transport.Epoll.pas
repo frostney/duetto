@@ -112,6 +112,7 @@ type
     destructor Destroy; override;
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
     function PendingBytes: NativeInt; override;
+    procedure PollInbound; override;
     function SupportsGather: Boolean; override;
     function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
       ASecondLen: NativeInt): NativeInt; override;
@@ -132,6 +133,7 @@ type
     FRunning: Boolean;
     FStopping: Boolean;
     FShutdownDone: Boolean;
+    FInPollInbound: Boolean;
     FFatalError: string;
     FNextId: NativeUInt;
     // TLS: one context for the listener's whole life, nil when off.
@@ -446,6 +448,37 @@ begin
     Result := 0;
 end;
 
+procedure TWSEpollConn.PollInbound;
+var
+  T: TWSEpollTransport;
+  PFD: TPollFd;
+  R: Integer;
+begin
+  if (FFd < 0) or FDead or FClosing or FTransport.FInPollInbound then Exit;
+  PFD.fd := FFd;
+  PFD.events := POLLIN;
+  PFD.revents := 0;
+  R := FpPoll(@PFD, 1, 0);
+  if R <= 0 then Exit;
+  T := FTransport;
+  T.FInPollInbound := True;
+  try
+    if (PFD.revents and POLLIN) <> 0 then
+    begin
+      if FTls <> nil then
+        T.HandleReadableTls(Self)
+      else
+        T.HandleReadable(Self);
+    end
+    else if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+      T.RemoteClosed(Self);
+  finally
+    // Self may have been freed by HandleReadable/RemoteClosed above; touch
+    // only the local T reference here.
+    T.FInPollInbound := False;
+  end;
+end;
+
 function TWSEpollConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
 begin
   if FDead then Exit(-1);
@@ -459,7 +492,7 @@ begin
   // Mid-pump: the plaintext delivery that triggered this is still on the
   // stack, and the session's frame loop above it may still parse
   // pipelined frames out of the buffer we would free. Defer to the
-  // pump's unwind — the same rule WS.Server's own FInDelivery guard
+  // pump's unwind — the same rule WS.Server's own FDeliveryDepth guard
   // follows, and the caller's contract (drop every reference, expect no
   // further completions) already covers it.
   if FInPump then
