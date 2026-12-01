@@ -151,7 +151,9 @@ type
 
     // Custom handshake headers (#38) and subprotocol offer (#37), applied
     // by the next Connect. Names and values are validated against CR/LF
-    // injection.
+    // injection; AddHeader rejects reserved negotiation headers (Host,
+    // Upgrade, Connection, Origin, Sec-WebSocket-*) — use Origin,
+    // SetProtocols, and Connect's AOfferDeflate parameter instead.
     procedure AddHeader(const AName, AValue: string);
     procedure ClearHeaders;
     procedure SetProtocols(const AProtocols: array of string);
@@ -319,12 +321,14 @@ end;
 function ReadFileBytes(const APath: string): TBytes;
 var
   FS: TFileStream;
+  Len: Int64;
 begin
   try
     FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
     try
-      SetLength(Result, FS.Size);
-      if FS.Size > 0 then FS.ReadBuffer(Result[0], FS.Size);
+      Len := FS.Size;
+      SetLength(Result, Len);
+      if Len > 0 then FS.ReadBuffer(Result[0], Len);
     finally
       FS.Free;
     end;
@@ -416,6 +420,9 @@ procedure TWSClient.AddHeader(const AName, AValue: string);
 begin
   if not HandshakeValidHeaderName(AName) then
     raise EWSClient.CreateFmt('invalid request header name ''%s''', [AName]);
+  if HandshakeIsReservedClientHeader(AName) then
+    raise EWSClient.CreateFmt('reserved handshake header ''%s''; use the ' +
+      'typed client options instead', [AName]);
   if not HandshakeValidHeaderValue(AValue) then
     raise EWSClient.CreateFmt('invalid request header value for ''%s''', [AName]);
   FExtraHeaders := FExtraHeaders + AName + ': ' + AValue + #13#10;
@@ -428,19 +435,10 @@ end;
 
 procedure TWSClient.SetProtocols(const AProtocols: array of string);
 var
-  I: Integer;
-  Joined, Tok: string;
+  Joined, Err: string;
 begin
-  Joined := '';
-  for I := 0 to High(AProtocols) do
-  begin
-    Tok := Trim(AProtocols[I]);
-    if (Tok = '') or (not HandshakeValidHeaderName(Tok)) then
-      raise EWSClient.CreateFmt('invalid subprotocol token ''%s''',
-        [AProtocols[I]]);
-    if Joined <> '' then Joined := Joined + ', ';
-    Joined := Joined + Tok;
-  end;
+  if not HandshakeJoinProtocols(AProtocols, Joined, Err) then
+    raise EWSClient.Create(Err);
   FProtocols := Joined;
 end;
 

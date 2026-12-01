@@ -83,6 +83,13 @@ function HeaderValue(const ARaw, AName: string): string;
 // Header / subprotocol helpers for RFC 6455 §4.1 / §4.2.2 validation.
 function HandshakeValidHeaderName(const S: string): Boolean;
 function HandshakeValidHeaderValue(const S: string): Boolean;
+// True when AName is managed by TWSClient's typed handshake options or
+// WebSocket framing (Host, Upgrade, Connection, Origin, Sec-WebSocket-*).
+function HandshakeIsReservedClientHeader(const AName: string): Boolean;
+// Validate and join a client subprotocol offer list per RFC 6455 §4.1:
+// rejects empty/invalid tokens and duplicates while preserving order.
+function HandshakeJoinProtocols(const AProtocols: array of string;
+  out AJoined, AErr: string): Boolean;
 // Case-sensitive exact token match against a comma-separated
 // Sec-WebSocket-Protocol offer list (RFC 6455 §4.1).
 function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
@@ -359,6 +366,21 @@ begin
   Result := True;
 end;
 
+// Client handshake response header checks and protocol joining live below
+// HandshakeHasProtocol because HandshakeJoinProtocols checks duplicates
+// through it.
+function HandshakeIsReservedClientHeader(const AName: string): Boolean;
+begin
+  Result := SameText(AName, 'Host') or
+    SameText(AName, 'Upgrade') or
+    SameText(AName, 'Connection') or
+    SameText(AName, 'Origin') or
+    SameText(AName, 'Sec-WebSocket-Key') or
+    SameText(AName, 'Sec-WebSocket-Version') or
+    SameText(AName, 'Sec-WebSocket-Extensions') or
+    SameText(AName, 'Sec-WebSocket-Protocol');
+end;
+
 function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
 var
   Rest, Item: string;
@@ -382,6 +404,33 @@ begin
     end;
     if Item = ASelected then Exit(True);
   end;
+end;
+
+function HandshakeJoinProtocols(const AProtocols: array of string;
+  out AJoined, AErr: string): Boolean;
+var
+  I: Integer;
+  Tok: string;
+begin
+  AJoined := '';
+  AErr := '';
+  for I := 0 to High(AProtocols) do
+  begin
+    Tok := Trim(AProtocols[I]);
+    if (Tok = '') or (not HandshakeValidHeaderName(Tok)) then
+    begin
+      AErr := Format('invalid subprotocol token ''%s''', [AProtocols[I]]);
+      Exit(False);
+    end;
+    if HandshakeHasProtocol(AJoined, Tok) then
+    begin
+      AErr := Format('duplicate subprotocol token ''%s''', [Tok]);
+      Exit(False);
+    end;
+    if AJoined <> '' then AJoined := AJoined + ', ';
+    AJoined := AJoined + Tok;
+  end;
+  Result := True;
 end;
 
 function HandshakeMatchProtocol(const AOffered: string;
@@ -413,14 +462,17 @@ begin
 end;
 
 // Collect every value of header AName (case-insensitive) from a raw header
-// block, joined with ', ' — RFC 7230 list semantics, needed because clients
-// may split Sec-WebSocket-Extensions across multiple header lines.
-function HeaderValue(const ARaw, AName: string): string;
+// block, joined with ', ' — RFC 7230 list semantics — and report how many
+// matching header lines appeared (so callers can distinguish an absent
+// header from a present empty one, or reject duplicate single-value fields).
+procedure HeaderCountAndValue(const ARaw, AName: string;
+  out ACount: Integer; out AVal: string);
 var
   LineStart, I, Colon: Integer;
-  Line, N: string;
+  Line, N, V: string;
 begin
-  Result := '';
+  ACount := 0;
+  AVal := '';
   LineStart := 1;
   for I := 1 to Length(ARaw) do
     if ARaw[I] = #10 then
@@ -439,11 +491,20 @@ begin
         N := Trim(Copy(Line, 1, Colon - 1));
         if SameText(N, AName) then
         begin
-          if Result <> '' then Result := Result + ', ';
-          Result := Result + Trim(Copy(Line, Colon + 1, MaxInt));
+          Inc(ACount);
+          V := Trim(Copy(Line, Colon + 1, MaxInt));
+          if AVal <> '' then AVal := AVal + ', ';
+          AVal := AVal + V;
         end;
       end;
     end;
+end;
+
+function HeaderValue(const ARaw, AName: string): string;
+var
+  UnusedCount: Integer;
+begin
+  HeaderCountAndValue(ARaw, AName, UnusedCount, Result);
 end;
 
 function StripQuotes(const S: string): string;
@@ -985,7 +1046,7 @@ function ClientParseResponse(const ARaw, AKey: string;
   out ADeflate: TWSDeflateParams; out ASelectedProtocol: string;
   out AErr: string): Boolean;
 var
-  EOL, SC: Integer;
+  EOL, SC, ProtoCount: Integer;
   StatusLine, Ext, Name, Params, Proto: string;
 begin
   Result := False;
@@ -1018,9 +1079,20 @@ begin
     Exit;
   end;
 
-  Proto := Trim(HeaderValue(ARaw, 'Sec-WebSocket-Protocol'));
-  if Proto <> '' then
+  HeaderCountAndValue(ARaw, 'Sec-WebSocket-Protocol', ProtoCount, Proto);
+  if ProtoCount > 1 then
   begin
+    AErr := 'server sent multiple Sec-WebSocket-Protocol headers';
+    Exit;
+  end;
+  if ProtoCount = 1 then
+  begin
+    Proto := Trim(Proto);
+    if Proto = '' then
+    begin
+      AErr := 'server sent empty Sec-WebSocket-Protocol';
+      Exit;
+    end;
     if AOfferedProtocols = '' then
     begin
       AErr := 'server selected unoffered subprotocol: ' + Proto;

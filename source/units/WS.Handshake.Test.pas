@@ -381,6 +381,46 @@ begin
   Resp := ServerBuildResponse(HS);
   Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, other',
     D, Selected, Err)).ToBe(False);
+
+  // Present but empty Sec-WebSocket-Protocol is forbidden (§4.1), whereas
+  // an absent header means no subprotocol was selected.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Duplicate Sec-WebSocket-Protocol headers (even if the first is empty).
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF +
+    'Sec-WebSocket-Protocol: chat' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Absent Sec-WebSocket-Protocol remains valid with empty selection.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('');
+
+  // Shared protocol offer joiner rejects duplicates and preserves order.
+  Expect<Boolean>(HandshakeJoinProtocols(['v1', 'chat'], Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('v1, chat');
+  Expect<Boolean>(HandshakeJoinProtocols(['chat', 'chat'], Selected, Err)).ToBe(False);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Protocol')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Origin')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Authorization')).ToBe(False);
 end;
 
 { ───────── plain-request classification ───────── }
