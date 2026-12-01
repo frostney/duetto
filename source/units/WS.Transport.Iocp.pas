@@ -55,6 +55,7 @@ uses
   WinSock2,
   WS.Clock,
   WS.Transport,
+  WS.Transport.ConnMap,
   WS.Transport.PostQueue,
   WS.Transport.TlsServer;
 
@@ -78,6 +79,7 @@ type
     FSendPosted: DWORD;        // bytes posted in the current WSASend
     FSendOffset: DWORD;        // bytes already completed of that post
     FDead: Boolean;
+    FLiveIndex: Integer;       // own slot in FTransport.FLive (-1 if untracked)
     FCloseRequested: Boolean;  // SubmitClose while a send is in flight
     FSentAny: Boolean;         // a WSASend completed; peer earned a FIN
     FFinSent: Boolean;         // graceful close begun; recv drains to EOF
@@ -133,6 +135,7 @@ type
   public
     destructor Destroy; override;
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
+    function PendingBytes: NativeInt; override;
     procedure SubmitClose; override;
   end;
 
@@ -161,6 +164,7 @@ type
     FFamily: Integer;          // AF_INET or AF_INET6, from the bind literal
     FLive: array of TWSIocpConn;
     FLiveCount: Integer;
+    FById: TWSConnMap;         // O(1) id -> conn lookup
     FPosts: TWSPostQueue;      // cross-thread SubmitPost hand-off
     // TLS: one context for the listener's whole life, nil when off.
     FTlsContext: TTransportSecurityServerContext;
@@ -400,6 +404,15 @@ begin
       Exit(-1);
     end;
   Result := Accepted;
+end;
+
+function TWSIocpConn.PendingBytes: NativeInt;
+begin
+  Result := 0;
+  if FSendInFlight and (FSendPosted > FSendOffset) then
+    Result := NativeInt(FSendPosted - FSendOffset);
+  if FTls <> nil then
+    Inc(Result, FTls.PendingCiphertext);
 end;
 
 function TWSIocpConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
@@ -848,21 +861,24 @@ begin
   if FLiveCount = Length(FLive) then
     SetLength(FLive, FLiveCount + LiveTableGrowth);
   FLive[FLiveCount] := AConn;
+  AConn.FLiveIndex := FLiveCount;
   Inc(FLiveCount);
+  FById.Put(AConn.Id, AConn);
 end;
 
 procedure TWSIocpTransport.Untrack(AConn: TWSIocpConn);
 var
   I: Integer;
 begin
-  for I := 0 to FLiveCount - 1 do
-    if FLive[I] = AConn then
-    begin
-      FLive[I] := FLive[FLiveCount - 1];
-      FLive[FLiveCount - 1] := nil;
-      Dec(FLiveCount);
-      Exit;
-    end;
+  FById.Remove(AConn.Id);
+  I := AConn.FLiveIndex;
+  if (I < 0) or (I >= FLiveCount) or (FLive[I] <> AConn) then Exit;
+  FLive[I] := FLive[FLiveCount - 1];
+  FLive[FLiveCount - 1] := nil;
+  if FLive[I] <> nil then
+    FLive[I].FLiveIndex := I;
+  Dec(FLiveCount);
+  AConn.FLiveIndex := -1;
 end;
 
 procedure TWSIocpTransport.RemoteClosed(AConn: TWSIocpConn);
@@ -970,6 +986,7 @@ begin
       WinSock2.setsockopt(AcceptedSocket, IPPROTO_TCP, TCP_NODELAY,
         @One, SizeOf(One));
       Conn := TWSIocpConn.Create;
+      Conn.FLiveIndex := -1;
       Conn.FTransport := Self;
       Conn.FSocket := AcceptedSocket;
       if C_CreateIoCompletionPort(THandle(AcceptedSocket), FCompletionPort,
@@ -1264,17 +1281,11 @@ end;
 // a close has nothing left to be paid.
 procedure TWSIocpTransport.DeliverSendReady(AConnId: NativeUInt);
 var
-  I: Integer;
   Conn: TWSIocpConn;
 begin
-  Conn := nil;
-  for I := 0 to FLiveCount - 1 do
-    if FLive[I].Id = AConnId then
-    begin
-      if not (FLive[I].FDead or FLive[I].FClosing) then Conn := FLive[I];
-      Break;
-    end;
-  if (Conn = nil) or (Conn.FTls = nil) then Exit;
+  Conn := TWSIocpConn(FById.Find(AConnId));
+  if (Conn = nil) or Conn.FDead or Conn.FClosing or (Conn.FTls = nil) then
+    Exit;
   // Deliberately does NOT clear FSendReadyPosted: the token stays set
   // until a real completion arrives, which is what stops a session that
   // cannot make progress from re-posting a carrier per round.
@@ -1419,7 +1430,6 @@ procedure TWSIocpTransport.DeliverPosts(AChain: PWSPostNode;
 var
   Node, Next: PWSPostNode;
   Conn: TWSIocpConn;
-  I: Integer;
 begin
   Node := AChain;
   try
@@ -1427,18 +1437,10 @@ begin
     begin
       Conn := nil;
       if not ADropped then
-        // Posts are cold path, a scan is fine. Re-scanned per node: the
-        // previous OnPost may have torn any connection down. FDead conns
-        // are pending finalize — the session has let go of them, and so
-        // it has of an FClosing one (a connection draining a close
-        // already had UserData cleared; see BeginCloseDrain).
-        for I := 0 to FLiveCount - 1 do
-          if FLive[I].Id = Node^.ConnId then
-          begin
-            if not (FLive[I].FDead or FLive[I].FClosing) then
-              Conn := FLive[I];
-            Break;
-          end;
+      begin
+        Conn := TWSIocpConn(FById.Find(Node^.ConnId));
+        if (Conn <> nil) and (Conn.FDead or Conn.FClosing) then Conn := nil;
+      end;
       Next := Node^.Next;
       try
         if Conn <> nil then
@@ -1478,25 +1480,17 @@ begin
 end;
 
 procedure TWSIocpTransport.SubmitPost(AConnId: NativeUInt; AData: Pointer);
+var
+  WasEmpty: Boolean;
 begin
-  if not FPosts.Push(AConnId, AData) then
+  if not FPosts.Push(AConnId, AData, WasEmpty) then
   begin
     // Stopped: dropped on the calling thread.
     if Assigned(OnPost) then OnPost(nil, AData);
     Exit;
   end;
-  // Wake the completion-port thread the same way Stop does. Reading
-  // FCompletionPort unsynchronized is sound because the handle now
-  // outlives Shutdown — it is closed in Destroy, not here — so a Push
-  // that won the race against Shutdown still posts to a valid handle
-  // (its node was already reclaimed by the shutdown drain, so the wake
-  // just dequeues into an empty drain). Posting into Destroy itself
-  // remains UB by contract: the caller must have stopped posting before
-  // it frees the transport.
-  if FCompletionPort <> 0 then
-    // Quota exhaustion is the documented transient failure mode here;
-    // one retry clears it in practice, and Run's per-round HasPending
-    // sweep is the backstop when it does not.
+  // Wake the completion-port thread only on the empty -> non-empty edge.
+  if WasEmpty and (FCompletionPort <> 0) then
     if not C_PostQueuedCompletionStatus(FCompletionPort, 0,
         PostCompletionKey, nil) then
       C_PostQueuedCompletionStatus(FCompletionPort, 0,

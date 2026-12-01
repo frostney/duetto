@@ -61,6 +61,7 @@ uses
   TransportSecurity,
   WS.Clock,
   WS.Transport,
+  WS.Transport.ConnMap,
   WS.Transport.PostQueue,
   WS.Transport.TlsServer;
 
@@ -110,6 +111,7 @@ type
   public
     destructor Destroy; override;
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
+    function PendingBytes: NativeInt; override;
     function SupportsGather: Boolean; override;
     function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
       ASecondLen: NativeInt): NativeInt; override;
@@ -124,6 +126,7 @@ type
     FListenFd, FEpFd: Integer;
     FWakeFd: Integer;          // eventfd; Stop()/SubmitPost write, Run() wakes
     FConns: array of TWSEpollConn;   // fd-indexed
+    FById: TWSConnMap;               // O(1) id -> conn lookup for DeliverPosts
     FRecv: TBytes;                   // shared read buffer
     FPosts: TWSPostQueue;            // cross-thread SubmitPost hand-off
     FRunning: Boolean;
@@ -417,6 +420,14 @@ begin
   Result := inherited SubmitSendV(AFirst, AFirstLen, ASecond, ASecondLen);
 end;
 {$endif}
+
+function TWSEpollConn.PendingBytes: NativeInt;
+begin
+  if FTls <> nil then
+    Result := FTls.PendingCiphertext
+  else
+    Result := 0;
+end;
 
 function TWSEpollConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
 begin
@@ -766,7 +777,6 @@ procedure TWSEpollTransport.DeliverPosts(AChain: PWSPostNode;
 var
   Node, Next: PWSPostNode;
   Conn: TWSEpollConn;
-  I: Integer;
 begin
   Node := AChain;
   try
@@ -774,30 +784,15 @@ begin
     begin
       Conn := nil;
       if not ADropped then
-        // The table is fd-indexed; posts are cold path, a scan is fine.
-        // Re-scanned per node: the previous OnPost may have torn any
-        // connection down.
-        //
-        // Deliberately NO FDead test here, unlike the IOCP and
-        // Network.framework scans: epoll's FDead means only "a send
-        // failed and the session has not been told yet" — the
-        // connection is still tracked and still the session's to use.
-        // Untrack is synchronous (SubmitClose and RemoteClosed remove
-        // the table entry before returning), so this transport has no
-        // pending-finalize state a post could land on. Do not "fix"
-        // this to match the other two.
-        //
-        // FClosing IS tested: a connection draining close_notify has
-        // already been handed back to the transport (the session
-        // dropped its reference and UserData is nil), so a post naming
-        // it is a post for a connection that is gone.
-        for I := 0 to High(FConns) do
-          if (FConns[I] <> nil) and (FConns[I].Id = Node^.ConnId) and
-            (not FConns[I].FClosing) then
-          begin
-            Conn := FConns[I];
-            Break;
-          end;
+      begin
+        // O(1) lookup by connection ID; re-checked per node because an
+        // earlier OnPost may have torn down any connection.
+        // Deliberately NO FDead test (Untrack is synchronous), while
+        // FClosing IS tested (close_notify drain already detached the
+        // session and cleared UserData).
+        Conn := TWSEpollConn(FById.Find(Node^.ConnId));
+        if (Conn <> nil) and Conn.FClosing then Conn := nil;
+      end;
       Next := Node^.Next;
       try
         if Assigned(OnPost) then OnPost(Conn, Node^.Data);
@@ -824,26 +819,18 @@ end;
 procedure TWSEpollTransport.SubmitPost(AConnId: NativeUInt; AData: Pointer);
 var
   One: UInt64;
+  WasEmpty: Boolean;
 begin
-  if not FPosts.Push(AConnId, AData) then
+  if not FPosts.Push(AConnId, AData, WasEmpty) then
   begin
     // Stopped: dropped on the calling thread.
     if Assigned(OnPost) then OnPost(nil, AData);
     Exit;
   end;
-  // Wake the reactor through the same eventfd Stop uses; Run drains the
-  // queue on the next round. The wake is an optimization, not the
-  // delivery mechanism: Run sweeps FPosts once per epoll_wait batch, so
-  // a post is delivered on the next round the reactor makes either way.
-  // That covers both ways the wake can go missing:
-  //   - no eventfd at all (creation failed) — delivery then waits for
-  //     the next epoll_wait return, readiness or timeout, exactly as
-  //     Stop does;
-  //   - the write fails with EAGAIN — the eventfd counter is saturated
-  //     at UINT64_MAX - 1, which means a wake is already posted and
-  //     unread; the round it triggers picks this node up. Self-healing,
-  //     so the return value is deliberately not checked.
-  if FWakeFd >= 0 then
+  // Wake the reactor only on the empty -> non-empty edge: any push that
+  // arrives while a wake is already pending rides the same chain Drain
+  // detaches, saving N-1 eventfd syscalls under burst pushes/broadcasts.
+  if WasEmpty and (FWakeFd >= 0) then
   begin
     One := 1;
     fpWrite(FWakeFd, One, SizeOf(One));
@@ -876,10 +863,12 @@ begin
   if AConn.FFd >= Length(FConns) then
     SetLength(FConns, AConn.FFd + ConnTableGrowth);
   FConns[AConn.FFd] := AConn;
+  FById.Put(AConn.Id, AConn);
 end;
 
 procedure TWSEpollTransport.Untrack(AConn: TWSEpollConn);
 begin
+  FById.Remove(AConn.Id);
   epoll_ctl(FEpFd, EPOLL_CTL_DEL, AConn.FFd, nil);
   CloseSocket(AConn.FFd);
   FConns[AConn.FFd] := nil;

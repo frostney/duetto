@@ -68,6 +68,13 @@ type
     function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
       ASecondLen: NativeInt): NativeInt; virtual;
 
+    // Bytes currently held in flight inside the transport (not yet
+    // handed off to the kernel or completed). Default 0 (readiness
+    // transports pass bytes synchronously); completion transports
+    // override this so TWSConnection.PendingOutput reflects true
+    // outbound backpressure.
+    function PendingBytes: NativeInt; virtual;
+
     // Teardown. The caller must drop every reference before calling and
     // receives no further completions; OnClosed does not fire. The
     // transport frees this object (possibly deferred — see the
@@ -310,6 +317,11 @@ uses
   SysUtils;
 
 { TWSTransportConn }
+
+function TWSTransportConn.PendingBytes: NativeInt;
+begin
+  Result := 0;
+end;
 
 function TWSTransportConn.SupportsGather: Boolean;
 begin

@@ -46,7 +46,8 @@ uses
   WS.Clock,
   WS.Handshake,
   WS.Protocol,
-  WS.Transport;
+  WS.Transport,
+  WS.Transport.ConnMap;
 
 type
   TWSServer = class;
@@ -108,6 +109,10 @@ type
     // written and read only under FServer.FLock; makes the Post
     // rendezvous O(1) instead of a scan of every live connection.
     FRegistryIndex: Integer;
+    // Atomic latch for TWSServer.Wake: 1 while a coalesced wake is
+    // queued for this connection, cleared just before AProc runs so a
+    // concurrent producer event schedules a fresh wake and never misses.
+    FWakePending: LongInt;
     procedure Reschedule;
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
@@ -175,6 +180,12 @@ type
     // A nil AProc is a no-op: nothing is scheduled and nothing runs. An
     // exception escaping AProc is contained like one from OnMessage
     // (see TWSServer.OnError): the connection closes with 1011.
+    // Outbound bytes currently buffered in the protocol queue plus any
+    // bytes held in flight by the transport. Callable from this
+    // connection's callback context so streaming hosts (e.g. live video)
+    // can drop or coalesce frames under backpressure before hitting
+    // MaxPendingOutput.
+    function PendingOutput: NativeInt;
     procedure Post(AProc: TWSConnProc);
     property Proto: TWSProtocol read FProto;
     property Id: NativeUInt read GetId;
@@ -263,6 +274,7 @@ type
     FMaxMessage: NativeInt;
     FRegistry: array of TWSConnection;
     FRegistryCount: Integer;
+    FById: TWSConnMap;
     FLock: TCriticalSection;
     FOnMessage: TWSServerMessage;
     FOnOpen, FOnClose: TWSServerNotify;
@@ -352,6 +364,21 @@ type
     procedure Start;
     procedure Run(ATimeoutMs: Integer = -1);
     procedure Stop;
+
+    // Thread-safe ID-addressed cross-thread hand-off. Unlike Conn.Post,
+    // callers need only store the NativeUInt Conn.Id (no raw pointer
+    // synchronization against OnClientClose is needed): if the
+    // connection is gone, the call is a safe no-op.
+    procedure Post(AConnId: NativeUInt; AProc: TWSConnProc);
+    // Coalesced wake-once variant of Post(AConnId, AProc): guarantees at
+    // most one pending wake per connection regardless of producer rate
+    // (e.g. 120 fps frame producers). The latch clears immediately
+    // before AProc runs so a producer event arriving mid-callback
+    // schedules a fresh wake and never misses.
+    procedure Wake(AConnId: NativeUInt; AProc: TWSConnProc);
+    // Fan-out helper: posts AProc to every currently open connection
+    // under a single registry-lock snapshot.
+    procedure PostAll(AProc: TWSConnProc);
 
     property Port: Word read GetPort;
 
@@ -548,12 +575,15 @@ type
   PWSPostEnvelope = ^TWSPostEnvelope;
   TWSPostEnvelope = record
     Proc: TWSConnProc;
+    Coalesced: Boolean;
   end;
 
-function NewEnvelope(AProc: TWSConnProc): PWSPostEnvelope;
+function NewEnvelope(AProc: TWSConnProc;
+  ACoalesced: Boolean = False): PWSPostEnvelope;
 begin
   New(Result);
   Result^.Proc := AProc;
+  Result^.Coalesced := ACoalesced;
 end;
 
 { TWSConnection }
@@ -777,6 +807,15 @@ begin
   Result := SendData(False, P, ALen);
 end;
 
+function TWSConnection.PendingOutput: NativeInt;
+begin
+  Result := 0;
+  if FProto <> nil then
+    Inc(Result, FProto.OutPending);
+  if (FTConn <> nil) and (not FDropping) then
+    Inc(Result, FTConn.PendingBytes);
+end;
+
 procedure TWSConnection.Post(AProc: TWSConnProc);
 begin
   FServer.PostToConn(Self, AProc);
@@ -875,6 +914,7 @@ begin
     try
       Open := Copy(FRegistry, 0, FRegistryCount);
       FRegistryCount := 0;
+      FById.Clear;
     finally
       FLock.Release;
     end;
@@ -946,6 +986,7 @@ begin
     FRegistry[FRegistryCount] := AConn;
     AConn.FRegistryIndex := FRegistryCount;
     Inc(FRegistryCount);
+    FById.Put(AConn.FId, AConn);
   finally
     FLock.Release;
   end;
@@ -961,6 +1002,7 @@ begin
     // Not registered (already removed, or never added): nothing to do —
     // the same no-op the old full scan produced on a miss.
     if (I < 0) or (I >= FRegistryCount) or (FRegistry[I] <> AConn) then Exit;
+    FById.Remove(AConn.FId);
     // Swap-remove; the connection moved into the hole learns its new
     // slot, or the hole WAS the tail and nothing moved.
     FRegistry[I] := FRegistry[FRegistryCount - 1];
@@ -1120,6 +1162,63 @@ begin
   end;
   if not Live then Exit; // already gone: silently dropped
   FTransport.SubmitPost(TransportId, NewEnvelope(AProc));
+end;
+
+procedure TWSServer.Post(AConnId: NativeUInt; AProc: TWSConnProc);
+var
+  Live: Boolean;
+begin
+  if (AConnId = 0) or (not Assigned(AProc)) then Exit;
+  FLock.Acquire;
+  try
+    Live := FById.Find(AConnId) <> nil;
+  finally
+    FLock.Release;
+  end;
+  if not Live then Exit;
+  FTransport.SubmitPost(AConnId, NewEnvelope(AProc));
+end;
+
+procedure TWSServer.Wake(AConnId: NativeUInt; AProc: TWSConnProc);
+var
+  Conn: TWSConnection;
+  ShouldPost: Boolean;
+begin
+  if (AConnId = 0) or (not Assigned(AProc)) then Exit;
+  ShouldPost := False;
+  FLock.Acquire;
+  try
+    Conn := TWSConnection(FById.Find(AConnId));
+    if Conn <> nil then
+      ShouldPost := InterLockedExchange(Conn.FWakePending, 1) = 0;
+  finally
+    FLock.Release;
+  end;
+  if not ShouldPost then Exit;
+  FTransport.SubmitPost(AConnId, NewEnvelope(AProc, True));
+end;
+
+procedure TWSServer.PostAll(AProc: TWSConnProc);
+var
+  Ids: array of NativeUInt;
+  I, N: Integer;
+begin
+  if not Assigned(AProc) then Exit;
+  N := 0;
+  FLock.Acquire;
+  try
+    SetLength(Ids, FRegistryCount);
+    for I := 0 to FRegistryCount - 1 do
+      if FRegistry[I].FState = wcsOpen then
+      begin
+        Ids[N] := FRegistry[I].FId;
+        Inc(N);
+      end;
+  finally
+    FLock.Release;
+  end;
+  for I := 0 to N - 1 do
+    FTransport.SubmitPost(Ids[I], NewEnvelope(AProc));
 end;
 
 function TWSServer.DropConn(AConn: TWSConnection): Boolean;
@@ -1467,6 +1566,10 @@ begin
     // PostToConn already refuses a nil proc; re-check here so a stray
     // envelope can never turn into a call through a nil code pointer.
     if not Assigned(Env^.Proc) then Exit;
+    // Clear the Wake latch BEFORE invoking AProc so any producer event
+    // arriving while AProc drains schedules a fresh wake and never misses.
+    if Env^.Coalesced then
+      InterLockedExchange(Conn.FWakePending, 0);
     // Delivered like OnMessage: a drop inside AProc (a Send returning
     // False) is deferred until it returns, so Conn is still allocated
     // for the containment and is freed only after it.

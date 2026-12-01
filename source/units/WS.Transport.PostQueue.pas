@@ -42,7 +42,12 @@ type
 
     // Callable from any thread. True = queued (FIFO); False = the queue
     // is stopped and nothing was taken — the caller still owns AData.
-    function Push(AConnId: NativeUInt; AData: Pointer): Boolean;
+    // The three-argument overload also reports AWasEmpty (True when the
+    // queue transitioned empty -> non-empty), letting callers skip
+    // redundant kernel wake syscalls while a wake is already pending.
+    function Push(AConnId: NativeUInt; AData: Pointer): Boolean; overload;
+    function Push(AConnId: NativeUInt; AData: Pointer;
+      out AWasEmpty: Boolean): Boolean; overload;
 
     // Detach and return the pending chain in FIFO order (nil = empty);
     // the caller walks it and Disposes each node.
@@ -98,8 +103,17 @@ end;
 
 function TWSPostQueue.Push(AConnId: NativeUInt; AData: Pointer): Boolean;
 var
+  WasEmpty: Boolean;
+begin
+  Result := Push(AConnId, AData, WasEmpty);
+end;
+
+function TWSPostQueue.Push(AConnId: NativeUInt; AData: Pointer;
+  out AWasEmpty: Boolean): Boolean;
+var
   Node: PWSPostNode;
 begin
+  AWasEmpty := False;
   New(Node);
   Node^.ConnId := AConnId;
   Node^.Data := AData;
@@ -109,7 +123,8 @@ begin
     Result := not FStopped;
     if Result then
     begin
-      if FTail = nil then
+      AWasEmpty := FTail = nil;
+      if AWasEmpty then
         FHead := Node
       else
         FTail^.Next := Node;
