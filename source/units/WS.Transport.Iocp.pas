@@ -1338,7 +1338,8 @@ end;
 procedure TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD);
 var
   Entries: TWSIocpEntryArray;
-  Removed, I: ULONG;
+  Removed: ULONG;
+  I: Integer;
   CompletionKey: PtrUInt;
   Overlapped: POverlapped;
   SingleSucceeded, UsedBatch, Broken, Succeeded: Boolean;
@@ -1351,7 +1352,7 @@ begin
     FPortBroken := True;
     Exit;
   end;
-  for I := 0 to Removed - 1 do
+  for I := 0 to Integer(Removed) - 1 do
   begin
     CompletionKey := Entries[I].lpCompletionKey;
     Overlapped := Entries[I].lpOverlapped;
@@ -1362,7 +1363,7 @@ begin
        (Overlapped = nil) then
       Succeeded := True
     else
-      Succeeded := Int32(Overlapped^.Internal) >= 0;
+      Succeeded := (Overlapped^.Internal and $80000000) = 0;
     DispatchEntry(CompletionKey, Overlapped,
       Entries[I].dwNumberOfBytesTransferred, Succeeded);
   end;
