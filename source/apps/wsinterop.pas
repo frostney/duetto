@@ -4365,6 +4365,7 @@ procedure RunServerTlsSection;
 var
   TlsDir, TlsUrl: string;
   TlsCfg: TWSTransportTls;
+  CliTls: TWSClientTls;
   TlsSrvT: TServerThread;
   TlsCli: TWSClient;
   TlsPort: Word;
@@ -4796,6 +4797,77 @@ begin
       end;
       FreeAndNil(TlsCli);
       Check(TlsOk, 'tls: ReloadTls keeps open wss connection echoing');
+
+      // Custom client TLS options (#40): trust throwaway CA via CaFile
+      // with wtmAnchorsOnly (independent of SSL_CERT_FILE), verify
+      // PeerCertificate returns non-empty DER bytes.
+      StressPhase := 'tls section: client TlsOptions CaFile';
+      TlsOk := False;
+      TlsCli := nil;
+      try
+        CliTls := WSClientDefaultTls;
+        CliTls.CaFile := TlsDir + 'ca.crt';
+        CliTls.TrustMode := wtmAnchorsOnly;
+        TlsCli := TWSClient.Create;
+        TlsCli.TlsOptions := CliTls;
+        TlsCli.Connect(TlsUrl);
+        TlsCli.SendText('ca-file-ok');
+        TlsOk := (Length(TlsCli.PeerCertificate) > 100) and
+          TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'ca-file-ok');
+        TlsCli.Close(1000, '');
+      except
+        on E: Exception do
+        begin
+          TlsOk := False;
+          WriteLn('       client CaFile probe: ', E.Message);
+        end;
+      end;
+      FreeAndNil(TlsCli);
+      Check(TlsOk, 'tls: TWSClient TlsOptions.CaFile (wtmAnchorsOnly) + PeerCertificate');
+
+      // SIGPIPE guard regression (#79): restore SIG_DFL temporarily and
+      // write into a peer whose server was torn down; process must survive
+      // and Open must go False instead of dying by signal 13.
+      StressPhase := 'tls section: SIGPIPE guard (#79)';
+      TlsOk := False;
+      TlsCli := nil;
+      fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
+      try
+        try
+          CliTls := WSClientDefaultTls;
+          CliTls.CaFile := TlsDir + 'ca.crt';
+          CliTls.TrustMode := wtmAnchorsOnly;
+          TlsCli := TWSClient.Create;
+          TlsCli.TlsOptions := CliTls;
+          TlsCli.Connect(TlsUrl);
+          // Tear down the server side while TlsCli is still open so the
+          // peer resets/closes the TCP connection underneath SSL_write.
+          TlsSrvT.Terminate;
+          TlsSrvT.Srv.Stop;
+          TlsSrvT.WaitFor;
+          TlsSrvT.Srv.Free;
+          TlsSrvT.Srv := nil;
+          Sleep(50);
+          SetLength(Garbage, 64 * 1024);
+          FillChar(Garbage[0], Length(Garbage), $42);
+          for I := 1 to 16 do
+            if TlsCli.Open then
+              TlsCli.SendBinary(@Garbage[0], Length(Garbage));
+          TlsCli.Close(1000, '');
+          TlsOk := not TlsCli.Open;
+        except
+          on E: Exception do
+          begin
+            TlsOk := False;
+            WriteLn('       sigpipe probe: ', E.Message);
+          end;
+        end;
+      finally
+        FreeAndNil(TlsCli);
+        fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+      end;
+      Check(TlsOk, 'tls: Linux wss:// survives write into dead peer with SIGPIPE=SIG_DFL (#79)');
     finally
       StressPhase := 'tls section: teardown';
       if TlsSrvT <> nil then
@@ -5515,6 +5587,116 @@ begin
   if Wire <> Resp then ;
 end;
 
+type
+  TClientApiHost = class
+  public
+    SeenOrigin: string;
+    SeenAuth: string;
+    function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+    procedure HandleMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
+      Len: NativeInt);
+  end;
+
+function TClientApiHost.HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+begin
+  SeenOrigin := AContext.Request.Origin;
+  SeenAuth := HeaderValue(AContext.RawRequest, 'Authorization');
+  Result := True;
+end;
+
+procedure TClientApiHost.HandleMsg(AConn: TWSConnection; AText: Boolean;
+  P: PByte; Len: NativeInt);
+begin
+  if AText then AConn.SendText(P, Len) else AConn.SendBinary(P, Len);
+end;
+
+procedure RunClientApiSection(var AStressPhase: ShortString);
+var
+  ApiSrvT: TServerThread;
+  Host: TClientApiHost;
+  ApiPort: Word;
+  Cli_: TWSClient;
+  IsText, Rejected: Boolean;
+  Data: TBytes;
+  BadTls: TWSClientTls;
+begin
+  AStressPhase := 'client-api section';
+  Host := TClientApiHost.Create;
+  ApiSrvT := TServerThread.Create(True);
+  ApiSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  ApiSrvT.Srv.SetProtocols(['chat', 'graphql-ws']);
+  ApiSrvT.Srv.OnUpgradeRequest := Host.HandleUpgrade;
+  ApiSrvT.Srv.OnMessage := Host.HandleMsg;
+  ApiPort := ApiSrvT.Srv.Port;
+  ApiSrvT.Start;
+
+  try
+    // Origin, custom headers, subprotocol negotiation, fragmented client send.
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.Origin := 'https://client.example';
+      Cli_.AddHeader('Authorization', 'Bearer tok123');
+      Cli_.SetProtocols(['v1', 'graphql-ws']);
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [ApiPort]));
+      Check((Cli_.SelectedProtocol = 'graphql-ws') and
+        (Host.SeenOrigin = 'https://client.example') and
+        (Host.SeenAuth = 'Bearer tok123'),
+        'client-api: Origin, custom header, and Sec-WebSocket-Protocol negotiation');
+
+      Check(Cli_.BeginMessage(True) and
+        Cli_.SendFragment(PByte(@RawByteString('cli-')[1]), 4, False) and
+        Cli_.EndMessage(PByte(@RawByteString('frag')[1]), 4) and
+        (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'cli-frag'),
+        'client-api: fragmented BeginMessage/SendFragment/EndMessage echo');
+      Cli_.Close(1000, 'done');
+    finally
+      Cli_.Free;
+    end;
+
+    // Header injection guards (#38).
+    Cli_ := TWSClient.Create;
+    try
+      Rejected := False;
+      try
+        Cli_.AddHeader('X-Bad', 'a'#13#10'Evil: 1');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: CR/LF in custom header value rejected');
+
+      Rejected := False;
+      try
+        Cli_.Origin := 'https://x'#10'Evil: 1';
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: CR/LF in Origin rejected');
+
+      // Malformed TLS options fail before connecting (#40).
+      BadTls := WSClientDefaultTls;
+      BadTls.TrustMode := wtmAnchorsOnly; // no anchors supplied
+      Cli_.TlsOptions := BadTls;
+      Rejected := False;
+      try
+        Cli_.Connect('wss://127.0.0.1:1/');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: invalid TlsOptions (anchors-only without anchors) rejected');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    ApiSrvT.Terminate;
+    ApiSrvT.Srv.Stop;
+    ApiSrvT.WaitFor;
+    ApiSrvT.Srv.Free;
+    ApiSrvT.Free;
+    Host.Free;
+  end;
+end;
+
 begin
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
@@ -5573,6 +5755,7 @@ begin
   RunStartSection(StressPhase);
   RunServerPushSection(StressPhase);
   RunServerApiSection(StressPhase);
+  RunClientApiSection(StressPhase);
   RunServerTlsSection;
   RunStressSection;
   for I := 0 to High(Linger) do

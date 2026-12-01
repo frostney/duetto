@@ -102,13 +102,20 @@ function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString
 procedure WSRandomBytes(P: PByte; N: Integer);
 function ClientGenerateKey: string;
 function ClientBuildRequest(const AHost, APath, AKey: string;
-  AOfferDeflate: Boolean): string;
+  AOfferDeflate: Boolean): string; overload;
+function ClientBuildRequest(const AHost, APath, AKey: string;
+  AOfferDeflate: Boolean; const AOrigin, AProtocols,
+  AExtraHeaders: string): string; overload;
 // AOfferedDeflate must mirror what ClientBuildRequest was called with:
 // a server selecting an extension the client never offered is a §4.1
 // connection failure.
 function ClientParseResponse(const ARaw, AKey: string;
   AOfferedDeflate: Boolean;
-  out ADeflate: TWSDeflateParams; out AErr: string): Boolean;
+  out ADeflate: TWSDeflateParams; out AErr: string): Boolean; overload;
+function ClientParseResponse(const ARaw, AKey: string;
+  AOfferedDeflate: Boolean; const AOfferedProtocols: string;
+  out ADeflate: TWSDeflateParams; out ASelectedProtocol: string;
+  out AErr: string): Boolean; overload;
 
 implementation
 
@@ -923,6 +930,13 @@ end;
 
 function ClientBuildRequest(const AHost, APath, AKey: string;
   AOfferDeflate: Boolean): string;
+begin
+  Result := ClientBuildRequest(AHost, APath, AKey, AOfferDeflate, '', '', '');
+end;
+
+function ClientBuildRequest(const AHost, APath, AKey: string;
+  AOfferDeflate: Boolean; const AOrigin, AProtocols,
+  AExtraHeaders: string): string;
 var
   B: TWSStrBuilder;
 begin
@@ -936,8 +950,22 @@ begin
     'Sec-WebSocket-Key: ');
   B.App(AKey);
   B.App(#13#10'Sec-WebSocket-Version: 13'#13#10);
+  if AOrigin <> '' then
+  begin
+    B.App('Origin: ');
+    B.App(AOrigin);
+    B.App(#13#10);
+  end;
+  if AProtocols <> '' then
+  begin
+    B.App('Sec-WebSocket-Protocol: ');
+    B.App(AProtocols);
+    B.App(#13#10);
+  end;
   if AOfferDeflate then
     B.App('Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits'#13#10);
+  if AExtraHeaders <> '' then
+    B.App(AExtraHeaders);
   B.App(#13#10);
   Result := B.Done;
 end;
@@ -946,11 +974,23 @@ function ClientParseResponse(const ARaw, AKey: string;
   AOfferedDeflate: Boolean;
   out ADeflate: TWSDeflateParams; out AErr: string): Boolean;
 var
+  UnusedProto: string;
+begin
+  Result := ClientParseResponse(ARaw, AKey, AOfferedDeflate, '',
+    ADeflate, UnusedProto, AErr);
+end;
+
+function ClientParseResponse(const ARaw, AKey: string;
+  AOfferedDeflate: Boolean; const AOfferedProtocols: string;
+  out ADeflate: TWSDeflateParams; out ASelectedProtocol: string;
+  out AErr: string): Boolean;
+var
   EOL, SC: Integer;
-  StatusLine, Ext, Name, Params: string;
+  StatusLine, Ext, Name, Params, Proto: string;
 begin
   Result := False;
   ADeflate.Reset;
+  ASelectedProtocol := '';
   AErr := '';
 
   EOL := Pos(#13#10, ARaw);
@@ -976,6 +1016,27 @@ begin
   begin
     AErr := 'Sec-WebSocket-Accept mismatch';
     Exit;
+  end;
+
+  Proto := Trim(HeaderValue(ARaw, 'Sec-WebSocket-Protocol'));
+  if Proto <> '' then
+  begin
+    if AOfferedProtocols = '' then
+    begin
+      AErr := 'server selected unoffered subprotocol: ' + Proto;
+      Exit;
+    end;
+    if Pos(',', Proto) > 0 then
+    begin
+      AErr := 'server selected multiple subprotocols: ' + Proto;
+      Exit;
+    end;
+    if not HandshakeHasProtocol(AOfferedProtocols, Proto) then
+    begin
+      AErr := 'server selected unoffered subprotocol: ' + Proto;
+      Exit;
+    end;
+    ASelectedProtocol := Proto;
   end;
 
   Ext := Trim(HeaderValue(ARaw, 'Sec-WebSocket-Extensions'));

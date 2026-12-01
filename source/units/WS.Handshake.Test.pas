@@ -71,6 +71,8 @@ type
     procedure TestAcceptMismatch;
     procedure TestNon101;
     procedure TestUnofferedExtensionRejected;
+    procedure TestClientOriginHeadersAndSubprotocol;
+    procedure TestUnofferedOrMultipleSubprotocolRejected;
   end;
 
   TPlainClassification = class(TTestSuite)
@@ -328,6 +330,57 @@ begin
   HS.Deflate.Enabled := True; // malicious/buggy server
   Resp := ServerBuildResponse(HS);
   Expect<Boolean>(ClientParseResponse(Resp, Key, False, D, Err)).ToBe(False);
+end;
+
+procedure TClientRole.TestClientOriginHeadersAndSubprotocol;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/ws', Key, False,
+    'https://app.example.com', 'chat, graphql-ws',
+    'Authorization: Bearer secret' + CRLF);
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+  Expect<string>(HS.Origin).ToBe('https://app.example.com');
+  Expect<string>(HS.Protocols).ToBe('chat, graphql-ws');
+  Expect<string>(HeaderValue(Req, 'Authorization')).ToBe('Bearer secret');
+
+  HS.SelectedProtocol := 'graphql-ws';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, graphql-ws',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('graphql-ws');
+end;
+
+procedure TClientRole.TestUnofferedOrMultipleSubprotocolRejected;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/', Key, False, '', 'chat', '');
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+
+  // Server answers with a protocol not in the offer list.
+  HS.SelectedProtocol := 'other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with a protocol when client offered none.
+  HS.SelectedProtocol := 'chat';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, '',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with multiple subprotocols (§4.1 forbids).
+  HS.SelectedProtocol := 'chat, other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, other',
+    D, Selected, Err)).ToBe(False);
 end;
 
 { ───────── plain-request classification ───────── }
@@ -849,6 +902,10 @@ begin
   Test('accept mismatch detected',               TestAcceptMismatch);
   Test('non-101 status rejected',                TestNon101);
   Test('unoffered server extension rejected',    TestUnofferedExtensionRejected);
+  Test('client Origin, custom headers, subprotocol round trip',
+                                                 TestClientOriginHeadersAndSubprotocol);
+  Test('unoffered or multiple subprotocols rejected',
+                                                 TestUnofferedOrMultipleSubprotocolRejected);
 end;
 
 procedure TPlainClassification.SetupTests;
