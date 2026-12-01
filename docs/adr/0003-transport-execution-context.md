@@ -45,15 +45,6 @@ The contract consumers program against, on every platform:
   `AProc` mid-teardown. See the `Post` contract comment in
   `source/units/WS.Server.pas`.
 
-- Amendment (2026-12-01, 0.8.0): `TWSServer.Post(AConnId, AProc)`,
-  `TWSServer.Wake(AConnId, AProc)`, `TWSServer.PostAll(AProc)`, and
-  `TWSServer.ReloadTls(ATls)` are any-thread server entry points.
-  ID-safe `Post` and coalesced `Wake` resolve connections by opaque
-  `NativeUInt` ID in O(1) (`WS.Transport.ConnMap`) and return `False`
-  safely after a connection closes, eliminating the `OnClientClose`
-  pointer-lifetime hazard for cross-thread push callers (while keeping
-  `TWSConnection.Post` source-compatible).
-
 This is the same contract uWebSockets and Netty publish. The session
 layer keeps its hot path lock-free by queue confinement; its only lock
 guards the connection registry on accept/close (cold path).

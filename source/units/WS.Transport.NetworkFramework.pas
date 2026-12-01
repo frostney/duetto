@@ -80,8 +80,14 @@ type
     FInFlightBytes: NativeInt; // total bytes currently handed to nw_connection_send
     FSendBlocked: Boolean;     // last send hit slot/byte cap; owe OnSendReady
     FLiveIndex: Integer;       // own slot in FTransport.FLive (-1 if untracked)
-    FDead: Boolean;            // SubmitClose called; drop everything
-    FClosedNotified: Boolean;  // OnClosed fired (or suppressed)
+    // Atomic 0/1 flags: written by Shutdown from the calling thread and
+    // read/written by callbacks on this connection's serial dispatch queue.
+    FDead: LongInt;            // SubmitClose/Shutdown called; drop everything
+    FClosedNotified: LongInt;  // OnClosed fired (or suppressed by Shutdown)
+    function IsDead: Boolean; inline;
+    procedure MarkDead; inline;
+    function IsClosedNotified: Boolean; inline;
+    function ClaimCloseNotify: Boolean; inline;
     function AllocSendSlot(ALen: NativeInt): Integer;
     procedure SendOnSlot(ASlotIdx: Integer; AData: Pointer; ALen: NativeInt);
     procedure ArmReceive;
@@ -113,6 +119,7 @@ type
     FTempKeychain: Pointer;    // private import keychain (see LoadIdentity)
     FListenerState: Integer;
     FListenerWasReady: Boolean;
+    FListenerFailed: Boolean;
     FReloading: Boolean;
     FActive: LongInt;          // live nw connections (finalize pending)
     FPostsPending: LongInt;    // SubmitPost deliveries not yet completed
@@ -148,6 +155,7 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
+    function IsStopped: Boolean; override;
     procedure Open; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
@@ -465,6 +473,7 @@ begin
         Dispatch_semaphore_signal(T.FReadySem);
         if T.FListenerWasReady and (not T.FReloading) then
         begin
+          T.FListenerFailed := True;
           T.FStopping := True;
           Dispatch_semaphore_signal(T.FStopSem);
         end;
@@ -502,7 +511,7 @@ var
 begin
   EnsureThreadInit;
   C := TWSNwConn(ABlock^.Ctx);
-  if C.FDead then Exit;
+  if C.IsDead then Exit;
   T := C.FTransport;
   if AContent <> nil then
   begin
@@ -520,7 +529,7 @@ begin
       C.RemoteClosed;
       Exit;
     end;
-    if C.FDead then Exit; // the session tore it down inside OnData
+    if C.IsDead then Exit; // the session tore it down inside OnData
   end;
   if (AError <> nil) or AComplete then
     C.RemoteClosed
@@ -540,7 +549,7 @@ begin
   Dec(C.FInFlightCount);
   Dec(C.FInFlightBytes, Slot^.Bytes);
   Slot^.Bytes := 0;
-  if C.FDead then
+  if C.IsDead then
   begin
     // Deferred SubmitClose: cancel the drain timer and connection as soon
     // as the final queued send lands (or aborts), so nothing retains FNw
@@ -658,7 +667,7 @@ begin
   except
     C.SubmitClose;
   end;
-  if C.FDead then
+  if C.IsDead then
   begin
     // Refused inside OnAccept (the session's connection cap). The
     // cancel SubmitClose issued landed before set_queue/start, and a
@@ -693,6 +702,26 @@ end;
 // ---------------------------------------------------------------------------
 // TWSNwConn
 // ---------------------------------------------------------------------------
+
+function TWSNwConn.IsDead: Boolean;
+begin
+  Result := InterLockedExchangeAdd(FDead, 0) <> 0;
+end;
+
+procedure TWSNwConn.MarkDead;
+begin
+  InterLockedExchange(FDead, 1);
+end;
+
+function TWSNwConn.IsClosedNotified: Boolean;
+begin
+  Result := InterLockedExchangeAdd(FClosedNotified, 0) <> 0;
+end;
+
+function TWSNwConn.ClaimCloseNotify: Boolean;
+begin
+  Result := InterLockedExchange(FClosedNotified, 1) = 0;
+end;
 
 procedure TWSNwConn.ArmReceive;
 begin
@@ -737,8 +766,7 @@ end;
 
 procedure TWSNwConn.RemoteClosed;
 begin
-  if FClosedNotified or FDead then Exit;
-  FClosedNotified := True;
+  if IsDead or (not ClaimCloseNotify) then Exit;
   // The nw side is torn down even if OnClosed raises: without the
   // cancel, the cancelled state (which frees this object) never comes.
   // The exception itself is contained, so RemoteClosed never raises —
@@ -752,7 +780,7 @@ begin
   // A send still in flight performs the cancel from its completion
   // instead (no need to abort the final bytes; cancel is idempotent)
   // — within the drain budget.
-  FDead := True;
+  MarkDead;
   if FInFlightCount > 0 then
     ArmDrainDeadline
   else
@@ -803,7 +831,7 @@ var
   SlotIdx: Integer;
   Data: Pointer;
 begin
-  if FDead or FClosedNotified then Exit(-1);
+  if IsDead or IsClosedNotified then Exit(-1);
   if ALen <= 0 then Exit(0);
   SlotIdx := AllocSendSlot(ALen);
   if SlotIdx < 0 then Exit(0); // backpressure: OnSendReady re-offers
@@ -826,7 +854,7 @@ var
   Buf: PByte;
   Data: Pointer;
 begin
-  if FDead or FClosedNotified then Exit(-1);
+  if IsDead or IsClosedNotified then Exit(-1);
   Total := AFirstLen + ASecondLen;
   if Total <= 0 then Exit(0);
   SlotIdx := AllocSendSlot(Total);
@@ -835,8 +863,14 @@ begin
   Buf := C_malloc(NativeUInt(Total));
   if Buf = nil then
   begin
-    FSendBlocked := True;
-    Exit(0);
+    // Only defer via FSendBlocked when an in-flight completion will fire
+    // OnSendReady; with nothing in flight, returning 0 would wedge forever.
+    if FInFlightCount > 0 then
+    begin
+      FSendBlocked := True;
+      Exit(0);
+    end;
+    Exit(-1);
   end;
   if AFirstLen > 0 then Move(AFirst^, Buf^, AFirstLen);
   if ASecondLen > 0 then Move(ASecond^, (Buf + AFirstLen)^, ASecondLen);
@@ -849,8 +883,8 @@ end;
 
 procedure TWSNwConn.SubmitClose;
 begin
-  if FDead then Exit;
-  FDead := True;
+  if IsDead then Exit;
+  MarkDead;
   // A send still in flight carries the final bytes (typically the close
   // frame) — the send completion performs the deferred cancel, unless
   // the peer stops reading first and the drain deadline does it.
@@ -1023,10 +1057,10 @@ begin
   try
     for I := 0 to FLiveCount - 1 do
     begin
-      // Mark doomed before force-cancel so Shutdown stays silent across
-      // all three transports (#47); TWSServer.Destroy fires OnClientClose.
-      FLive[I].FDead := True;
-      FLive[I].FClosedNotified := True;
+      // Mark doomed atomically before force-cancel so Shutdown stays silent
+      // across all three transports (#47); TWSServer.Destroy fires OnClientClose.
+      FLive[I].MarkDead;
+      FLive[I].ClaimCloseNotify;
       Nw_connection_force_cancel(FLive[I].FNw);
     end;
   finally
@@ -1127,7 +1161,7 @@ var
   C: TWSNwConn;
 begin
   C := TWSNwConn(FById.Find(AConnId));
-  if (C <> nil) and (not C.FDead) then
+  if (C <> nil) and (not C.IsDead) then
     Result := C
   else
     Result := nil;
@@ -1240,6 +1274,15 @@ begin
           try
             StartListener(Port);
           except
+            on RollbackErr: Exception do
+            begin
+              FListenerFailed := True;
+              FStopping := True;
+              Dispatch_semaphore_signal(FStopSem);
+              raise EWSTlsServer.CreateFmt(
+                'server TLS reload %s: %s (rollback failed: %s; listener stopped)',
+                [APkcs12Path, E.Message, RollbackErr.Message]);
+            end;
           end;
           raise EWSTlsServer.CreateFmt('server TLS reload %s: %s',
             [APkcs12Path, E.Message]);
@@ -1373,6 +1416,8 @@ end;
 
 procedure TWSNetworkFrameworkTransport.Run(ATimeoutMs: Integer);
 begin
+  if FListenerFailed then
+    raise EWSTransport.Create('Network.framework listener failed');
   // Sticky Stop: matches IOCP and Epoll (#47).
   if FStopping then Exit;
   if ATimeoutMs < 0 then
@@ -1380,12 +1425,19 @@ begin
   else
     Dispatch_semaphore_wait(FStopSem,
       Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
+  if FListenerFailed then
+    raise EWSTransport.Create('Network.framework listener failed');
 end;
 
 procedure TWSNetworkFrameworkTransport.Stop;
 begin
   FStopping := True;
   Dispatch_semaphore_signal(FStopSem);
+end;
+
+function TWSNetworkFrameworkTransport.IsStopped: Boolean;
+begin
+  Result := FStopping;
 end;
 
 initialization

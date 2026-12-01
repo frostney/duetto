@@ -84,8 +84,16 @@ function HeaderValue(const ARaw, AName: string): string;
 function HandshakeValidHeaderName(const S: string): Boolean;
 function HandshakeValidHeaderValue(const S: string): Boolean;
 // True when AName is managed by TWSClient's typed handshake options or
-// WebSocket framing (Host, Upgrade, Connection, Origin, Sec-WebSocket-*).
+// WebSocket/HTTP framing (Host, Upgrade, Connection, Origin,
+// Content-Length, Transfer-Encoding, Sec-WebSocket-*).
 function HandshakeIsReservedClientHeader(const AName: string): Boolean;
+// True when AName is managed by the server's 101 response framing
+// (Upgrade, Connection, Sec-WebSocket-Accept/Extensions/Protocol,
+// Content-Length, Transfer-Encoding).
+function HandshakeIsReservedServerHeader(const AName: string): Boolean;
+// True when CRLF-delimited AHeaders already contains a header matching
+// AName (case-insensitive).
+function HandshakeHasHeaderName(const AHeaders, AName: string): Boolean;
 // Validate and join a client subprotocol offer list per RFC 6455 §4.1:
 // rejects empty/invalid tokens and duplicates while preserving order.
 function HandshakeJoinProtocols(const AProtocols: array of string;
@@ -360,9 +368,16 @@ end;
 function HandshakeValidHeaderValue(const S: string): Boolean;
 var
   I: Integer;
+  B: Byte;
 begin
+  // RFC 9110 §5.5: field values permit VCHAR (0x21..0x7E), SP (0x20),
+  // HTAB (0x09), and obs-text (0x80..0xFF); reject all other CTLs
+  // (0x00..0x08, 0x0A..0x1F, 0x7F).
   for I := 1 to Length(S) do
-    if S[I] in [#0, #10, #13] then Exit(False);
+  begin
+    B := Ord(S[I]);
+    if ((B < 32) and (B <> 9)) or (B = 127) then Exit(False);
+  end;
   Result := True;
 end;
 
@@ -375,10 +390,53 @@ begin
     SameText(AName, 'Upgrade') or
     SameText(AName, 'Connection') or
     SameText(AName, 'Origin') or
+    SameText(AName, 'Content-Length') or
+    SameText(AName, 'Transfer-Encoding') or
     SameText(AName, 'Sec-WebSocket-Key') or
+    SameText(AName, 'Sec-WebSocket-Accept') or
     SameText(AName, 'Sec-WebSocket-Version') or
     SameText(AName, 'Sec-WebSocket-Extensions') or
     SameText(AName, 'Sec-WebSocket-Protocol');
+end;
+
+function HandshakeIsReservedServerHeader(const AName: string): Boolean;
+begin
+  Result := SameText(AName, 'Upgrade') or
+    SameText(AName, 'Connection') or
+    SameText(AName, 'Content-Length') or
+    SameText(AName, 'Transfer-Encoding') or
+    SameText(AName, 'Sec-WebSocket-Accept') or
+    SameText(AName, 'Sec-WebSocket-Extensions') or
+    SameText(AName, 'Sec-WebSocket-Protocol');
+end;
+
+function HandshakeHasHeaderName(const AHeaders, AName: string): Boolean;
+var
+  I, LineStart, Colon: Integer;
+  Line, Existing: string;
+begin
+  Result := False;
+  if (AHeaders = '') or (AName = '') then Exit;
+  LineStart := 1;
+  I := 1;
+  while I <= Length(AHeaders) do
+  begin
+    if (AHeaders[I] = #13) and (I < Length(AHeaders)) and
+       (AHeaders[I + 1] = #10) then
+    begin
+      Line := Copy(AHeaders, LineStart, I - LineStart);
+      Colon := Pos(':', Line);
+      if Colon > 1 then
+      begin
+        Existing := Copy(Line, 1, Colon - 1);
+        if SameText(Existing, AName) then Exit(True);
+      end;
+      Inc(I, 2);
+      LineStart := I;
+    end
+    else
+      Inc(I);
+  end;
 end;
 
 function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;

@@ -11,12 +11,14 @@ All notable changes to duetto are documented in this file. The format follows [K
 ### New Features
 
 - Happy Eyeballs v2, custom headers/subprotocols, TlsOptions, fragments, Linux SIGPIPE shield (#124)
+  — `TWSClient` now rejects a server returning `Sec-WebSocket-Protocol` when none was offered (RFC 6455 §4.1).
 - PeerAddress, Ping, subprotocol/101 headers, streaming fragments, ReloadTls (#123)
 - ID-safe Post, coalesced Wake, PendingOutput, O(1) ConnMap (#121)
 
 ### Performance
 
 - macOS #108/gather/pipeline, IOCP pools/GQCSEx/#99, epoll #101/#48/#47 (#122)
+  — Linux epoll now sets `IPV6_V6ONLY=1` when binding `::` (aligning with Windows IOCP; IPv4 clients can no longer reach a `::` listener on Linux).
 - fast UTF-8/masking, buffer shrink, idle sweeper, WS.Shared.inc (#119)
 
 ## [0.7.0] - 2026-11-27

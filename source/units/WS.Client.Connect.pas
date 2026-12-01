@@ -64,7 +64,9 @@ const
   HappyEyeballsDelayMs = 250;
   // RFC 8305 §5 minimum Connection Attempt Delay (10 ms).
   HappyEyeballsMinDelayMs = 10;
-  MaxRaceSlots = 8;
+  // Matches Windows FD_SETSIZE (64) so large DNS answer sets do not stall
+  // a 9th address behind 8 pending slots.
+  MaxRaceSlots = 64;
 
 type
   PWSAddrInfo = ^TWSAddrInfo;
@@ -547,6 +549,7 @@ begin
       // budget is tight or a previous attempt failed, with >= 10 ms spacing
       // from LastLaunchAt per RFC 8305 §5).
       while (NextIdx < Length(AAddrs)) and (Active < MaxRaceSlots) and
+            ((ADeadline = WSNoDeadline) or (RemainingMs(ADeadline) > 0)) and
             ((LastLaunchAt = 0) or (WSMonotonicMs >= NextStartAt)) do
       begin
         St := StartAttempt(AAddrs[NextIdx], Sock, Err);

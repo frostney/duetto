@@ -251,7 +251,7 @@ jobs:
 
   autobahn:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -286,6 +286,12 @@ jobs:
 
       - name: Autobahn fuzzingclient vs wsecho (server under test)
         run: ./tools/autobahn.sh server
+
+      - name: Autobahn failure diagnostics
+        if: failure()
+        run: |
+          free -h || true
+          dmesg -T 2>/dev/null | grep -iE "oom|killed process" | tail -n 20 || true
 
       - name: Autobahn fuzzingserver vs wsautobahn (client under test)
         run: ./tools/autobahn.sh client

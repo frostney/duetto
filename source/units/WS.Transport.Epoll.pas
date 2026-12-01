@@ -176,6 +176,7 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
+    function IsStopped: Boolean; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
@@ -1368,7 +1369,7 @@ end;
 procedure TWSEpollTransport.Run(ATimeoutMs: Integer);
 var
   Evs: array[0..255] of TEPoll_Event;
-  N, I, Fd, Wait: Integer;
+  N, I, Fd, Wait, Err: Integer;
   Conn: TWSEpollConn;
   Gen: NativeUInt;
   Wake: UInt64;
@@ -1392,10 +1393,14 @@ begin
     N := epoll_wait(FEpFd, @Evs[0], Length(Evs), Wait);
     if N < 0 then
     begin
-      if fpGetErrno = ESysEINTR then Continue;
-      // Guard persistent epoll_wait errors against spinning (#48).
+      Err := fpGetErrno;
+      if Err = ESysEINTR then Continue;
+      // Report persistent epoll_wait errors rather than returning silently
+      // as if Stop had been called (#48).
       FRunning := False;
-      Break;
+      FStopping := True;
+      raise EWSTransport.CreateFmt('epoll_wait failed: %s (%d)',
+        [SysErrorMessage(Err), Err]);
     end;
     if (FAcceptBackoffUntil <> 0) and (WSMonotonicMs >= FAcceptBackoffUntil) then
       ListenerArm(True);
@@ -1475,6 +1480,11 @@ begin
     One := 1;
     fpWrite(FWakeFd, One, SizeOf(One));
   end;
+end;
+
+function TWSEpollTransport.IsStopped: Boolean;
+begin
+  Result := FStopping;
 end;
 
 {$endif}

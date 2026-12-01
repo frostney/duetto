@@ -314,7 +314,7 @@ begin
       if Pkcs12Opt.Present then
       begin
         FpSignal(SIGHUP, @HandleSighup);
-        while True do
+        while not Srv.Stopped do
         begin
           Srv.Run(250);
           if InterLockedExchange(ReloadRequested, 0) <> 0 then

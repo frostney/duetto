@@ -94,20 +94,3 @@ session has dropped a connection it holds no object to post a check to.
   completes. Until then nothing bounds the wait, so a peer that stops
   reading can hold the socket past `CloseTimeoutMs` plus
   `HandshakeDeadlineMs`.
-
-## Amendment (2026-12-01, 0.8.0 / duetto#102, #99, #108)
-
-Three follow-ups closed the remaining gaps in the original decision:
-
-- **Zero-wakeup idle sweeper (duetto#102):** `TWSServer` tracks the count
-  of connections with an armed session clock (`FArmedClocks`). When zero,
-  the sweeper waits indefinitely on its wakeup event instead of waking and
-  locking the registry every 100 ms.
-- **IOCP TLS in-flight send close drain (duetto#99):** Closing an
-  established TLS connection while a send is in flight now arms the
-  `HandshakeDeadlineMs` drain deadline immediately, closing the unbounded
-  hold noted above.
-- **Network.framework cancellable drain timer (duetto#108):** The
-  close-drain timer now uses a cancellable `dispatch_source` that cancels
-  as soon as the connection finishes draining, preventing `nw_connection`
-  retention for the full deadline window.

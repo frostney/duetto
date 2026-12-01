@@ -420,7 +420,31 @@ begin
   Expect<Boolean>(HandshakeJoinProtocols(['chat', 'chat'], Selected, Err)).ToBe(False);
   Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Protocol')).ToBe(True);
   Expect<Boolean>(HandshakeIsReservedClientHeader('Origin')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Accept')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Content-Length')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Transfer-Encoding')).ToBe(True);
   Expect<Boolean>(HandshakeIsReservedClientHeader('Authorization')).ToBe(False);
+
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Upgrade')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Connection')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Accept')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Extensions')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Protocol')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Content-Length')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Transfer-Encoding')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('X-Custom')).ToBe(False);
+
+  // Header value validation rejects ASCII control characters other than HTAB.
+  Expect<Boolean>(HandshakeValidHeaderValue('ok value'#9'tab')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#0'nul')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#7'bel')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#11'vt')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#31'us')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#127'del')).ToBe(False);
+
+  // Duplicate header detection is case-insensitive.
+  Expect<Boolean>(HandshakeHasHeaderName('X-One: 1'#13#10'X-Two: 2'#13#10, 'x-one')).ToBe(True);
+  Expect<Boolean>(HandshakeHasHeaderName('X-One: 1'#13#10'X-Two: 2'#13#10, 'X-Three')).ToBe(False);
 end;
 
 { ───────── plain-request classification ───────── }
