@@ -251,7 +251,8 @@ type
     // Blocks until Stop; with ATimeoutMs >= 0 returns after at most that
     // long (the epoll transport additionally completes at most one
     // readiness round per call; queue-driven transports do their work on
-    // their own queues and simply wait here).
+    // their own queues and simply wait here). Raises EWSTransport on a
+    // fatal reactor or listener failure (sticky across subsequent calls).
     //
     // "At most" is literal, and server TLS makes it observable: while
     // any connection carries a TLS deadline (a handshake pending, a

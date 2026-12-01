@@ -4,6 +4,7 @@ Date: 2026-10-03
 Status: accepted. Supersedes in part [ADR-0003](0003-transport-execution-context.md):
 its statement that the session layer's only lock is taken on accept and
 close.
+Amended by: [ADR-0007](0007-0.8-transport-and-protocol-amendments.md)
 
 ## Context
 

@@ -5873,7 +5873,6 @@ type
     FragBody: RawByteString;
     ForceInvalidProto: Boolean;
     HeaderMode: Integer; // 0=normal, 1=multi Set-Cookie, 2=reserved, 3=dup
-    CorkPendingObserved: NativeInt;
     function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
     procedure HandleOpen(AConn: TWSConnection);
     procedure HandleFragment(AConn: TWSConnection;
@@ -5921,6 +5920,8 @@ var
   S: RawByteString;
 begin
   InterLockedIncrement(FragCalls);
+  if AFirst then
+    FragBody := '';
   if Len > 0 then
   begin
     SetLength(S, Len);
@@ -5929,12 +5930,76 @@ begin
   end;
   if AFinal then
   begin
-    AConn.SendText(@FragBody[1], Length(FragBody));
-    // Inside IngestAndFlush with MaxPendingOutput = 0 (unbounded), a small
-    // reply stays corked in FProto.OutPending until the read finishes.
-    CorkPendingObserved := AConn.PendingOutput;
+    if FragBody = 'cork-probe' then
+    begin
+      // Observable corking check: with MaxPendingOutput = 0, cork-a must
+      // stay buffered until this callback finishes the 250 ms sleep.
+      AConn.SendText(@RawByteString('cork-a')[1], 6);
+      Sleep(250);
+      AConn.SendText(@RawByteString('cork-b')[1], 6);
+    end
+    else
+      AConn.SendText(@FragBody[1], Length(FragBody));
   end;
 end;
+
+{$ifdef LINUX}
+function CreateServerAndFindEpollFd(out ASrv: TWSServer): Integer;
+var
+  Before: array of Integer;
+  SR: TSearchRec;
+  Fd, I: Integer;
+  Target: RawByteString;
+  Seen: Boolean;
+begin
+  Result := -1;
+  ASrv := nil;
+  Before := nil;
+  if FindFirst('/proc/self/fd/*', faAnyFile, SR) = 0 then
+  try
+    repeat
+      if TryStrToInt(SR.Name, Fd) then
+      begin
+        Target := fpReadLink('/proc/self/fd/' + SR.Name);
+        if Pos('eventpoll', Target) > 0 then
+        begin
+          SetLength(Before, Length(Before) + 1);
+          Before[High(Before)] := Fd;
+        end;
+      end;
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
+  ASrv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  if FindFirst('/proc/self/fd/*', faAnyFile, SR) = 0 then
+  try
+    repeat
+      if TryStrToInt(SR.Name, Fd) then
+      begin
+        Target := fpReadLink('/proc/self/fd/' + SR.Name);
+        if Pos('eventpoll', Target) > 0 then
+        begin
+          Seen := False;
+          for I := 0 to High(Before) do
+            if Before[I] = Fd then
+            begin
+              Seen := True;
+              Break;
+            end;
+          if not Seen then
+          begin
+            Result := Fd;
+            Break;
+          end;
+        end;
+      end;
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
+end;
+{$endif}
 
 procedure RunServerApiSection(var AStressPhase: ShortString);
 var
@@ -5946,7 +6011,13 @@ var
   Eof, ReloadRejected, GotFrag: Boolean;
   Cli_: TWSClient;
   IsText: Boolean;
-  Data: TBytes;
+  Data, Data2: TBytes;
+  CorkT0, CorkFirstMs: QWord;
+  {$ifdef LINUX}
+  FaultSrv: TWSServer;
+  EpFd: Integer;
+  FirstErr, SecondErr: Boolean;
+  {$endif}
 begin
   AStressPhase := 'server-api section';
   Host := TApiHost.Create;
@@ -6012,11 +6083,11 @@ begin
 
     // Client receives server Ping (auto-ponged) + server fragmented 'frag-ok',
     // then sends a message handled by OnFragment and gets it echoed back.
-    // MaxPendingOutput = 0 (unbounded) must keep write corking active.
+    // MaxPendingOutput = 0 (unbounded) must keep write corking active across
+    // all transports (observable: 'cork-a' arrives only after the 250 ms sleep).
     ApiSrvT.Srv.MaxPendingOutput := 0;
     Host.FragCalls := 0;
     Host.FragBody := '';
-    Host.CorkPendingObserved := 0;
     Cli_ := TWSClient.Create;
     try
       Cli_.Connect(Format('ws://127.0.0.1:%d/stream', [ApiPort]));
@@ -6028,12 +6099,54 @@ begin
       Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
         (AsRaw(Data) = 'via-fragment-cb') and (Host.FragCalls >= 1),
         'server-api: OnFragment streams inbound messages');
-      Check(Host.CorkPendingObserved > 0,
-        'server-api: write corking stays active when MaxPendingOutput = 0');
+      CorkT0 := WSMonotonicMs;
+      Cli_.SendText('cork-probe');
+      CorkFirstMs := 0;
+      if (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+         (AsRaw(Data) = 'cork-a') then
+        CorkFirstMs := WSMonotonicMs - CorkT0;
+      Check((CorkFirstMs >= 180) and
+        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrMessage) and
+        (AsRaw(Data2) = 'cork-b'),
+        Format('server-api: write corking buffers replies when MaxPendingOutput = 0 (first reply %d ms)',
+          [CorkFirstMs]));
       Cli_.Close(1000, 'done');
     finally
       Cli_.Free;
     end;
+
+    {$ifdef LINUX}
+    // Fault-injected epoll_wait EBADF: Run raises EWSTransport and remains
+    // sticky across repeated calls, and Stopped flips True (ADR-0007).
+    EpFd := -1;
+    FaultSrv := nil;
+    FirstErr := False;
+    SecondErr := False;
+    try
+      EpFd := CreateServerAndFindEpollFd(FaultSrv);
+      if (FaultSrv <> nil) and (EpFd >= 0) then
+      begin
+        FaultSrv.Start;
+        fpClose(EpFd);
+        try
+          FaultSrv.Run(100);
+        except
+          on EWSTransport do FirstErr := True;
+        end;
+        try
+          FaultSrv.Run(100);
+        except
+          on EWSTransport do SecondErr := True;
+        end;
+        Check(FirstErr and SecondErr and FaultSrv.Stopped,
+          'server-api: fatal epoll_wait raises sticky EWSTransport and sets Stopped');
+      end
+      else
+        Check(False, 'server-api: locate epoll fd for EWSTransport fault test');
+    finally
+      FaultSrv.Free;
+    end;
+    {$endif}
 
     // ReloadTls on a plaintext server must raise.
     ReloadRejected := False;
@@ -6307,17 +6420,93 @@ begin
 end;
 {$endif}{$endif}
 
+// Process-wide atomic Pascal heap tracker: GetFPCHeapStatus is per-thread
+// (threadvar freelists in heap.inc), so wrapping TMemoryManager with atomic
+// counters tracks allocations and frees across all threads (client, epoll
+// server, Network.framework GCD queues, IOCP workers).
+var
+  GBaseMM: TMemoryManager;
+  GLiveHeapBytes: Int64;
+
+function TrackGetMem(ASize: PtrUInt): Pointer;
+begin
+  Result := GBaseMM.GetMem(ASize);
+  if Result <> nil then
+    InterLockedExchangeAdd64(GLiveHeapBytes, Int64(GBaseMM.MemSize(Result)));
+end;
+
+function TrackFreeMem(APtr: Pointer): PtrUInt;
+var
+  Sz: PtrUInt;
+begin
+  if APtr <> nil then
+  begin
+    Sz := GBaseMM.MemSize(APtr);
+    InterLockedExchangeAdd64(GLiveHeapBytes, -Int64(Sz));
+  end;
+  Result := GBaseMM.FreeMem(APtr);
+end;
+
+function TrackFreeMemSize(APtr: Pointer; ASize: PtrUInt): PtrUInt;
+var
+  Sz: PtrUInt;
+begin
+  if APtr <> nil then
+  begin
+    Sz := GBaseMM.MemSize(APtr);
+    InterLockedExchangeAdd64(GLiveHeapBytes, -Int64(Sz));
+  end;
+  Result := GBaseMM.FreeMemSize(APtr, ASize);
+end;
+
+function TrackAllocMem(ASize: PtrUInt): Pointer;
+begin
+  Result := TrackGetMem(ASize);
+  if (Result <> nil) and (ASize > 0) then
+    FillChar(Result^, ASize, 0);
+end;
+
+function TrackReAllocMem(var APtr: Pointer; ASize: PtrUInt): Pointer;
+var
+  OldSz, NewSz: PtrUInt;
+begin
+  if APtr <> nil then OldSz := GBaseMM.MemSize(APtr) else OldSz := 0;
+  Result := GBaseMM.ReAllocMem(APtr, ASize);
+  if Result <> nil then NewSz := GBaseMM.MemSize(Result) else NewSz := 0;
+  if NewSz <> OldSz then
+    InterLockedExchangeAdd64(GLiveHeapBytes, Int64(NewSz) - Int64(OldSz));
+end;
+
+procedure InstallTrackingMemoryManager;
+var
+  MM: TMemoryManager;
+begin
+  GetMemoryManager(GBaseMM);
+  MM := GBaseMM;
+  MM.GetMem := @TrackGetMem;
+  MM.FreeMem := @TrackFreeMem;
+  MM.FreeMemSize := @TrackFreeMemSize;
+  MM.AllocMem := @TrackAllocMem;
+  MM.ReAllocMem := @TrackReAllocMem;
+  SetMemoryManager(MM);
+end;
+
+function CurrentLiveHeapBytes: Int64;
+begin
+  Result := InterLockedExchangeAdd64(GLiveHeapBytes, 0);
+end;
+
 // Connect/close churn test (#108): run 1,000 warm-up cycles then 1,000
 // measured connect -> echo -> close cycles, asserting the slope between N
 // and 2N:
-// - FPC heap growth < 256 B/connection on every platform (catches any
-//   duetto/Pascal connection or timer retention, including the old 10 s
-//   dispatch_after hold on macOS).
+// - Process-wide Pascal heap growth < 256 B/connection across ALL threads
+//   (catches any server- or client-side duetto/Pascal connection or timer
+//   retention, including the old 10 s dispatch_after hold on macOS).
 // - Process RSS growth < 1 KiB/connection on Linux (catches C/OpenSSL/kernel
 //   leaks as well). On macOS, Network.framework itself retains ~7.5 KiB per
 //   accepted ephemeral client port in NWConcrete_nw_association even in a
 //   minimal C ARC nw_listener; its RSS delta is logged for visibility while
-//   duetto's own FPC heap slope is strictly gated.
+//   duetto's own process-wide Pascal heap slope is strictly gated.
 procedure RunChurnRssSection;
 const
   WarmupCycles = 1000;
@@ -6361,7 +6550,7 @@ begin
       end;
     end;
     Sleep(100);
-    HeapBefore := Int64(GetFPCHeapStatus.CurrHeapUsed);
+    HeapBefore := CurrentLiveHeapBytes;
     RssBefore := CurrentRssBytes;
     for Cycle := 1 to ChurnCycles do
     begin
@@ -6378,11 +6567,11 @@ begin
       end;
     end;
     Sleep(200);
-    HeapAfter := Int64(GetFPCHeapStatus.CurrHeapUsed);
+    HeapAfter := CurrentLiveHeapBytes;
     RssAfter := CurrentRssBytes;
     HeapGrowth := HeapAfter - HeapBefore;
     Check(AllOk and (HeapGrowth < MaxHeapGrowthBytes),
-      Format('churn: %d->%d connect/close cycles stay flat in FPC heap (before=%d KiB, after=%d KiB, delta=%d B) (#108)',
+      Format('churn: %d->%d connect/close cycles stay flat in process-wide FPC heap (before=%d KiB, after=%d KiB, delta=%d B) (#108)',
         [WarmupCycles, WarmupCycles + ChurnCycles,
          HeapBefore div 1024, HeapAfter div 1024, HeapGrowth]));
     {$ifdef LINUX}
@@ -6400,6 +6589,7 @@ begin
       RssGrowth := RssAfter - RssBefore;
       WriteLn(Format('       churn RSS diagnostic (OS Network.framework association cache): before=%d KiB, after=%d KiB, delta=%d KiB',
         [RssBefore div 1024, RssAfter div 1024, RssGrowth div 1024]));
+      Flush(Output);
     end;
     {$endif}
   finally
@@ -6409,6 +6599,7 @@ begin
 end;
 
 begin
+  InstallTrackingMemoryManager;
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
   // section, present openssl or not — so the global signal disposition

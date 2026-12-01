@@ -393,7 +393,8 @@ type
     destructor Destroy; override;
 
     // Blocks. ATimeoutMs >= 0 returns after one completion round (test
-    // use); -1 loops until Stop.
+    // use); -1 loops until Stop. Raises EWSTransport (from WS.Transport)
+    // on a fatal transport failure (sticky across subsequent Run calls).
     // Open the transport. Create binds and resolves Port but serves no
     // connection: assign the handlers, then Start (or just Run, which
     // starts first). Idempotent. Handlers assigned after Start race
@@ -432,6 +433,7 @@ type
     procedure PostAll(AProc: TWSConnProc);
 
     property Port: Word read GetPort;
+    // True once Stop has been called or the transport stopped after a fatal error.
     property Stopped: Boolean read GetStopped;
 
     // Resource bounds. Every one of these is judged on the connection's

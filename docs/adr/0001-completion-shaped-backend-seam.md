@@ -2,6 +2,7 @@
 
 Date: 2026-07-19
 Status: accepted
+Amended by: [ADR-0007](0007-0.8-transport-and-protocol-amendments.md)
 
 ## Context
 
