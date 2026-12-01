@@ -1382,23 +1382,16 @@ begin
 end;
 
 // Non-blocking drain of already-queued IOCP completions (#101): called
-// before idle-timeout verdicts and before SweepPosts so a timely pong
-// whose WSARecv completed while another handler held Run is credited
-// before CheckClock runs. Because DispatchEntry only flags PostCompletionKey
-// into FHadPostWake without delivering posts, this cannot reorder posts.
+// inside SweepPosts before DeliverPosts (and as a backstop from
+// PollInbound) so a timely pong whose WSARecv completed while another
+// handler held Run is credited before CheckClock runs. Bounded to one
+// non-blocking batch so a busy echo storm cannot starve posted work.
+// Because DispatchEntry only flags PostCompletionKey into FHadPostWake
+// without delivering posts, this cannot reorder posts.
 procedure TWSIocpTransport.DrainReadyCompletions;
-const
-  MaxPrePostDrains = 16;
-var
-  Drains: Integer;
 begin
-  if FInWaitAndDispatch then Exit;
-  Drains := 0;
-  while FRunning and (Drains < MaxPrePostDrains) do
-  begin
-    if WaitAndDispatch(0) = 0 then Break;
-    Inc(Drains);
-  end;
+  if FInWaitAndDispatch or (not FRunning) then Exit;
+  WaitAndDispatch(0);
 end;
 
 // Completion-thread only (or Shutdown, with Run returned): serialized
@@ -1500,9 +1493,8 @@ end;
 // While any connection carries one, bound the park — this only ever
 // SHORTENS the wait, so the Run(>= 0) contract still holds, and while
 // nothing is handshaking or draining a close FTimedCount is zero and
-// the wait is untouched. If PollInbound dequeued a post wake during
-// DeliverPosts, return 0 so the next Run tick delivers it without
-// parking.
+// the wait is untouched. If a pre-post drain or PollInbound dequeued a
+// post wake, return 0 so the next Run tick delivers it without parking.
 function TWSIocpTransport.DeadlineBoundedWait(ATimeout: DWORD): DWORD;
 begin
   Result := WSIocpBoundWait(ATimeout, FHadPostWake, FAcceptBackoffUntil <> 0,
