@@ -177,6 +177,10 @@ type
     // idle connections so a one-off large spike is freed even if no further
     // small messages arrive; in-use buffers are left untouched.
     procedure TrimBuffers;
+    // True when any reusable buffer (FOut, FMsg, FCarry) currently exceeds
+    // the 512 KiB shrink floor, so the server only arms its idle trim timer
+    // for connections that actually hold a spike.
+    function HasOversizeBuffers: Boolean; inline;
 
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
@@ -368,6 +372,13 @@ begin
     FCarryPeak := 0;
     FCarrySmallClears := 0;
   end;
+end;
+
+function TWSProtocol.HasOversizeBuffers: Boolean;
+begin
+  Result := (Length(FOut) > BufferShrinkFloor) or
+    (Length(FMsg) > BufferShrinkFloor) or
+    (Length(FCarry) > BufferShrinkFloor);
 end;
 
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;

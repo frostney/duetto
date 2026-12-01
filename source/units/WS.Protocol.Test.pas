@@ -1746,6 +1746,21 @@ begin
   end;
 end;
 
+procedure IngestChunked(S: TWSProtocol; const AWire: TBytes;
+  AChunkSize: NativeInt);
+var
+  Off, Take: NativeInt;
+begin
+  Off := 0;
+  while Off < Length(AWire) do
+  begin
+    Take := Length(AWire) - Off;
+    if Take > AChunkSize then Take := AChunkSize;
+    Expect<Boolean>(S.Ingest(@AWire[Off], Take)).ToBe(True);
+    Inc(Off, Take);
+  end;
+end;
+
 procedure TProtoStreaming.TestBufferShrinkHysteresis;
 const
   BigSize = 600 * 1024;
@@ -1754,7 +1769,7 @@ var
   C, S: TWSProtocol;
   SS: TSink;
   Big, Small, WireBig, WireSmall: TBytes;
-  I, Off, Take: NativeInt;
+  I: NativeInt;
 begin
   SS := TSink.Create;
   C := TWSProtocol.Create(wsrClient, NoDeflate);
@@ -1773,14 +1788,7 @@ begin
       Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
 
       // Feed in 256 KiB chunks so S assembles into FMsg.
-      Off := 0;
-      while Off < Length(WireBig) do
-      begin
-        Take := Length(WireBig) - Off;
-        if Take > ChunkSize then Take := ChunkSize;
-        Expect<Boolean>(S.Ingest(@WireBig[Off], Take)).ToBe(True);
-        Inc(Off, Take);
-      end;
+      IngestChunked(S, WireBig, ChunkSize);
       Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
     end;
     Expect<Integer>(SS.MsgCount).ToBe(3);
@@ -1824,32 +1832,28 @@ procedure TProtoStreaming.TestTrimBuffersIdleRelease;
 const
   BigSize = 600 * 1024;
   ChunkSize = 256 * 1024;
+  InFlightChunk = 400 * 1024;
 var
   C, S: TWSProtocol;
   SS: TSink;
-  Big, WireBig: TBytes;
-  Off, Take: NativeInt;
+  Big, Small, WireBig, WireSmall, Combined: TBytes;
 begin
   SS := TSink.Create;
   C := TWSProtocol.Create(wsrClient, NoDeflate);
   S := NewServer(SS);
   try
     Big := Pattern(BigSize, 13);
+    Small := Bytes('after-carry');
 
     // Spike FOut, FMsg, and FCarry above the 512 KiB floor, then go silent.
     C.SendBinary(@Big[0], Length(Big));
     WireBig := QueuedBytes(C);
     C.OutConsume(C.OutPending);
-    Off := 0;
-    while Off < Length(WireBig) do
-    begin
-      Take := Length(WireBig) - Off;
-      if Take > ChunkSize then Take := ChunkSize;
-      Expect<Boolean>(S.Ingest(@WireBig[Off], Take)).ToBe(True);
-      Inc(Off, Take);
-    end;
+    IngestChunked(S, WireBig, ChunkSize);
     Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
     Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
+    Expect<Boolean>(C.HasOversizeBuffers).ToBe(True);
+    Expect<Boolean>(S.HasOversizeBuffers).ToBe(True);
     Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
     Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
     Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
@@ -1857,21 +1861,46 @@ begin
     // TrimBuffers releases idle spike buffers without needing 8 small cycles.
     C.TrimBuffers;
     S.TrimBuffers;
+    Expect<Boolean>(C.HasOversizeBuffers).ToBe(False);
+    Expect<Boolean>(S.HasOversizeBuffers).ToBe(False);
     Expect<Integer>(Integer(C.OutCapacity)).ToBe(0);
     Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
     Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
 
-    // TrimBuffers must never drop in-flight queued/stashed/mid-message data.
+    // TrimBuffers must never drop in-flight queued FOut, mid-message FMsg
+    // (exceeding 512 KiB capacity so the guard itself is exercised), or
+    // stashed FCarry bytes (exceeding 512 KiB capacity with 1 byte stashed).
     C.SendBinary(@Big[0], Length(Big));
     C.TrimBuffers;
     Expect<Boolean>(C.OutPending > 512 * 1024).ToBe(True);
     WireBig := QueuedBytes(C);
     C.OutConsume(C.OutPending);
-    Expect<Boolean>(S.Ingest(@WireBig[0], ChunkSize)).ToBe(True);
+
+    // 400 KiB chunk pushes FMsg capacity to ~600 KiB (> 512 KiB floor) mid-frame.
+    Expect<Boolean>(S.Ingest(@WireBig[0], InFlightChunk)).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
     S.TrimBuffers;
-    Expect<Boolean>(S.Ingest(@WireBig[ChunkSize], Length(WireBig) - ChunkSize)).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[InFlightChunk], Length(WireBig) - InFlightChunk)).ToBe(True);
     Expect<Integer>(SS.MsgCount).ToBe(3);
     Expect<Boolean>(SameBytes(SS.LastMsg, Big)).ToBe(True);
+
+    // Feed 2-byte prefix of WireBig, then the rest of WireBig PLUS the first
+    // byte of WireSmall so FCarry > 512 KiB and FCarryLen = 1 on return.
+    C.SendBinary(@Small[0], Length(Small));
+    WireSmall := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    SetLength(Combined, Length(WireBig) - 2 + 1);
+    Move(WireBig[2], Combined[0], Length(WireBig) - 2);
+    Combined[High(Combined)] := WireSmall[0];
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@Combined[0], Length(Combined))).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+    S.TrimBuffers;
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireSmall[1], Length(WireSmall) - 1)).ToBe(True);
+    Expect<Integer>(SS.MsgCount).ToBe(5);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Small)).ToBe(True);
   finally
     C.Free; S.Free; SS.Free;
   end;

@@ -5813,6 +5813,114 @@ begin
   end;
 end;
 
+type
+  TTrimProbeHost = class
+  public
+    ConnId: NativeUInt;
+    GotEcho: Boolean;
+    CapBefore, CapAfter: NativeInt;
+    OversizeAfter: Boolean;
+    CheckedBefore, CheckedAfter: Boolean;
+    procedure OnOpen(AConn: TWSConnection);
+    procedure OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure ReadCapBefore(AConn: TWSConnection);
+    procedure ReadCapAfter(AConn: TWSConnection);
+  end;
+
+procedure TTrimProbeHost.OnOpen(AConn: TWSConnection);
+begin
+  ConnId := AConn.Id;
+end;
+
+procedure TTrimProbeHost.OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
+  ALen: NativeInt);
+begin
+  AConn.SendBinary(P, ALen);
+  GotEcho := True;
+end;
+
+procedure TTrimProbeHost.ReadCapBefore(AConn: TWSConnection);
+begin
+  CapBefore := AConn.Proto.MsgCapacity;
+  CheckedBefore := True;
+end;
+
+procedure TTrimProbeHost.ReadCapAfter(AConn: TWSConnection);
+begin
+  CapAfter := AConn.Proto.MsgCapacity;
+  OversizeAfter := AConn.Proto.HasOversizeBuffers;
+  CheckedAfter := True;
+end;
+
+procedure RunIdleBufferTrimSection;
+var
+  TrimSrvT: TServerThread;
+  Host: TTrimProbeHost;
+  Cli_: TWSClient;
+  Big, Reply: TBytes;
+  IsText: Boolean;
+  Waited: Integer;
+begin
+  StressPhase := 'idle-trim section';
+  Host := TTrimProbeHost.Create;
+  TrimSrvT := TServerThread.Create(True);
+  TrimSrvT.Srv := TWSServer.Create(0, False);
+  // Default keepalive/idle clocks stay off (0); only shorten the idle trim
+  // window so the test completes in under a second.
+  TrimSrvT.Srv.BufferTrimIdleMs := 200;
+  TrimSrvT.Srv.OnOpen := Host.OnOpen;
+  TrimSrvT.Srv.OnMessage := Host.OnMsg;
+  TrimSrvT.Srv.Start;
+  TrimSrvT.Start;
+  try
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]));
+      SetLength(Big, 600 * 1024);
+      FillChar(Big[0], Length(Big), $5A);
+      Cli_.SendBinary(@Big[0], Length(Big));
+      Check(Cli_.ReadMessage(IsText, Reply) and (Length(Reply) = Length(Big)),
+        'idle-trim: 600 KiB echo round-trip succeeded');
+      // Immediately after the spike, server's FMsg must still be warm (>512 KiB).
+      TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapBefore);
+      Waited := 0;
+      while (not Host.CheckedBefore) and (Waited < 2000) do
+      begin
+        Sleep(10);
+        Inc(Waited, 10);
+      end;
+      Check(Host.CheckedBefore and (Host.CapBefore > 512 * 1024),
+        Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
+          [Host.CapBefore]));
+      // After >2x BufferTrimIdleMs of silence (and client ReadMessage timeout),
+      // server's idle trim clock must release all >512 KiB buffers even with
+      // PingIntervalMs=0 and IdleTimeoutMs=0.
+      Check(Cli_.ReadMessage(IsText, Reply, 550) = wrrTimeout,
+        'idle-trim: client ReadMessage timed out during quiet window');
+      TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapAfter);
+      Waited := 0;
+      while (not Host.CheckedAfter) and (Waited < 2000) do
+      begin
+        Sleep(10);
+        Inc(Waited, 10);
+      end;
+      Check(Host.CheckedAfter and (Host.CapAfter = 0) and (not Host.OversizeAfter),
+        Format('idle-trim: server released idle >512 KiB buffers with keepalive off (msg=%d, oversize=%s)',
+          [Host.CapAfter, BoolToStr(Host.OversizeAfter, True)]));
+      Cli_.Close(1000, '');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    TrimSrvT.Terminate;
+    TrimSrvT.Srv.Stop;
+    TrimSrvT.WaitFor;
+    TrimSrvT.Srv.Free;
+    TrimSrvT.Free;
+    Host.Free;
+  end;
+end;
+
 begin
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
@@ -5872,6 +5980,7 @@ begin
   RunServerPushSection(StressPhase);
   RunServerApiSection(StressPhase);
   RunClientApiSection(StressPhase);
+  RunIdleBufferTrimSection;
   RunServerTlsSection;
   RunStressSection;
   for I := 0 to High(Linger) do

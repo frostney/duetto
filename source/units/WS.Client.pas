@@ -893,6 +893,7 @@ begin
       Exit(wrrMessage);
     end;
     if not FOpen then Exit(wrrClosed);
+    if FProto <> nil then FProto.TrimBuffers;
     Exit(wrrTimeout);
   end;
 
@@ -913,6 +914,7 @@ begin
     if not FOpen then Exit(wrrClosed);
     Remaining := Int64(Deadline) - Int64(WSMonotonicMs);
   end;
+  if FProto <> nil then FProto.TrimBuffers;
   Result := wrrTimeout;
 end;
 
