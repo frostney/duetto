@@ -31,7 +31,8 @@ uses
   syncobjs,
   SysUtils,
 
-  WS.Transport;
+  WS.Transport,
+  WS.Transport.ConnMap;
 
 type
   // Hand-rolled C-blocks ABI (see the unit comment). Interface-visible
@@ -63,6 +64,8 @@ type
     FRecvBlock: TWSBlock;
     FSendBlock: TWSBlock;
     FInFlight: Boolean;        // one outstanding send caps memory
+    FInFlightBytes: NativeInt; // bytes currently handed to nw_connection_send
+    FLiveIndex: Integer;       // own slot in FTransport.FLive (-1 if untracked)
     FDead: Boolean;            // SubmitClose called; drop everything
     FClosedNotified: Boolean;  // OnClosed fired (or suppressed)
     procedure ArmReceive;
@@ -70,6 +73,7 @@ type
     procedure RemoteClosed;
   public
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
+    function PendingBytes: NativeInt; override;
     procedure SubmitClose; override;
   end;
 
@@ -94,6 +98,7 @@ type
     FShutdownDone: Boolean;
     FLive: array of TWSNwConn; // for Shutdown's cancel sweep
     FLiveCount: Integer;
+    FById: TWSConnMap;         // O(1) id -> conn lookup under FLiveLock
     FLiveLock: TCriticalSection;
     FListenerStateBlock: TWSBlock;
     FNewConnBlock: TWSBlock;
@@ -480,6 +485,7 @@ begin
   EnsureThreadInit;
   C := TWSNwConn(ABlock^.Ctx);
   C.FInFlight := False;
+  C.FInFlightBytes := 0;
   if C.FDead then
   begin
     // Deferred SubmitClose: the final send has landed (or was aborted).
@@ -551,6 +557,7 @@ begin
   ReadBarrier;
   Nw_retain(ANwConn);
   C := TWSNwConn.Create;
+  C.FLiveIndex := -1;
   C.FTransport := T;
   C.FNw := ANwConn;
   C.FQueue := Dispatch_queue_create('org.duetto.conn', nil);
@@ -646,6 +653,11 @@ begin
     Nw_connection_cancel(FNw);
 end;
 
+function TWSNwConn.PendingBytes: NativeInt;
+begin
+  Result := FInFlightBytes;
+end;
+
 function TWSNwConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
 var
   Data: Pointer;
@@ -656,6 +668,7 @@ begin
   // move under an async send. Zero-copy here is a measured follow-up.
   Data := Dispatch_data_create(P, ALen, nil, nil);
   FInFlight := True;
+  FInFlightBytes := ALen;
   Nw_connection_send(FNw, Data, CtxDefaultStream, False,
     MakeBlock(FSendBlock, @SendInvoke, Self));
   Dispatch_release(Data);
@@ -907,15 +920,13 @@ end;
 function TWSNetworkFrameworkTransport.FindLiveById(
   AConnId: NativeUInt): TWSNwConn;
 var
-  I: Integer;
+  C: TWSNwConn;
 begin
-  Result := nil;
-  for I := 0 to FLiveCount - 1 do
-    if FLive[I].Id = AConnId then
-    begin
-      if not FLive[I].FDead then Result := FLive[I];
-      Break;
-    end;
+  C := TWSNwConn(FById.Find(AConnId));
+  if (C <> nil) and (not C.FDead) then
+    Result := C
+  else
+    Result := nil;
 end;
 
 procedure TWSNetworkFrameworkTransport.LiveTrack(AConn: TWSNwConn);
@@ -925,7 +936,9 @@ begin
     if FLiveCount = Length(FLive) then
       SetLength(FLive, FLiveCount + LiveTableGrowth);
     FLive[FLiveCount] := AConn;
+    AConn.FLiveIndex := FLiveCount;
     Inc(FLiveCount);
+    FById.Put(AConn.Id, AConn);
   finally
     FLiveLock.Release;
   end;
@@ -937,14 +950,17 @@ var
 begin
   FLiveLock.Acquire;
   try
-    for I := 0 to FLiveCount - 1 do
-      if FLive[I] = AConn then
-      begin
-        FLive[I] := FLive[FLiveCount - 1];
-        FLive[FLiveCount - 1] := nil;
-        Dec(FLiveCount);
-        Break;
-      end;
+    FById.Remove(AConn.Id);
+    I := AConn.FLiveIndex;
+    if (I >= 0) and (I < FLiveCount) and (FLive[I] = AConn) then
+    begin
+      FLive[I] := FLive[FLiveCount - 1];
+      FLive[FLiveCount - 1] := nil;
+      if FLive[I] <> nil then
+        FLive[I].FLiveIndex := I;
+      Dec(FLiveCount);
+      AConn.FLiveIndex := -1;
+    end;
   finally
     FLiveLock.Release;
   end;

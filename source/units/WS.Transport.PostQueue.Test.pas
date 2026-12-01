@@ -30,6 +30,7 @@ type
     procedure TestDrainDetaches;
     procedure TestStopReturnsPendingOnce;
     procedure TestPushAfterStopRefused;
+    procedure TestPushWasEmptyEdge;
   end;
 
   TPostQueueConcurrency = class(TTestSuite)
@@ -300,12 +301,35 @@ begin
   end;
 end;
 
+procedure TPostQueueBasics.TestPushWasEmptyEdge;
+var
+  Q: TWSPostQueue;
+  WasEmpty: Boolean;
+begin
+  Q := TWSPostQueue.Create;
+  try
+    Expect<Boolean>(Q.Push(1, nil, WasEmpty)).ToBe(True);
+    Expect<Boolean>(WasEmpty).ToBe(True);
+    Expect<Boolean>(Q.Push(2, nil, WasEmpty)).ToBe(True);
+    Expect<Boolean>(WasEmpty).ToBe(False);
+    FreeChain(Q.Drain);
+    Expect<Boolean>(Q.Push(3, nil, WasEmpty)).ToBe(True);
+    Expect<Boolean>(WasEmpty).ToBe(True);
+    FreeChain(Q.Stop);
+    Expect<Boolean>(Q.Push(4, nil, WasEmpty)).ToBe(False);
+    Expect<Boolean>(WasEmpty).ToBe(False);
+  finally
+    Q.Free;
+  end;
+end;
+
 procedure TPostQueueBasics.SetupTests;
 begin
   Test('FIFO order preserved through drain',       TestFifoOrder);
   Test('drain detaches the chain',                 TestDrainDetaches);
   Test('stop hands back pending exactly once',     TestStopReturnsPendingOnce);
   Test('push after stop is refused',               TestPushAfterStopRefused);
+  Test('Push reports empty -> non-empty edge',     TestPushWasEmptyEdge);
 end;
 
 // The shutdown rendezvous property the transports lean on: with

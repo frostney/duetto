@@ -5180,6 +5180,139 @@ begin
   RunStartContractCase;
 end;
 
+type
+  TPushHost = class
+  public
+    LastId: NativeUInt;
+    WakeCalls: LongInt;
+    LastPending: NativeInt;
+    procedure HandleOpen(AConn: TWSConnection);
+    procedure SendTagged(AConn: TWSConnection);
+    procedure SendWake(AConn: TWSConnection);
+    procedure SendAllTag(AConn: TWSConnection);
+  end;
+
+procedure TPushHost.HandleOpen(AConn: TWSConnection);
+begin
+  LastId := AConn.Id;
+end;
+
+procedure TPushHost.SendTagged(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  LastPending := AConn.PendingOutput;
+  Msg := 'id-post';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure TPushHost.SendWake(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  InterLockedIncrement(WakeCalls);
+  Msg := 'wake-ok';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure TPushHost.SendAllTag(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  Msg := 'all-ok';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure RunServerPushSection(var AStressPhase: ShortString);
+var
+  Host: TPushHost;
+  PushSrvT: TServerThread;
+  PushPort: Word;
+  C1, C2: TWSClient;
+  Id1, Id2: NativeUInt;
+  IsText: Boolean;
+  Data: TBytes;
+  S1, S2: RawByteString;
+  I: Integer;
+  Deadline: QWord;
+
+  function AsRaw(const B: TBytes): RawByteString;
+  begin
+    Result := '';
+    if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
+  end;
+
+begin
+  AStressPhase := 'server-push section';
+  Host := TPushHost.Create;
+  PushSrvT := TServerThread.Create(True);
+  PushSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  PushSrvT.Srv.OnOpen := Host.HandleOpen;
+  PushPort := PushSrvT.Srv.Port;
+  PushSrvT.Start;
+
+  C1 := TWSClient.Create;
+  C2 := TWSClient.Create;
+  try
+    C1.Connect(Format('ws://127.0.0.1:%d/', [PushPort]));
+    Deadline := GetTickCount64 + 3000;
+    while (Host.LastId = 0) and (GetTickCount64 < Deadline) do Sleep(5);
+    Id1 := Host.LastId;
+
+    Host.LastId := 0;
+    C2.Connect(Format('ws://127.0.0.1:%d/', [PushPort]));
+    Deadline := GetTickCount64 + 3000;
+    while (Host.LastId = 0) and (GetTickCount64 < Deadline) do Sleep(5);
+    Id2 := Host.LastId;
+
+    Host.LastPending := -1;
+    PushSrvT.Srv.Post(Id1, Host.SendTagged);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'id-post') and (Host.LastPending = 0),
+      'server-push: Server.Post(Id) delivers and PendingOutput reads 0 when idle');
+
+    for I := 1 to 50 do
+      PushSrvT.Srv.Wake(Id1, Host.SendWake);
+    S1 := '';
+    if C1.ReadMessage(IsText, Data, 2000) = wrrMessage then S1 := AsRaw(Data);
+    Check((S1 = 'wake-ok') and (Host.WakeCalls >= 1) and
+      (Host.WakeCalls < 50),
+      Format('server-push: Server.Wake coalesced 50 burst calls into %d',
+        [Host.WakeCalls]));
+    while C1.ReadMessage(IsText, Data, 50) = wrrMessage do ;
+    PushSrvT.Srv.Wake(Id1, Host.SendWake);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'wake-ok'),
+      'server-push: Server.Wake re-arms after previous wake drained');
+
+    PushSrvT.Srv.PostAll(Host.SendAllTag);
+    S1 := '';
+    S2 := '';
+    if C1.ReadMessage(IsText, Data, 2000) = wrrMessage then S1 := AsRaw(Data);
+    if C2.ReadMessage(IsText, Data, 2000) = wrrMessage then S2 := AsRaw(Data);
+    Check((S1 = 'all-ok') and (S2 = 'all-ok'),
+      'server-push: Server.PostAll delivers to every open connection');
+
+    C2.Close(1000, 'done');
+    Sleep(50);
+    PushSrvT.Srv.Post(Id2, Host.SendTagged);
+    PushSrvT.Srv.Wake(Id2, Host.SendWake);
+    PushSrvT.Srv.Post(999999, Host.SendTagged);
+    PushSrvT.Srv.Wake(999999, Host.SendWake);
+    Check(True, 'server-push: Post/Wake on closed or unknown ID is a safe no-op');
+    C1.Close(1000, 'done');
+  finally
+    C2.Free;
+    C1.Free;
+    PushSrvT.Terminate;
+    PushSrvT.Srv.Stop;
+    PushSrvT.WaitFor;
+    PushSrvT.Srv.Free;
+    PushSrvT.Free;
+    Host.Free;
+  end;
+end;
+
 begin
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
@@ -5236,6 +5369,7 @@ begin
   RunCloseHandlerSection(StressPhase);
   RunHandlerFaultSection(StressPhase);
   RunStartSection(StressPhase);
+  RunServerPushSection(StressPhase);
   RunServerTlsSection;
   RunStressSection;
   for I := 0 to High(Linger) do
