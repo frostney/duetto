@@ -375,8 +375,8 @@ const
   LimitsCloseBudgetCase = {$if defined(LINUX) or defined(WINDOWS)}True
     {$else}False{$endif};
   // Sessions the limits section opens; each must see one OnClientClose.
-  // The keepalive section adds one on every platform (#80).
-  LimitsOpens = 8 + Ord(LimitsCloseBudgetCase);
+  // The keepalive cases add three on every platform (#80, #101).
+  LimitsOpens = 10 + Ord(LimitsCloseBudgetCase);
 
 const
   CloseCue = 'close-me';
@@ -3769,7 +3769,7 @@ var
   Chunk, Got, Payload: RawByteString;
   Ok, Eof: Boolean;
   Op: Byte;
-  KBuf: TBytes;
+  KBuf, KBufB: TBytes;
   Log: string;
   Deadline, Start: QWord;
 begin
@@ -3868,6 +3868,109 @@ begin
   Check(Ok, Format('host busy %d ms past the idle bound pings the peer ' +
     'and waits for a pong held %d ms (%s)', [StallMs - KeepaliveIdleMs,
     PongDelayMs, Log]));
+
+  // #101: connection A stays quiet until pinged; as soon as A receives
+  // the ping, connection B sends StallCue (holding the shared Run thread
+  // for 1000 ms past A's extended 600 ms answer window), and A answers
+  // with a pong 20 ms later. When B's handler returns, A's pong is
+  // already waiting at the OS boundary and must be credited before the
+  // queued sweeper CheckClock can close A with 1001 idle timeout.
+  FdA := RawConnect(LimPort);
+  KBuf := RawHandshake(FdA);
+  FdB := RawConnect(LimPort);
+  KBufB := RawHandshake(FdB);
+  Start := GetTickCount64;
+  Ok := ReadFrame(FdA, nil, KBuf, Op, Payload) and (Op = WS_OP_PING);
+  Log := Format('A first frame: %s after %d ms',
+    [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+  if Ok then
+  begin
+    RawSendFrame(FdB, WS_OP_TEXT, StallCue, True);
+    Sleep(20);
+    RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+    // Wait for B's 1000 ms stall to finish before probing A. On shared-reactor
+    // transports (epoll/IOCP), B holds Run so A receives no further pings
+    // until B finishes. On per-connection-queue transports (Network.framework),
+    // A keeps running on its own queue during B's stall and receives further
+    // keepalive pings, so poll both sockets and answer any ping on A while
+    // waiting for B's StallCue echo.
+    repeat
+      if (Length(KBuf) > 0) or (WaitSocket(FdA, False, 10) > 0) then
+      begin
+        if not ReadFrame(FdA, nil, KBuf, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; A EOF during B stall';
+          Break;
+        end;
+        if Op = WS_OP_PING then
+        begin
+          RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+          Continue;
+        end;
+        Ok := False;
+        Log := Log + Format('; A unexpected %s during B stall after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+        Break;
+      end;
+      if (Length(KBufB) > 0) or (WaitSocket(FdB, False, 10) > 0) then
+      begin
+        if not ReadFrame(FdB, nil, KBufB, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; B EOF';
+          Break;
+        end;
+        if Op = WS_OP_PING then Continue;
+        Ok := (Op = WS_OP_TEXT) and (Payload = StallCue);
+        Log := Log + Format('; B echo: %s after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+        Break;
+      end;
+      if GetTickCount64 - Start > 5000 then
+      begin
+        Ok := False;
+        Log := Log + '; B echo timeout';
+        Break;
+      end;
+    until False;
+  end;
+  if Ok then
+  begin
+    RawSendFrame(FdA, WS_OP_TEXT, HelloProbe, True);
+    // A subsequent keepalive ping may cross the echo; answer any ping,
+    // fail immediately on 1001 close.
+    repeat
+      if not ReadFrame(FdA, nil, KBuf, Op, Payload) then
+      begin
+        Ok := False;
+        Log := Log + '; A EOF';
+        Break;
+      end;
+      if Op = WS_OP_PING then
+      begin
+        RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+        Continue;
+      end;
+      Ok := (Op = WS_OP_TEXT) and (Payload = HelloProbe);
+      Log := Log + Format('; A reply: %s after %d ms',
+        [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+      Break;
+    until False;
+  end;
+  if Ok then
+  begin
+    RawSendFrame(FdA, WS_OP_CLOSE, #$03#$E8, True);
+    I := ReadCloseCode(FdA, nil, KBuf);
+    Ok := I = 1000;
+    Log := Log + Format(', close %d', [I]);
+  end;
+  CloseSocket(FdA);
+  RawSendFrame(FdB, WS_OP_CLOSE, #$03#$E8, True);
+  ReadCloseCode(FdB, nil, KBufB);
+  CloseSocket(FdB);
+  Check(Ok, Format('keepalive (#101): peer answering ping while another ' +
+    'handler holds Run past idle deadline is not closed 1001 (%s)', [Log]));
 
   // A live peer that merely has nothing to say outlives three idle
   // bounds by answering the keepalive pings, then echoes. The idle bound

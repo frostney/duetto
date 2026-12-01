@@ -116,9 +116,15 @@ function WSIocpArmAccept(AListenSocket: TSocket; AFamily: Integer;
 function WSIocpFinishAccept(AAcceptedSocket, AListenSocket: TSocket;
   out AAddr: string; out APort: Word): Boolean;
 
-// Shorten ATimeout while an accept backoff or connection deadline is live.
-function WSIocpBoundWait(ATimeout: DWORD; AHasAcceptBackoff: Boolean;
-  ATimedCount: Integer; AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
+// Shorten ATimeout while a post wake, accept backoff, or deadline is live.
+function WSIocpBoundWait(ATimeout: DWORD; AHadPostWake,
+  AHasAcceptBackoff: Boolean; ATimedCount: Integer;
+  AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
+
+// Interpret per-entry completion status for both batch GQCSEx and single GQCS.
+function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
+  ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
+  AOverlapped: POverlapped): Boolean;
 
 {$endif}
 
@@ -355,9 +361,11 @@ begin
   end;
 end;
 
-function WSIocpBoundWait(ATimeout: DWORD; AHasAcceptBackoff: Boolean;
-  ATimedCount: Integer; AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
+function WSIocpBoundWait(ATimeout: DWORD; AHadPostWake,
+  AHasAcceptBackoff: Boolean; ATimedCount: Integer;
+  AAcceptBackoffMs, ADeadlinePollMs: DWORD): DWORD;
 begin
+  if AHadPostWake then Exit(0);
   Result := ATimeout;
   if AHasAcceptBackoff then
     if (Result = InfiniteWait) or (Result > AAcceptBackoffMs) then
@@ -365,6 +373,17 @@ begin
   if ATimedCount <= 0 then Exit;
   if (Result = InfiniteWait) or (Result > ADeadlinePollMs) then
     Result := ADeadlinePollMs;
+end;
+
+function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
+  ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
+  AOverlapped: POverlapped): Boolean;
+begin
+  if not AUsedBatch then Exit(ASingleSucceeded);
+  if (ACompletionKey = APostKey) or (ACompletionKey = ASendReadyKey) or
+     (AOverlapped = nil) then
+    Exit(True);
+  Result := (AOverlapped^.Internal and $80000000) = 0;
 end;
 
 {$endif}
