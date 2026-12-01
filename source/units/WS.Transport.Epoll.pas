@@ -495,7 +495,7 @@ begin
   // Mid-pump: the plaintext delivery that triggered this is still on the
   // stack, and the session's frame loop above it may still parse
   // pipelined frames out of the buffer we would free. Defer to the
-  // pump's unwind — the same rule WS.Server's own FInDelivery guard
+  // pump's unwind — the same rule WS.Server's own FDeliveryDepth guard
   // follows, and the caller's contract (drop every reference, expect no
   // further completions) already covers it.
   if FInPump then

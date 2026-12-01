@@ -3762,20 +3762,51 @@ begin
     RawSendFrame(FdB, WS_OP_TEXT, StallCue, True);
     Sleep(20);
     RawSendFrame(FdA, WS_OP_PONG, Payload, True);
-    // Wait for B's 1000 ms stall to finish before probing A (skip any ping
-    // that reached B before its StallCue was read).
+    // Wait for B's 1000 ms stall to finish before probing A. On shared-reactor
+    // transports (epoll/IOCP), B holds Run so A receives no further pings
+    // until B finishes. On per-connection-queue transports (Network.framework),
+    // A keeps running on its own queue during B's stall and receives further
+    // keepalive pings, so poll both sockets and answer any ping on A while
+    // waiting for B's StallCue echo.
     repeat
-      if not ReadFrame(FdB, nil, KBufB, Op, Payload) then
+      if (Length(KBuf) > 0) or (WaitSocket(FdA, False, 10) > 0) then
       begin
+        if not ReadFrame(FdA, nil, KBuf, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; A EOF during B stall';
+          Break;
+        end;
+        if Op = WS_OP_PING then
+        begin
+          RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+          Continue;
+        end;
         Ok := False;
-        Log := Log + '; B EOF';
+        Log := Log + Format('; A unexpected %s during B stall after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
         Break;
       end;
-      if Op = WS_OP_PING then Continue;
-      Ok := (Op = WS_OP_TEXT) and (Payload = StallCue);
-      Log := Log + Format('; B echo: %s after %d ms',
-        [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
-      Break;
+      if (Length(KBufB) > 0) or (WaitSocket(FdB, False, 10) > 0) then
+      begin
+        if not ReadFrame(FdB, nil, KBufB, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; B EOF';
+          Break;
+        end;
+        if Op = WS_OP_PING then Continue;
+        Ok := (Op = WS_OP_TEXT) and (Payload = StallCue);
+        Log := Log + Format('; B echo: %s after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+        Break;
+      end;
+      if GetTickCount64 - Start > 5000 then
+      begin
+        Ok := False;
+        Log := Log + '; B echo timeout';
+        Break;
+      end;
     until False;
   end;
   if Ok then

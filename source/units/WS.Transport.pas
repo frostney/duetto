@@ -78,12 +78,14 @@ type
     function PendingBytes: NativeInt; virtual;
 
     // Non-blocking drain of inbound bytes/completions already waiting at
-    // the OS boundary for this connection (#101). Called on the
-    // connection's execution context right before an idle-timeout verdict
-    // so a pong that arrived while another handler held a shared reactor
-    // thread is credited before closing a live peer. May fire OnData or
-    // OnClosed synchronously; default is a no-op (per-connection queue
-    // transports serialize receives and posts on the same queue).
+    // the OS boundary (#101). Called on the connection's execution context
+    // right before an idle-timeout verdict so a pong that arrived while
+    // another handler held a shared reactor thread is credited before
+    // closing a live peer. On epoll this polls this connection's socket;
+    // on IOCP it drains already-completed port I/O without delivering
+    // posts out of order. May fire OnData or OnClosed synchronously;
+    // default is a no-op (per-connection queue transports serialize
+    // receives and posts on the same queue).
     procedure PollInbound; virtual;
 
     // Teardown. The caller must drop every reference before calling and

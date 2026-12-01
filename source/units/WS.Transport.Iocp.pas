@@ -169,6 +169,7 @@ type
     FPortBroken: Boolean;
     FShutdownDone: Boolean;
     FInWaitAndDispatch: Boolean;
+    FHadPostWake: Boolean;
     FWinSockStarted: Boolean;
     FNextId: NativeUInt;
     FFamily: Integer;          // AF_INET or AF_INET6, from the bind literal
@@ -204,7 +205,7 @@ type
     function DeadlineBoundedWait(ATimeout: DWORD): DWORD;
     procedure DispatchEntry(ACompletionKey: PtrUInt; AOverlapped: POverlapped;
       ABytes: DWORD; ASucceeded: Boolean);
-    procedure WaitAndDispatch(ATimeout: DWORD);
+    function WaitAndDispatch(ATimeout: DWORD): ULONG;
     procedure DrainReadyCompletions;
     procedure DeliverPosts(AChain: PWSPostNode; ADropped: Boolean);
     procedure SweepPosts;
@@ -518,7 +519,7 @@ begin
   // Mid-pump: the plaintext delivery that triggered this is still on the
   // stack, and the session's frame loop above it may still parse
   // pipelined frames out of the buffer we would free. Defer to the
-  // pump's unwind — the same rule WS.Server's own FInDelivery guard
+  // pump's unwind — the same rule WS.Server's own FDeliveryDepth guard
   // follows, and the caller's contract (drop every reference, expect no
   // further completions) already covers it.
   if FInPump then
@@ -1314,11 +1315,13 @@ var
   Conn: TWSIocpConn;
 begin
   // Post wakes carry a nil overlapped, so this check precedes the nil
-  // guard. (On timeout GetQueuedCompletionStatus leaves the key
-  // untouched — it stays the 0 initialized above.)
+  // guard. Defer post delivery to SweepPosts after the completion batch
+  // (mirroring epoll's HadWake) so inbound completions in the same batch
+  // run first and PollInbound's non-blocking drains never deliver posts
+  // out of order (#101).
   if ACompletionKey = PostCompletionKey then
   begin
-    DeliverPosts(FPosts.Drain, False);
+    FHadPostWake := True;
     Exit;
   end;
   // Same shape, and for the same reason it precedes the nil guard: the
@@ -1344,7 +1347,7 @@ begin
   HandleConnectionCompletion(Conn, AOverlapped, ABytes, ASucceeded);
 end;
 
-procedure TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD);
+function TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD): ULONG;
 var
   Entries: TWSIocpEntryArray;
   Removed: ULONG;
@@ -1359,8 +1362,9 @@ begin
   begin
     FRunning := False;
     FPortBroken := True;
-    Exit;
+    Exit(0);
   end;
+  Result := Removed;
   FInWaitAndDispatch := True;
   try
     for I := 0 to Integer(Removed) - 1 do
@@ -1380,11 +1384,21 @@ end;
 // Non-blocking drain of already-queued IOCP completions (#101): called
 // before idle-timeout verdicts and before SweepPosts so a timely pong
 // whose WSARecv completed while another handler held Run is credited
-// before CheckClock runs.
+// before CheckClock runs. Because DispatchEntry only flags PostCompletionKey
+// into FHadPostWake without delivering posts, this cannot reorder posts.
 procedure TWSIocpTransport.DrainReadyCompletions;
+const
+  MaxPrePostDrains = 16;
+var
+  Drains: Integer;
 begin
-  if FInWaitAndDispatch or FPortBroken or (not FRunning) then Exit;
-  WaitAndDispatch(0);
+  if FInWaitAndDispatch then Exit;
+  Drains := 0;
+  while FRunning and (Drains < MaxPrePostDrains) do
+  begin
+    if WaitAndDispatch(0) = 0 then Break;
+    Inc(Drains);
+  end;
 end;
 
 // Completion-thread only (or Shutdown, with Run returned): serialized
@@ -1476,6 +1490,7 @@ end;
 // wake lost or post landing behind a drain on a live server.
 procedure TWSIocpTransport.SweepPosts;
 begin
+  FHadPostWake := False;
   if not FPosts.HasPending then Exit;
   DrainReadyCompletions;
   DeliverPosts(FPosts.Drain, False);
@@ -1485,11 +1500,13 @@ end;
 // While any connection carries one, bound the park — this only ever
 // SHORTENS the wait, so the Run(>= 0) contract still holds, and while
 // nothing is handshaking or draining a close FTimedCount is zero and
-// the wait is untouched.
+// the wait is untouched. If PollInbound dequeued a post wake during
+// DeliverPosts, return 0 so the next Run tick delivers it without
+// parking.
 function TWSIocpTransport.DeadlineBoundedWait(ATimeout: DWORD): DWORD;
 begin
-  Result := WSIocpBoundWait(ATimeout, FAcceptBackoffUntil <> 0, FTimedCount,
-    DWORD(AcceptBackoffMs), DWORD(DeadlinePollMs));
+  Result := WSIocpBoundWait(ATimeout, FHadPostWake, FAcceptBackoffUntil <> 0,
+    FTimedCount, DWORD(AcceptBackoffMs), DWORD(DeadlinePollMs));
 end;
 
 // A backed-off listener is re-armed from the completion thread once
