@@ -125,13 +125,13 @@ begin
     [SIZE div (1024 * 1024), MaskSecs]));
 
   UnmaskNaive(PByte(Buf), SIZE, BenchMaskKey); // warm
-  WriteLn(Format('naive   : %8.2f GB/s', [TimeMask(UnmaskNaive, PByte(Buf), SIZE)]));
-  WriteLn(Format('uint64  : %8.2f GB/s', [TimeMask(UnmaskU64, PByte(Buf), SIZE)]));
+  WriteLn(Format('naive   : %8.2f GiB/s', [TimeMask(UnmaskNaive, PByte(Buf), SIZE)]));
+  WriteLn(Format('uint64  : %8.2f GiB/s', [TimeMask(UnmaskU64, PByte(Buf), SIZE)]));
   {$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
-  WriteLn(Format('sse2    : %8.2f GB/s', [TimeMask(UnmaskSSE2, PByte(Buf), SIZE)]));
+  WriteLn(Format('sse2    : %8.2f GiB/s', [TimeMask(UnmaskSSE2, PByte(Buf), SIZE)]));
   {$endif}
   {$ifdef CPUAARCH64}
-  WriteLn(Format('aarch64 : %8.2f GB/s', [TimeMask(UnmaskAArch64Proc, PByte(Buf), SIZE)]));
+  WriteLn(Format('aarch64 : %8.2f GiB/s', [TimeMask(UnmaskAArch64Proc, PByte(Buf), SIZE)]));
   {$endif}
 
   // keep the work observable

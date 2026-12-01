@@ -34,6 +34,7 @@ type
     procedure TestRejectIsSticky;
     procedure TestMidCodePointStateIsNotAccept;
     procedure TestFastPathEqualsDFAOnMixedContent;
+    procedure TestDeterministic32ByteScan;
   end;
 
   TUtf8Classics = class(TTestSuite)
@@ -304,6 +305,48 @@ begin
   end;
 end;
 
+procedure TUtf8Streaming.TestDeterministic32ByteScan;
+const
+  Lengths: array[0..8] of Integer = (7, 8, 9, 31, 32, 33, 63, 64, 131);
+var
+  Buf: TBytes;
+  LenIdx, Off, Pos, Len: Integer;
+  SFast, SDFA: UInt32;
+  RFast, RDFA: Boolean;
+
+  procedure AssertMatchesDFA(P: PByte; ALen: PtrUInt);
+  begin
+    SFast := UTF8_ACCEPT;
+    SDFA := UTF8_ACCEPT;
+    RFast := Utf8Advance(SFast, P, ALen);
+    RDFA := Utf8AdvanceDFA(SDFA, P, ALen);
+    Expect<Boolean>(RFast).ToBe(RDFA);
+    Expect<Boolean>(SFast = SDFA).ToBe(True);
+  end;
+
+begin
+  SetLength(Buf, 256);
+  FillChar(Buf[0], Length(Buf), Ord('a'));
+
+  // Long all-ASCII buffers at lengths around 8 and 32 and unaligned offsets.
+  for LenIdx := 0 to High(Lengths) do
+  begin
+    Len := Lengths[LenIdx];
+    for Off := 0 to 7 do
+      AssertMatchesDFA(@Buf[Off], Len);
+  end;
+
+  // High-bit invalid byte placed in each byte of a 32-byte block (covers
+  // every lane of all four 8-byte words) at aligned and unaligned starts.
+  for Off := 0 to 3 do
+    for Pos := 0 to 35 do
+    begin
+      FillChar(Buf[0], 128, Ord('a'));
+      Buf[Off + Pos] := $FF;
+      AssertMatchesDFA(@Buf[Off], 96);
+    end;
+end;
+
 { ───────── named classics ───────── }
 
 procedure TUtf8Classics.TestKnownGood;
@@ -345,6 +388,7 @@ begin
   Test('REJECT is sticky',                         TestRejectIsSticky);
   Test('mid-code-point state is not ACCEPT',       TestMidCodePointStateIsNotAccept);
   Test('fast path equals DFA on mixed content',    TestFastPathEqualsDFAOnMixedContent);
+  Test('deterministic 32-byte ASCII scan vs DFA',  TestDeterministic32ByteScan);
 end;
 
 procedure TUtf8Classics.SetupTests;

@@ -66,8 +66,8 @@ procedure ApplyMaskCopy(ASrc, ADst: PByte; ALen: PtrUInt; AKey: UInt32;
 
 // Non-overlapping copy for payload bytes. The RTL's Move runs 3-4x
 // slower than libc memcpy from 1 KiB up (wsbench "payload copy"), so on
-// Unix this is memcpy; elsewhere it stays Move. Overlapping ranges must
-// use Move.
+// Unix and Windows this calls memcpy; elsewhere it stays Move.
+// Overlapping ranges must use Move.
 procedure MovePayload(ASrc, ADst: PByte; ALen: PtrUInt);
 
 // Individual implementations, exported so the tests can assert

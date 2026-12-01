@@ -3425,22 +3425,28 @@ begin
     while Off < Length(Resp) do
     begin
       R := ParseFrameHeader(PByte(@Resp[Off + 1]), Length(Resp) - Off, H);
-      if R <> wprOK then Break;
-      if Off + H.HeaderLen + NativeInt(H.PayloadLen) > Length(Resp) then Break;
+      if R <> wprOK then Exit(False);
+      if Off + H.HeaderLen + NativeInt(H.PayloadLen) > Length(Resp) then Exit(False);
       if H.Opcode = WS_OP_TEXT then
       begin
+        if GotClose1011 or GotFirstEcho then Exit(False);
         FirstPayload := Copy(Resp, Off + H.HeaderLen + 1, H.PayloadLen);
-        if FirstPayload = 'before-fault' then GotFirstEcho := True;
+        if FirstPayload <> 'before-fault' then Exit(False);
+        GotFirstEcho := True;
       end
       else if (H.Opcode = WS_OP_CLOSE) and (H.PayloadLen >= 2) then
       begin
+        if (not GotFirstEcho) or GotClose1011 then Exit(False);
         CloseCode := (Ord(Resp[Off + H.HeaderLen + 1]) shl 8) or
           Ord(Resp[Off + H.HeaderLen + 2]);
-        if CloseCode = 1011 then GotClose1011 := True;
-      end;
+        if CloseCode <> 1011 then Exit(False);
+        GotClose1011 := True;
+      end
+      else
+        Exit(False);
       Inc(Off, H.HeaderLen + NativeInt(H.PayloadLen));
     end;
-    Result := Eof and GotFirstEcho and GotClose1011 and
+    Result := Eof and (Off = Length(Resp)) and GotFirstEcho and GotClose1011 and
       (AHost.Matched = Before + 1) and (AHost.PipelinedAfterFault = 0);
   finally
     CloseSocket(Fd);

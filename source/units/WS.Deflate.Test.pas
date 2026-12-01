@@ -27,6 +27,7 @@ type
     procedure TestChunkedFeed;
     procedure TestIncompressibleSingleFeed;
     procedure TestCompressToReuse;
+    procedure TestInflaterShrinksAfterLargeMessage;
   end;
 
   TDeflateTakeover = class(TTestSuite)
@@ -481,6 +482,43 @@ begin
   end;
 end;
 
+procedure TDeflateRoundTrip.TestInflaterShrinksAfterLargeMessage;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  Large, Small, Z: TBytes;
+  PeakCap: NativeInt;
+begin
+  SetLength(Large, 1024 * 1024);
+  FillChar(Large[0], Length(Large), $41);
+  SetLength(Small, 16);
+  FillChar(Small[0], Length(Small), $42);
+  C := TWSDeflater.Create(15, False);
+  D := TWSInflater.Create(15, False, 2 * 1024 * 1024);
+  try
+    Expect<Boolean>(C.CompressMessage(@Large[0], Length(Large), Z)).ToBe(True);
+    D.BeginMessage;
+    Expect<Boolean>(D.Feed(@Z[0], Length(Z))).ToBe(True);
+    Expect<Boolean>(D.Finish).ToBe(True);
+    Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Large));
+    PeakCap := Length(D.OutData);
+    Expect<Boolean>(PeakCap >= Length(Large)).ToBe(True);
+
+    // Next BeginMessage must release the oversized spike buffer.
+    D.BeginMessage;
+    Expect<Boolean>(Length(D.OutData) < PeakCap).ToBe(True);
+
+    Expect<Boolean>(C.CompressMessage(@Small[0], Length(Small), Z)).ToBe(True);
+    Expect<Boolean>(D.Feed(@Z[0], Length(Z))).ToBe(True);
+    Expect<Boolean>(D.Finish).ToBe(True);
+    Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Small));
+    Expect<Boolean>(CompareMem(@Small[0], @D.OutData[0], Length(Small))).ToBe(True);
+  finally
+    C.Free;
+    D.Free;
+  end;
+end;
+
 procedure TDeflateRoundTrip.SetupTests;
 begin
   Test('empty message is #$00 and round-trips',  TestEmptyMessage);
@@ -490,6 +528,7 @@ begin
   Test('chunked Feed at every split',            TestChunkedFeed);
   Test('incompressible message in one Feed',     TestIncompressibleSingleFeed);
   Test('CompressTo reuses buffer across calls',  TestCompressToReuse);
+  Test('inflater shrinks buffer after large message', TestInflaterShrinksAfterLargeMessage);
 end;
 
 procedure TDeflateTakeover.SetupTests;

@@ -54,6 +54,14 @@ type
     procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
   end;
 
+  TFaultReplySink = class
+  public
+    Proto: TWSProtocol;
+    Delivered: Integer;
+    AfterFaultSeen: Integer;
+    procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+  end;
+
   TProtoEcho = class(TTestSuite)
   public
     procedure SetupTests; override;
@@ -111,6 +119,7 @@ type
     procedure TestClientWholeFrameInPlace;
     procedure TestEmptyFirstFragment;
     procedure TestReplyBeforeFailClose;
+    procedure TestPipelinedFaultUnwindsIngest;
   end;
 
   TProtoDirect = class(TTestSuite)
@@ -1281,6 +1290,78 @@ begin
   end;
 end;
 
+procedure TFaultReplySink.OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+var
+  S: RawByteString;
+begin
+  Inc(Delivered);
+  SetLength(S, ALen);
+  if ALen > 0 then Move(P^, S[1], ALen);
+  if S = 'fault' then
+    raise Exception.Create('pipelined fault');
+  if S = 'after-fault' then
+    Inc(AfterFaultSeen);
+  if AText then
+    Proto.SendText(P, ALen)
+  else
+    Proto.SendBinary(P, ALen);
+end;
+
+// Three masked frames supplied in a single Ingest call: frame 1 echoes,
+// frame 2 raises from OnMessage, frame 3 must never be dispatched (#102).
+procedure TProtoDelivery.TestPipelinedFaultUnwindsIngest;
+var
+  S: TWSProtocol;
+  FS: TFaultReplySink;
+  Before, FaultMsg, AfterMsg, Wire_, Out_: TBytes;
+  H: TWSFrameHeader;
+  N, Off: NativeInt;
+  Raised: Boolean;
+begin
+  FS := TFaultReplySink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate);
+  FS.Proto := S;
+  S.OnMessage := FS.OnMsg;
+  try
+    Before := Bytes('before-fault');
+    FaultMsg := Bytes('fault');
+    AfterMsg := Bytes('after-fault');
+    Wire_ := Concat(
+      BuildFrame(WS_OP_TEXT, True, False, False, True, Before, $01020304),
+      BuildFrame(WS_OP_TEXT, True, False, False, True, FaultMsg, $05060708),
+      BuildFrame(WS_OP_TEXT, True, False, False, True, AfterMsg, $090A0B0C));
+    Raised := False;
+    try
+      S.Ingest(@Wire_[0], Length(Wire_));
+    except
+      on E: Exception do
+      begin
+        Raised := True;
+        S.SendClose(1011, '');
+      end;
+    end;
+    Expect<Boolean>(Raised).ToBe(True);
+    Expect<Integer>(FS.Delivered).ToBe(2);
+    Expect<Integer>(FS.AfterFaultSeen).ToBe(0);
+
+    N := S.OutPending;
+    SetLength(Out_, N);
+    if N > 0 then Move(S.OutPtr^, Out_[0], N);
+    Expect<Boolean>(ParseFrameHeader(@Out_[0], N, H) = wprOK).ToBe(True);
+    Expect<Integer>(Integer(H.Opcode)).ToBe(WS_OP_TEXT);
+    Expect<Integer>(Integer(H.PayloadLen)).ToBe(Length(Before));
+    Expect<Boolean>(CompareMem(@Out_[H.HeaderLen], @Before[0], Length(Before))).ToBe(True);
+
+    Off := H.HeaderLen + NativeInt(H.PayloadLen);
+    Expect<Boolean>(ParseFrameHeader(@Out_[Off], N - Off, H) = wprOK).ToBe(True);
+    Expect<Integer>(Integer(H.Opcode)).ToBe(WS_OP_CLOSE);
+    Expect<Integer>(Integer(Off + H.HeaderLen + NativeInt(H.PayloadLen))).ToBe(Integer(N));
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1011);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
 procedure TProtoDelivery.SetupTests;
 begin
   Test('whole frame delivered from the ingested buffer', TestWholeFrameInPlace);
@@ -1293,6 +1374,8 @@ begin
   Test('empty first fragment, final continuation',  TestEmptyFirstFragment);
   Test('client role: reply from OnMessage precedes the fail close',
                                                    TestReplyBeforeFailClose);
+  Test('pipelined handler fault unwinds Ingest before frame 3',
+                                                   TestPipelinedFaultUnwindsIngest);
 end;
 
 procedure TProtoDeflate.SetupTests;
