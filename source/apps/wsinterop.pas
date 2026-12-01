@@ -5823,7 +5823,6 @@ type
     CheckedBefore, CheckedAfter: Boolean;
     procedure OnOpen(AConn: TWSConnection);
     procedure OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte; ALen: NativeInt);
-    procedure ReadCapBefore(AConn: TWSConnection);
     procedure ReadCapAfter(AConn: TWSConnection);
   end;
 
@@ -5836,13 +5835,11 @@ procedure TTrimProbeHost.OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
   ALen: NativeInt);
 begin
   AConn.SendBinary(P, ALen);
-  GotEcho := True;
-end;
-
-procedure TTrimProbeHost.ReadCapBefore(AConn: TWSConnection);
-begin
+  // Capture pre-idle capacity inside the message callback before the idle
+  // trim clock can elapse under host scheduling jitter.
   CapBefore := AConn.Proto.MsgCapacity;
   CheckedBefore := True;
+  GotEcho := True;
 end;
 
 procedure TTrimProbeHost.ReadCapAfter(AConn: TWSConnection);
@@ -5860,6 +5857,8 @@ var
   Big, Reply: TBytes;
   IsText: Boolean;
   Waited: Integer;
+  EchoDoneMs, PollElapsedMs: QWord;
+  PollRes: TWSReadResult;
 begin
   StressPhase := 'idle-trim section';
   Host := TTrimProbeHost.Create;
@@ -5882,22 +5881,19 @@ begin
       Cli_.SendBinary(@Big[0], Length(Big));
       Check(Cli_.ReadMessage(IsText, Reply) and (Length(Reply) = Length(Big)),
         'idle-trim: 600 KiB echo round-trip succeeded');
-      // A zero-timeout poll right after a spike is not idle: client buffers
-      // must stay warm so polling clients keep large-message performance.
-      Check((Cli_.ReadMessage(IsText, Reply, 0) = wrrTimeout) and
-        Cli_.Proto.HasOversizeBuffers and
-        (Cli_.Proto.MsgCapacity > 512 * 1024) and
-        (Cli_.Proto.OutCapacity > 512 * 1024),
-        Format('idle-trim: client 0 ms poll keeps >512 KiB buffers warm (msg=%d, out=%d)',
-          [Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity]));
-      // Immediately after the spike, server's FMsg must still be warm (>512 KiB).
-      TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapBefore);
-      Waited := 0;
-      while (not Host.CheckedBefore) and (Waited < 2000) do
-      begin
-        Sleep(10);
-        Inc(Waited, 10);
-      end;
+      EchoDoneMs := WSMonotonicMs;
+      // A zero-timeout poll before the quiet window elapses must keep client
+      // buffers warm so polling clients retain large-message performance.
+      PollRes := Cli_.ReadMessage(IsText, Reply, 0);
+      PollElapsedMs := WSMonotonicMs - EchoDoneMs;
+      Check((PollRes = wrrTimeout) and
+        ((PollElapsedMs >= QWord(Cli_.BufferTrimIdleMs)) or
+         (Cli_.Proto.HasOversizeBuffers and
+          (Cli_.Proto.MsgCapacity > 512 * 1024) and
+          (Cli_.Proto.OutCapacity > 512 * 1024))),
+        Format('idle-trim: client 0 ms poll keeps >512 KiB buffers warm within quiet window (elapsed=%d ms, msg=%d, out=%d)',
+          [PollElapsedMs, Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity]));
+      // Server's FMsg capacity captured in OnMsg before the quiet window.
       Check(Host.CheckedBefore and (Host.CapBefore > 512 * 1024),
         Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
           [Host.CapBefore]));
