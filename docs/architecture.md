@@ -31,10 +31,10 @@ once on protocol failure, after queueing the appropriate close frame
 | `WS.Utf8` | Höhrmann DFA with a 64-byte unrolled ASCII fast path; resumable across fragments |
 | `WS.Handshake` | upgrade request/response both directions, `Sec-WebSocket-Accept`, RFC 6455 subprotocol validation/matching (`HandshakeJoinProtocols`, `HandshakeHasProtocol`, `HandshakeMatchProtocol`), custom header validation, deflate parameter negotiation |
 | `WS.Url` | RFC 6455 §3 `ws://` / `wss://` URIs for the client: case-insensitive scheme, ASCII registered names, IPv4 and bracketed IPv6 literals, RFC 3986 userinfo accepted and never sent (RFC 6455 has no URI credentials), port 1–65535 with the scheme default when absent, the §3 resource name (`ws://h?x=1` requests `/?x=1`), fragments refused (§3), control characters and spaces refused in host, path and query, and the §4.1 `Host` value (brackets kept, port only when it is not the scheme default) |
-| `WS.Deflate` | RFC 7692 over paszlib: raw deflate, sync flush, 4-byte tail, context takeover control, `TWSDeflater.CompressTo` buffer reuse, inflate output cap, and 512 KiB `BufferShrinkFloor` memory shrink |
-| `WS.Protocol` | the sans-I/O machine above, including fragmented/streamed sends (`BeginMessage`/`SendFragment`/`EndMessage` with interleaved control frames) and opt-in `OnFragment` streaming receive |
+| `WS.Deflate` | RFC 7692 over paszlib: raw deflate, sync flush, 4-byte tail, context takeover control, `TWSDeflater.CompressTo` buffer reuse, inflate output cap, and 512 KiB `DeflateShrinkFloor` memory shrink |
+| `WS.Protocol` | the sans-I/O machine above, including fragmented/streamed sends (`BeginMessage`/`SendFragment`/`EndMessage` with interleaved control frames), opt-in `OnFragment` streaming receive, and 512 KiB `BufferShrinkFloor` hysteresis (`FOut`/`FMsg`/`FCarry`, read via `OutCapacity`/`MsgCapacity`/`CarryCapacity`, shrink after 8 below-floor cycles or on idle via `TrimBuffers`, triggered automatically by `TWSServer.BufferTrimIdleMs` — default 5 s even with keepalive off — and by `TWSClient.ReadMessage` on timeout) |
 | `WS.Client.Connect` | client TCP resolution (`getaddrinfo`, `AF_UNSPEC`) and RFC 8305 Happy Eyeballs v2 connection racer: IPv6/IPv4 interleaving, 250 ms stagger (shortened when `ConnectTimeoutMs < 250 ms`), 10 ms minimum spacing, multi-socket `poll`/`select` readiness within one shared `ConnectTimeoutMs` deadline |
-| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` inside the read that completed them; a failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` raises only `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the 101 wait and the close echo — over `wss://` the last two bound only the wait for the first ciphertext, and the TLS handshake itself stays unbounded until it can run on a non-blocking socket and lwpt can disarm its deadline afterwards; plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Linux `wss://` (lwpt's macOS and Windows TLS paths do not retry it), and reconnects release everything the previous connection held |
+| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` inside the read that completed them; a failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` raises only `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the 101 wait and the close echo — over `wss://` the last two bound only the wait for the first ciphertext, and the TLS handshake itself stays unbounded until it can run on a non-blocking socket and lwpt can disarm its deadline afterwards — and `BufferTrimIdleMs` (5 s by default) trims idle >512 KiB protocol buffers on bounded `ReadMessage` timeouts once the quiet window has elapsed (polls retain oversized buffers until the configured quiet window has elapsed, after which `ReadMessage(..., 0)` or short bounded reads can also trim them); plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Linux `wss://` (lwpt's macOS and Windows TLS paths do not retry it), and reconnects release everything the previous connection held |
 | `WS.Transport` | the completion-shaped transport contract (ADR-0001, ADR-0007): submit sends/closes, receive data/lifecycle completions on the transport's execution context (ADR-0003), gather send (`SupportsGather` / `SubmitSendV`, ADR-0004), `PeerAddress`/`PeerPort` formatting (`WSFormatIPv4`/`WSFormatIPv6` normalizing `::ffff:a.b.c.d`), `PendingBytes`, `PollInbound` (non-blocking inbound drain before idle close, #101), `ReloadTls(APkcs12Path, APassphrase)`, `EWSTransport` error propagation out of `Run`, `IsStopped`, and `WSParseBindAddress` |
 | `WS.Transport.ConnMap` | O(1) open-addressed connection-ID lookup table used by all three transports and `TWSServer` |
 | `WS.Transport.BufferPool` | lock-free / single-thread slab pool for IOCP send (256 KiB) and receive (64 KiB) buffers |
@@ -94,23 +94,27 @@ are outside this policy: an exception there is a refusal.
 
 ### Session clocks and the sweeper
 
-`HandshakeTimeoutMs`, `CloseTimeoutMs`, `IdleTimeoutMs` and `PingIntervalMs`
-are session clocks. Each connection keeps its deadline and its ping due
-time in `WSMonotonicMs` milliseconds and writes them only on its own
-execution context. Each `TWSServer` owns one sweeper thread, started by the
-constructor and joined first by `Destroy`. Every 100 ms (`SweepIntervalMs`)
-it takes the registry lock, walks the live connections and compares each
-one's earliest due time with the clock. For a connection that is due and
-has no check queued, it posts `CheckClock` onto that connection's execution
-context through the transport's `SubmitPost`, the cross-thread hand-off
-behind `TWSConnection.Post`. The sweeper reads the due time without
-synchronizing with the connection and may see a stale value: a stale
-earlier value costs a spare check, and a stale later one defers the check
-to a following sweep. `CheckClock` re-reads the clocks on the
-connection's own context and does the work there: it drops a lapsed handshake, closes an
-idle connection with 1001, drops a lapsed close or drain, or sends a due
-ping. Clock events therefore keep ADR-0003's per-connection serialization
-on every transport. [ADR-0005](adr/0005-session-clock-sweeper-and-close-drain-budget.md)
+`HandshakeTimeoutMs`, `CloseTimeoutMs`, `IdleTimeoutMs`, `PingIntervalMs`
+and `BufferTrimIdleMs` are session clocks. Each connection keeps its
+deadline, its ping due time and (only while `HasOversizeBuffers` is True)
+its idle buffer-trim due time in `WSMonotonicMs` milliseconds and writes
+them only on its own execution context. Each `TWSServer` owns one sweeper
+thread, started by the constructor and joined first by `Destroy`. Every
+100 ms (`SweepIntervalMs`) it takes the registry lock, walks the live
+connections and compares each one's earliest due time with the clock. For
+a connection that is due and has no check queued, it posts `CheckClock`
+onto that connection's execution context through the transport's
+`SubmitPost`, the cross-thread hand-off behind `TWSConnection.Post`. The
+sweeper reads the due time without synchronizing with the connection and
+may see a stale value: a stale earlier value costs a spare check, and a
+stale later one defers the check to a following sweep. `CheckClock`
+re-reads the clocks on the connection's own context and does the work
+there: it drops a lapsed handshake, closes an idle connection with 1001,
+drops a lapsed close or drain, sends a due ping, or calls `TrimBuffers`
+to release idle >512 KiB protocol buffers once `BufferTrimIdleMs` has
+elapsed without traffic. Clock events therefore keep ADR-0003's
+per-connection serialization on every transport.
+[ADR-0005](adr/0005-session-clock-sweeper-and-close-drain-budget.md)
 records this decision.
 
 Two consequences follow. A clock acts up to one sweep interval late, or
@@ -119,7 +123,9 @@ connection's execution context is busy; on epoll and IOCP that context is
 the one `Run` thread every connection shares. When no connection has an
 armed clock (`FArmedClocks = 0`), the sweeper sleeps indefinitely on an
 event until a clock is armed or the server shuts down, incurring zero idle
-wakeups and zero idle lock contention (duetto#102).
+wakeups and zero idle lock contention (duetto#102); normal small-message
+traffic never arms `BufferTrimIdleMs`, so the idle sweeper stays parked
+unless a connection is holding an oversized (>512 KiB) buffer.
 
 ### Transport bounds
 

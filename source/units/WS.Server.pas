@@ -101,6 +101,7 @@ type
     // no connection carries an armed clock.
     FDeadline: QWord;
     FPingDue: QWord;
+    FTrimDue: QWord;
     FSweepAt: QWord;
     FSweepPosted: Boolean;
     FClockArmed: Boolean;
@@ -121,6 +122,7 @@ type
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
     procedure NoteActivity;
+    procedure UpdateTrimClock;
     procedure CheckClock(AConn: TWSConnection);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
     procedure ProtoFragment(AText, AFirst, AFinal: Boolean; P: PByte;
@@ -325,6 +327,7 @@ type
     FCloseTimeoutMs: Integer;
     FIdleTimeoutMs: Integer;
     FPingIntervalMs: Integer;
+    FBufferTrimIdleMs: Integer;
     FSweeper: TThread;
     FSweepWake: TEvent;
     FArmedClocks: LongInt;
@@ -495,6 +498,13 @@ type
     // thread is credited first (#101).
     property PingIntervalMs: Integer
       read FPingIntervalMs write FPingIntervalMs;
+    // Milliseconds of quiet after which a connection holding >512 KiB
+    // protocol buffers releases them via TWSProtocol.TrimBuffers (default
+    // 5 s; 0 = count-only hysteresis). Only armed for connections whose
+    // buffers currently exceed the shrink floor, so idle servers with
+    // small traffic still incur zero sweeper wakeups.
+    property BufferTrimIdleMs: Integer
+      read FBufferTrimIdleMs write FBufferTrimIdleMs;
 
     property OnMessage: TWSServerMessage read FOnMessage write FOnMessage;
     // Opt-in streaming receive callback (#42). When assigned, uncompressed
@@ -607,6 +617,7 @@ const
   RegistryGrowth = 64;
   DefaultHandshakeTimeoutMs = 10000;
   DefaultCloseTimeoutMs = 10000;
+  DefaultBufferTrimIdleMs = 5000;
   MinPendingOutput = 1024 * 1024;
   PendingOutputFactor = 4;
   // How often the sweeper looks for lapsed clocks. Coarse on purpose:
@@ -675,10 +686,11 @@ procedure TWSConnection.Reschedule;
 var
   Armed: Boolean;
 begin
-  if (FDeadline = 0) or ((FPingDue <> 0) and (FPingDue < FDeadline)) then
-    FSweepAt := FPingDue
-  else
-    FSweepAt := FDeadline;
+  FSweepAt := FDeadline;
+  if (FPingDue <> 0) and ((FSweepAt = 0) or (FPingDue < FSweepAt)) then
+    FSweepAt := FPingDue;
+  if (FTrimDue <> 0) and ((FSweepAt = 0) or (FTrimDue < FSweepAt)) then
+    FSweepAt := FTrimDue;
   Armed := FSweepAt <> 0;
   if Armed <> FClockArmed then
   begin
@@ -714,6 +726,7 @@ begin
   if FDropPending then Exit;
   FDropPending := True;
   FPingDue := 0;
+  FTrimDue := 0;
   ArmDeadline(FServer.FCloseTimeoutMs);
 end;
 
@@ -752,6 +765,20 @@ begin
   Reschedule;
 end;
 
+procedure TWSConnection.UpdateTrimClock;
+var
+  Oversize: Boolean;
+begin
+  Oversize := FProto.HasOversizeBuffers;
+  if (FTrimDue = 0) and (not Oversize) then Exit;
+  if (FState = wcsOpen) and (not FDropPending) and
+     (FServer.FBufferTrimIdleMs > 0) and Oversize then
+    FTrimDue := WSMonotonicMs + QWord(FServer.FBufferTrimIdleMs)
+  else
+    FTrimDue := 0;
+  Reschedule;
+end;
+
 // Posted by the sweeper; runs on this connection's execution context.
 // AConn is Self (the Post signature), kept for the method-pointer shape.
 procedure TWSConnection.CheckClock(AConn: TWSConnection);
@@ -761,6 +788,13 @@ begin
   FSweepPosted := False;
   if FDropping then Exit;
   Now_ := WSMonotonicMs;
+  if (FTrimDue <> 0) and (Now_ >= FTrimDue) then
+  begin
+    FTrimDue := 0;
+    if (FState = wcsOpen) and (FProto <> nil) then
+      FProto.TrimBuffers;
+    Reschedule;
+  end;
   if (FPingDue <> 0) and (Now_ >= FPingDue) then
   begin
     // One ping per quiet period: the next is scheduled by the peer's
@@ -1026,6 +1060,7 @@ begin
     FProto.SendClose(ACode, AReason);
     FState := wcsClosing;
     FPingDue := 0;
+    FTrimDue := 0;
     ArmDeadline(FServer.FCloseTimeoutMs);
     Result := FServer.FlushConn(Self);
   end;
@@ -1050,6 +1085,7 @@ begin
     FMaxPendingOutput := MinPendingOutput;
   FHandshakeTimeoutMs := DefaultHandshakeTimeoutMs;
   FCloseTimeoutMs := DefaultCloseTimeoutMs;
+  FBufferTrimIdleMs := DefaultBufferTrimIdleMs;
   FLock := TCriticalSection.Create;
   FSweepWake := TEvent.Create(nil, False, False, '');
   {$ifdef LINUX}
@@ -1471,6 +1507,7 @@ begin
   if (FMaxPendingOutput > 0) and not AConn.FDropPending
     and (AConn.FProto.OutPending > FMaxPendingOutput) then
     Exit(DropConn(AConn));
+  AConn.UpdateTrimClock;
 end;
 
 function TWSServer.FinishHandshake(AConn: TWSConnection;
@@ -1643,6 +1680,7 @@ begin
     Exit;
   end;
   if not FlushConn(AConn) then Exit;
+  AConn.UpdateTrimClock;
   if AConn.FProto.CloseDone then
   begin
     if AConn.FProto.OutPending = 0 then

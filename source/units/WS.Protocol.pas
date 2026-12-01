@@ -63,8 +63,11 @@ type
     // inbound reassembly
     FCarry: TBytes;            // partial header / control frame from prior Ingest
     FCarryLen: NativeInt;
+    FCarryPeak: NativeInt;
+    FCarrySmallClears: Integer;
     FMsg: TBytes;              // assembled uncompressed message
     FMsgLen: NativeInt;
+    FMsgSmallMsgs: Integer;
     FInMessage: Boolean;
     FMsgText: Boolean;
     FMsgCompressed: Boolean;
@@ -84,6 +87,8 @@ type
     // outbound queue
     FOut: TBytes;
     FOutOff, FOutLen: NativeInt;
+    FOutPeak: NativeInt;
+    FOutSmallDrains: Integer;
     FOutInFragment: Boolean;
     FOutFragText: Boolean;
     FOutFragStarted: Boolean;
@@ -161,6 +166,21 @@ type
     // OutConsume(however many the socket took).
     function OutPtr: PByte; inline;
     function OutPending: NativeInt; inline;
+    // Current backing-array capacities (in bytes) of the three reusable
+    // buffers; primarily for diagnostics and memory-hysteresis tests.
+    function OutCapacity: NativeInt; inline;
+    function MsgCapacity: NativeInt; inline;
+    function CarryCapacity: NativeInt; inline;
+
+    // Release any idle backing buffers (FOut, FMsg, FCarry) currently above
+    // the 512 KiB shrink floor. Safe to call between Ingest/send calls on
+    // idle connections so a one-off large spike is freed even if no further
+    // small messages arrive; in-use buffers are left untouched.
+    procedure TrimBuffers;
+    // True when any reusable buffer (FOut, FMsg, FCarry) currently exceeds
+    // the 512 KiB shrink floor, so the server only arms its idle trim timer
+    // for connections that actually hold a spike.
+    function HasOversizeBuffers: Boolean; inline;
 
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
@@ -206,11 +226,29 @@ implementation
 
 const
   // Release FOut / FMsg / FCarry back to nil once drained past this
-  // floor so a multi-megabyte message or backpressure spike does not
-  // pin megabytes for the rest of the connection's life, while normal
-  // payloads up to 256 KiB keep their steady-state buffer without
-  // reallocating per frame.
+  // floor after BufferShrinkHysteresis consecutive below-floor cycles so
+  // a one-off multi-megabyte spike does not pin megabytes forever while a
+  // sustained >512 KiB stream keeps its backing arrays warm without
+  // reallocating and page-faulting on every message.
   BufferShrinkFloor = 512 * 1024;
+  BufferShrinkHysteresis = 8;
+
+function ShouldShrinkBuffer(ACap, AUsed: NativeInt;
+  var ASmallCount: Integer): Boolean; inline;
+begin
+  Result := False;
+  if (ACap <= BufferShrinkFloor) or (AUsed > BufferShrinkFloor) then
+  begin
+    ASmallCount := 0;
+    Exit;
+  end;
+  Inc(ASmallCount);
+  if ASmallCount >= BufferShrinkHysteresis then
+  begin
+    ASmallCount := 0;
+    Result := True;
+  end;
+end;
 
 function WSValidCloseCode(ACode: Word): Boolean;
 begin
@@ -298,6 +336,51 @@ begin
   Result := FOutLen - FOutOff;
 end;
 
+function TWSProtocol.OutCapacity: NativeInt;
+begin
+  Result := Length(FOut);
+end;
+
+function TWSProtocol.MsgCapacity: NativeInt;
+begin
+  Result := Length(FMsg);
+end;
+
+function TWSProtocol.CarryCapacity: NativeInt;
+begin
+  Result := Length(FCarry);
+end;
+
+procedure TWSProtocol.TrimBuffers;
+begin
+  if (FOutLen = FOutOff) and (Length(FOut) > BufferShrinkFloor) then
+  begin
+    FOut := nil;
+    FOutOff := 0;
+    FOutLen := 0;
+    FOutPeak := 0;
+    FOutSmallDrains := 0;
+  end;
+  if (not FInMessage) and (FMsgLen = 0) and (Length(FMsg) > BufferShrinkFloor) then
+  begin
+    FMsg := nil;
+    FMsgSmallMsgs := 0;
+  end;
+  if (FCarryLen = 0) and (Length(FCarry) > BufferShrinkFloor) then
+  begin
+    FCarry := nil;
+    FCarryPeak := 0;
+    FCarrySmallClears := 0;
+  end;
+end;
+
+function TWSProtocol.HasOversizeBuffers: Boolean;
+begin
+  Result := (Length(FOut) > BufferShrinkFloor) or
+    (Length(FMsg) > BufferShrinkFloor) or
+    (Length(FCarry) > BufferShrinkFloor);
+end;
+
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
   out AHdr: TWSFrameHeaderBuf): Integer;
 const
@@ -333,7 +416,9 @@ begin
   begin
     FOutOff := 0;
     FOutLen := 0;
-    if Length(FOut) > BufferShrinkFloor then FOut := nil;
+    if ShouldShrinkBuffer(Length(FOut), FOutPeak, FOutSmallDrains) then
+      FOut := nil;
+    FOutPeak := 0;
   end;
 end;
 
@@ -359,6 +444,7 @@ begin
   Need := FOutLen + ALen;
   if Need > Length(FOut) then
     SetLength(FOut, Need + Need shr 1 + 256);
+  if Need > FOutPeak then FOutPeak := Need;
   Result := @FOut[FOutLen];
   FOutLen := Need;
 end;
@@ -600,8 +686,11 @@ begin
   FInMessage := False;
   FMsgLen := 0;
   if Assigned(FOnMessage) then FOnMessage(FMsgText, P, ALen);
-  // Release spike assembly buffer after delivery (P may point into FMsg).
-  if (FMsgLen = 0) and (Length(FMsg) > BufferShrinkFloor) then FMsg := nil;
+  // Release a spike assembly buffer after consecutive small messages
+  // (P may point into FMsg during FOnMessage above). FCarry hysteresis is
+  // owned by ClearCarry at the end of Ingest.
+  if (FMsgLen = 0) and ShouldShrinkBuffer(Length(FMsg), ALen, FMsgSmallMsgs) then
+    FMsg := nil;
 end;
 
 // An uncompressed message whose whole payload is one final frame sitting
@@ -770,7 +859,9 @@ end;
 procedure TWSProtocol.ClearCarry;
 begin
   FCarryLen := 0;
-  if Length(FCarry) > BufferShrinkFloor then FCarry := nil;
+  if ShouldShrinkBuffer(Length(FCarry), FCarryPeak, FCarrySmallClears) then
+    FCarry := nil;
+  FCarryPeak := 0;
 end;
 
 function TWSProtocol.Ingest(P: PByte; ALen: NativeInt): Boolean;
@@ -788,6 +879,7 @@ var
     if (N > 0) and (ASrc <> @FCarry[0]) then
       Move(ASrc^, FCarry[0], N);
     FCarryLen := N;
+    if N > FCarryPeak then FCarryPeak := N;
   end;
 
 begin
@@ -807,6 +899,7 @@ begin
       SetLength(FCarry, FCarryLen + ALen);
     MovePayload(P, @FCarry[FCarryLen], ALen);
     Inc(FCarryLen, ALen);
+    if FCarryLen > FCarryPeak then FCarryPeak := FCarryLen;
     Work := @FCarry[0];
     WLen := FCarryLen;
     FromCarry := True;
