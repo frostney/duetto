@@ -5569,13 +5569,16 @@ begin
 end;
 
 procedure TApiHost.HandleOpen(AConn: TWSConnection);
+var
+  BigPayload: RawByteString;
 begin
   SeenOpenPeer := AConn.PeerAddress;
   SeenOpenPort := AConn.PeerPort;
   SeenPath := AConn.Path;
   SeenSubproto := AConn.Subprotocol;
   // Server-initiated Ping (#41) and fragmented reply (#42); verify misuse
-  // fails loudly with EWSProtocol instead of silently dropping.
+  // fails loudly with EWSProtocol instead of silently dropping. Use a
+  // >= 1024-byte payload mid-fragment so the gather-send path is exercised.
   AConn.Ping('srv-ping');
   try
     AConn.Ping(StringOfChar('x', 126));
@@ -5585,8 +5588,9 @@ begin
   if AConn.BeginMessage(True) then
   begin
     AConn.SendFragment(PByte(@RawByteString('frag-')[1]), 5, False);
+    BigPayload := StringOfChar('b', 1024);
     try
-      AConn.SendText(PByte(@RawByteString('bad')[1]), 3);
+      AConn.SendText(PByte(@BigPayload[1]), Length(BigPayload));
     except
       on EWSProtocol do MidFragRejected := True;
     end;

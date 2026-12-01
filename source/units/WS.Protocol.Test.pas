@@ -1805,6 +1805,39 @@ begin
       on EWSProtocol do RaisedPong := True;
     end;
     Expect<Boolean>(RaisedPong).ToBe(True);
+
+    // Negative lengths must also raise EWSProtocol rather than wrapping to UInt64.
+    RaisedText := False;
+    try
+      C.SendText(nil, -1);
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], -1);
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    RaisedPing := False;
+    try
+      C.SendPing(nil, -1);
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(nil, -1);
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
   finally
     C.Free; S.Free; SS.Free;
   end;

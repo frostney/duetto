@@ -38,6 +38,8 @@ const
   // peer that exceeds it is failed with 1009. TWSProtocol, TWSClient and
   // TWSServer all default to it.
   WS_DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
+  // RFC 6455 §5.5 maximum payload length of any control frame (ping/pong/close).
+  WS_MAX_CONTROL_PAYLOAD = 125;
 
 type
   EWSProtocol = class(Exception);
@@ -137,7 +139,7 @@ type
 
     // Whole-message sends. Raise EWSProtocol if a fragmented BeginMessage
     // stream is open (use SendFragment/EndMessage to finish it) or ALen < 0.
-    // Once a close frame has been queued, calls are a no-op.
+    // Valid calls are no-ops after a close is queued; misuse raises regardless.
     procedure SendText(const S: RawByteString); overload;
     procedure SendText(P: PByte; ALen: NativeInt); overload;
     procedure SendBinary(P: PByte; ALen: NativeInt);
@@ -149,7 +151,8 @@ type
       AFinal: Boolean = False): Boolean;
     function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
     // Control frames (RFC 6455 §5.5). Raise EWSProtocol if ALen < 0 or
-    // ALen > 125; once a close frame has been queued, calls are a no-op.
+    // ALen > WS_MAX_CONTROL_PAYLOAD; valid calls are no-ops after a close
+    // is queued, while misuse raises regardless.
     procedure SendPing(P: PByte; ALen: NativeInt);
     procedure SendPong(P: PByte; ALen: NativeInt);
     // ACode is reported locally as CloseCode as given; on the wire only
@@ -207,6 +210,11 @@ type
 // 1004/1005/1006/1015 are reserved for local reporting only; 1012-1014
 // were registered post-RFC (load balancer signals) and are accepted.
 function WSValidCloseCode(ACode: Word): Boolean;
+// Validate outbound payload lengths against RFC 6455 rules; raise
+// EWSProtocol on violation so neither WS.Protocol nor WS.Server duplicates
+// the checks or error text.
+procedure WSValidateDataLength(ALen: NativeInt);
+procedure WSValidateControlLength(ALen: NativeInt);
 
 implementation
 
@@ -226,6 +234,18 @@ begin
   else
     Result := False;
   end;
+end;
+
+procedure WSValidateDataLength(ALen: NativeInt);
+begin
+  if ALen < 0 then
+    raise EWSProtocol.Create('data message length cannot be negative');
+end;
+
+procedure WSValidateControlLength(ALen: NativeInt);
+begin
+  if (ALen < 0) or (ALen > WS_MAX_CONTROL_PAYLOAD) then
+    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
 end;
 
 { TWSProtocol }
@@ -412,8 +432,7 @@ var
   ZP: PByte;
   ZLen: NativeInt;
 begin
-  if ALen < 0 then
-    raise EWSProtocol.Create('data message length cannot be negative');
+  WSValidateDataLength(ALen);
   if FOutInFragment then
     raise EWSProtocol.Create(
       'cannot send whole data message while a fragmented message is open');
@@ -480,16 +499,14 @@ end;
 
 procedure TWSProtocol.SendPing(P: PByte; ALen: NativeInt);
 begin
-  if (ALen < 0) or (ALen > 125) then
-    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+  WSValidateControlLength(ALen);
   if not FCloseSent then
     SendFrame(WS_OP_PING, False, P, ALen);
 end;
 
 procedure TWSProtocol.SendPong(P: PByte; ALen: NativeInt);
 begin
-  if (ALen < 0) or (ALen > 125) then
-    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+  WSValidateControlLength(ALen);
   if not FCloseSent then
     SendFrame(WS_OP_PONG, False, P, ALen);
 end;

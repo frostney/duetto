@@ -154,22 +154,24 @@ type
     // True is a liveness signal, NOT a delivery or queueing one: it is
     // also what you get when the call did nothing at all (state is not
     // wcsOpen — still handshaking, or already closing) and when the
-    // protocol layer discarded the message after a close was queued. The
-    // only thing this result reports is False = dropped; if you need to
-    // know that bytes were actually queued, track it at the protocol
-    // layer, not here. Inside your own OnClientClose handler the
-    // connection is already being dropped, so these return False
-    // without queueing anything.
+    // protocol layer discarded the message after a close was queued or
+    // the permessage-deflate compressor failed. The only thing this result
+    // reports is False = dropped; if you need to know that bytes were
+    // actually queued, track it at the protocol layer, not here. Inside
+    // your own OnClientClose handler the connection is already being
+    // dropped, so these return False without queueing anything.
     //
     // Caller misuse never drops silently: calling SendText/SendBinary
-    // while a fragmented BeginMessage stream is open, or passing ALen < 0,
+    // while the connection is open and a fragmented BeginMessage stream is
+    // active, or passing ALen < 0 whenever the connection is not dropping,
     // raises EWSProtocol (which TWSServer's handler fault containment
     // turns into a 1011 close + OnError unless caught).
     function SendText(P: PByte; ALen: NativeInt): Boolean;
     function SendBinary(P: PByte; ALen: NativeInt): Boolean;
     // Queue and flush an application-initiated WebSocket Ping frame (#41).
     // Follows the same Boolean liveness contract as SendText/SendBinary;
-    // raises EWSProtocol if ALen < 0 or ALen > 125 (RFC 6455 §5.5).
+    // raises EWSProtocol if ALen < 0 or ALen > WS_MAX_CONTROL_PAYLOAD
+    // (RFC 6455 §5.5) whenever the connection is not dropping.
     function Ping(P: PByte; ALen: NativeInt): Boolean; overload;
     function Ping(const APayload: RawByteString = ''): Boolean; overload;
     // Fragmented / streamed send (#42). Control frames (Ping/Close) may
@@ -899,8 +901,7 @@ begin
   // report the drop without touching it — a flush here would re-enter
   // DropConn and free the object a second time.
   if FDropping then Exit(False);
-  if ALen < 0 then
-    raise EWSProtocol.Create('data message length cannot be negative');
+  WSValidateDataLength(ALen);
   Result := True;
   if FState <> wcsOpen then Exit;
   HLen := 0;
@@ -944,8 +945,7 @@ end;
 function TWSConnection.Ping(P: PByte; ALen: NativeInt): Boolean;
 begin
   if FDropping then Exit(False);
-  if (ALen < 0) or (ALen > 125) then
-    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+  WSValidateControlLength(ALen);
   Result := True;
   if FState <> wcsOpen then Exit;
   FProto.SendPing(P, ALen);
