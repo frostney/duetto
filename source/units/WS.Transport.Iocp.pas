@@ -41,7 +41,7 @@ unit WS.Transport.Iocp;
 //   - a deferred close: close_notify has to reach the socket before the
 //     FIN, which can outlive the SubmitClose that asked for it.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -183,8 +183,8 @@ type
     procedure HandleSendCompletionTls(AConn: TWSIocpConn);
     function PostSendReady(AConn: TWSIocpConn): Boolean;
     procedure DeliverSendReady(AConnId: NativeUInt);
-    procedure SweepTlsDeadlines(ANowTick: QWord);
-    procedure MaybeSweepTlsDeadlines;
+    procedure SweepDeadlines(ANowTick: QWord);
+    procedure MaybeSweepDeadlines;
     function DeadlineBoundedWait(ATimeout: DWORD): DWORD;
     procedure WaitAndDispatch(ATimeout: DWORD);
     procedure DeliverPosts(AChain: PWSPostNode; ADropped: Boolean);
@@ -230,7 +230,7 @@ const
   // Granularity of the deadline sweep. Only ever shortens a wait that
   // would otherwise park, and only while at least one connection carries
   // a deadline — a TLS handshake pending, or a close draining.
-  TlsDeadlinePollMs = 100;
+  DeadlinePollMs = 100;
   // How long the listener stays unarmed after AcceptEx (or the accept
   // socket's creation) failed for want of a resource. Short: the kernel
   // backlog is still completing handshakes meanwhile.
@@ -1307,7 +1307,7 @@ end;
 // test it, while epoll untracks synchronously and has nothing to test.
 // The reap condition matches too: a session that is dead can never
 // activate, so it leaves on the same pass a timed-out one does.
-procedure TWSIocpTransport.SweepTlsDeadlines(ANowTick: QWord);
+procedure TWSIocpTransport.SweepDeadlines(ANowTick: QWord);
 var
   I: Integer;
   Conn: TWSIocpConn;
@@ -1338,7 +1338,7 @@ begin
     // connection. Untrack then swaps the tail entry into that connection's
     // slot; if the slot sits BELOW I it is an unvisited entry landing in
     // an already-swept position, so it is missed for this pass. That costs
-    // it at most one sweep interval (TlsDeadlinePollMs, 100 ms) before the
+    // it at most one sweep interval (DeadlinePollMs, 100 ms) before the
     // next scan catches it — a bounded delay on a deadline that is seconds
     // long, not a leak. A precise fix would need a visited set or a second
     // pass, neither worth the cost against a 100 ms slip.
@@ -1350,19 +1350,19 @@ end;
 // completion is O(N) per completion — and under handshake churn
 // FTimedCount is permanently positive, so "only while a deadline
 // exists" is no bound at all. Gate it on the clock instead: the
-// deadline resolution is TlsDeadlinePollMs either way (that is already
+// deadline resolution is DeadlinePollMs either way (that is already
 // the GetQueuedCompletionStatus bound a live deadline imposes), so
 // amortizing to one scan per poll interval costs nothing and removes
 // the per-completion cost.
-procedure TWSIocpTransport.MaybeSweepTlsDeadlines;
+procedure TWSIocpTransport.MaybeSweepDeadlines;
 var
   NowTick: QWord;
 begin
   if FTimedCount <= 0 then Exit;
   NowTick := WSMonotonicMs;
   if NowTick < FNextSweepTick then Exit;
-  FNextSweepTick := NowTick + QWord(TlsDeadlinePollMs);
-  SweepTlsDeadlines(NowTick);
+  FNextSweepTick := NowTick + QWord(DeadlinePollMs);
+  SweepDeadlines(NowTick);
 end;
 
 procedure TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD);
@@ -1535,8 +1535,8 @@ begin
     if (Result = InfiniteWait) or (Result > DWORD(AcceptBackoffMs)) then
       Result := DWORD(AcceptBackoffMs);
   if FTimedCount <= 0 then Exit;
-  if (Result = InfiniteWait) or (Result > DWORD(TlsDeadlinePollMs)) then
-    Result := DWORD(TlsDeadlinePollMs);
+  if (Result = InfiniteWait) or (Result > DWORD(DeadlinePollMs)) then
+    Result := DWORD(DeadlinePollMs);
 end;
 
 // A backed-off listener is re-armed from the completion thread once
@@ -1557,14 +1557,14 @@ begin
       WaitAndDispatch(DeadlineBoundedWait(InfiniteWait));
       MaybeRearmAccept;
       SweepPosts;
-      MaybeSweepTlsDeadlines;
+      MaybeSweepDeadlines;
     until not FRunning
   else
   begin
     WaitAndDispatch(DeadlineBoundedWait(DWORD(ATimeoutMs)));
     MaybeRearmAccept;
     SweepPosts;
-    MaybeSweepTlsDeadlines;
+    MaybeSweepDeadlines;
   end;
 end;
 

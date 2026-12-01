@@ -33,7 +33,7 @@ unit WS.Url;
 //   path or query, so a URL cannot inject header lines (CR/LF) or split
 //   the request line. Other path and query bytes are sent as given.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

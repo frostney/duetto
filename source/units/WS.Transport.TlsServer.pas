@@ -76,7 +76,7 @@ unit WS.Transport.TlsServer;
 // checks DeadlineExpired from its event loop; the budget is enforced
 // inside Ingest.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

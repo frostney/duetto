@@ -25,7 +25,7 @@
 
 program WS.Handshake.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,

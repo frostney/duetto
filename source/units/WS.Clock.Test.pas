@@ -5,7 +5,7 @@
 
 program WS.Clock.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,

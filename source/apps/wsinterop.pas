@@ -43,7 +43,7 @@ program wsinterop;
 //
 // Exit 0 = every check passed.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
@@ -182,7 +182,7 @@ type
   // only between checks.
   TFaultHost = class
   public
-    Opens, Closes, Errors, Matched: LongInt;
+    Opens, Closes, Errors, Matched, PipelinedAfterFault: LongInt;
     RaiseOnOpen: Boolean;
     // OnError rethrows the exception it was handed ("log and rethrow").
     ReraiseOnError: Boolean;
@@ -559,6 +559,7 @@ begin
     AConn.Post(RaiseFromPost)
   else
   begin
+    if Cue = 'after-fault' then InterLockedIncrement(PipelinedAfterFault);
     if Cue = FaultCueClose then AConn.UserData := @CloseMark;
     AConn.SendText(P, Len); // echo; for the close cue, the go-ahead
   end;
@@ -3389,10 +3390,62 @@ end;
 // rethrows what it was handed.
 const
   // OnMessage, OnMessage with OnError rethrowing, OnOpen, a Post proc,
-  // OnClientClose.
-  FaultSectionCases = 5;
+  // pipelined 3-frame mid-read raise (#102), OnClientClose.
+  FaultSectionCases = 6;
   // The bystander plus one connection per case.
   FaultSectionOpens = FaultSectionCases + 1;
+
+// Build three masked client text frames into one raw buffer so a single
+// socket send delivers them in one read: frame 1 echoes, frame 2 raises,
+// frame 3 ('after-fault') must never be delivered (#102).
+function PipelinedFaultCase(AHost: TFaultHost; APort: Word): Boolean;
+var
+  Fd: Tsocket;
+  Wire, Resp, FirstPayload: RawByteString;
+  Before: LongInt;
+  R: TWSParseResult;
+  H: TWSFrameHeader;
+  Off, CloseCode: Integer;
+  Eof, GotFirstEcho, GotClose1011: Boolean;
+begin
+  Result := False;
+  Before := AHost.Matched;
+  Fd := RawUpgraded(APort);
+  if Fd < 0 then Exit;
+  try
+    Wire := BuildFrameBytes(WS_OP_TEXT, 'before-fault', True) +
+      BuildFrameBytes(WS_OP_TEXT, FaultCueMessage, True) +
+      BuildFrameBytes(WS_OP_TEXT, 'after-fault', True);
+    if fpSend(Fd, @Wire[1], Length(Wire), 0) <> Length(Wire) then Exit;
+
+    Resp := RawReadToEof(Fd, Eof);
+    GotFirstEcho := False;
+    GotClose1011 := False;
+    Off := 0;
+    while Off < Length(Resp) do
+    begin
+      R := ParseFrameHeader(PByte(@Resp[Off + 1]), Length(Resp) - Off, H);
+      if R <> wprOK then Break;
+      if Off + H.HeaderLen + NativeInt(H.PayloadLen) > Length(Resp) then Break;
+      if H.Opcode = WS_OP_TEXT then
+      begin
+        FirstPayload := Copy(Resp, Off + H.HeaderLen + 1, H.PayloadLen);
+        if FirstPayload = 'before-fault' then GotFirstEcho := True;
+      end
+      else if (H.Opcode = WS_OP_CLOSE) and (H.PayloadLen >= 2) then
+      begin
+        CloseCode := (Ord(Resp[Off + H.HeaderLen + 1]) shl 8) or
+          Ord(Resp[Off + H.HeaderLen + 2]);
+        if CloseCode = 1011 then GotClose1011 := True;
+      end;
+      Inc(Off, H.HeaderLen + NativeInt(H.PayloadLen));
+    end;
+    Result := Eof and GotFirstEcho and GotClose1011 and
+      (AHost.Matched = Before + 1) and (AHost.PipelinedAfterFault = 0);
+  finally
+    CloseSocket(Fd);
+  end;
+end;
 
 // One raising case on a fresh connection: send ACue ('' = none, the raise
 // is OnOpen's), then expect the server's 1011 and exactly one more
@@ -3460,6 +3513,9 @@ begin
   Check(FaultCase(Host, Port, FaultCuePost),
     'raising Post proc: its peer sees 1011, OnError gets that connection ' +
     'and exception');
+  Check(PipelinedFaultCase(Host, Port),
+    'raising mid-read across 3 pipelined frames: frame 1 echoes, 1011 sent, ' +
+    'frame 3 never delivered');
 
   // The cue marks the connection (its echo is the go-ahead), then a
   // clean close lets OnClientClose raise: nothing left to close, but

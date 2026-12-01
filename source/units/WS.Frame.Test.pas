@@ -10,7 +10,7 @@
 
 program WS.Frame.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -309,9 +309,14 @@ begin
       ApplyMask(@C[0], Len, Key, Off);
       if not CompareMem(@A[0], @B[0], SizeOf(Src)) then Inc(Mismatch);
       if not CompareMem(@A[0], @C[0], SizeOf(Src)) then Inc(Mismatch);
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
       Move(Src, B, SizeOf(Src));
       UnmaskSSE2(@B[0], Len, RotKey);
+      if not CompareMem(@A[0], @B[0], SizeOf(Src)) then Inc(Mismatch);
+{$endif}
+{$ifdef CPUAARCH64}
+      Move(Src, B, SizeOf(Src));
+      UnmaskAArch64(@B[0], Len, RotKey);
       if not CompareMem(@A[0], @B[0], SizeOf(Src)) then Inc(Mismatch);
 {$endif}
     end;
@@ -379,9 +384,13 @@ begin
   UnmaskCopyU64(@B, @C, 0, $FFFFFFFF);
   ApplyMaskCopy(@B, @C, 0, $FFFFFFFF, 3);
   MovePayload(@B, @C, 0);
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
   UnmaskSSE2(@B, 0, $FFFFFFFF);
   UnmaskCopySSE2(@B, @C, 0, $FFFFFFFF);
+{$endif}
+{$ifdef CPUAARCH64}
+  UnmaskAArch64(@B, 0, $FFFFFFFF);
+  UnmaskCopyAArch64(@B, @C, 0, $FFFFFFFF);
 {$endif}
   Expect<Integer>(B).ToBe($42);
   Expect<Integer>(C).ToBe($24);
@@ -483,9 +492,14 @@ begin
         FillChar(Dst, SizeOf(Dst), Guard);
         UnmaskCopyU64(@Src[SrcAt], @Dst[4], Len, RotKey);
         Check;
-{$if defined(CPUX86_64) and defined(LINUX)}
+{$if defined(CPUX86_64) and (defined(UNIX) or defined(WINDOWS))}
         FillChar(Dst, SizeOf(Dst), Guard);
         UnmaskCopySSE2(@Src[SrcAt], @Dst[4], Len, RotKey);
+        Check;
+{$endif}
+{$ifdef CPUAARCH64}
+        FillChar(Dst, SizeOf(Dst), Guard);
+        UnmaskCopyAArch64(@Src[SrcAt], @Dst[4], Len, RotKey);
         Check;
 {$endif}
       end;

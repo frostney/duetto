@@ -8,7 +8,7 @@
 
 program WS.Deflate.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -26,6 +26,7 @@ type
     procedure TestZeros1M;
     procedure TestChunkedFeed;
     procedure TestIncompressibleSingleFeed;
+    procedure TestCompressToReuse;
   end;
 
   TDeflateTakeover = class(TTestSuite)
@@ -448,6 +449,38 @@ begin
   end;
 end;
 
+procedure TDeflateRoundTrip.TestCompressToReuse;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  S: AnsiString;
+  OutPtr: PByte;
+  OutLen: NativeInt;
+  I: Integer;
+begin
+  S := 'reusable scratch buffer payload repeated repeated repeated';
+  C := TWSDeflater.Create(15, False);
+  D := TWSInflater.Create(15, False, 1 shl 20);
+  try
+    for I := 1 to 3 do
+    begin
+      Expect<Boolean>(C.CompressTo(@S[1], Length(S), OutPtr, OutLen)).ToBe(True);
+      Expect<Boolean>(OutLen > 0).ToBe(True);
+      D.BeginMessage;
+      Expect<Boolean>(D.Feed(OutPtr, OutLen)).ToBe(True);
+      Expect<Boolean>(D.Finish).ToBe(True);
+      Expect<Integer>(Integer(D.OutSize)).ToBe(Length(S));
+      Expect<Boolean>(CompareMem(@S[1], @D.OutData[0], Length(S))).ToBe(True);
+    end;
+    Expect<Boolean>(C.CompressTo(nil, 0, OutPtr, OutLen)).ToBe(True);
+    Expect<Integer>(Integer(OutLen)).ToBe(1);
+    Expect<Integer>(OutPtr^).ToBe($00);
+  finally
+    C.Free;
+    D.Free;
+  end;
+end;
+
 procedure TDeflateRoundTrip.SetupTests;
 begin
   Test('empty message is #$00 and round-trips',  TestEmptyMessage);
@@ -456,6 +489,7 @@ begin
   Test('1 MB zeros round trip + ratio sanity',   TestZeros1M);
   Test('chunked Feed at every split',            TestChunkedFeed);
   Test('incompressible message in one Feed',     TestIncompressibleSingleFeed);
+  Test('CompressTo reuses buffer across calls',  TestCompressToReuse);
 end;
 
 procedure TDeflateTakeover.SetupTests;

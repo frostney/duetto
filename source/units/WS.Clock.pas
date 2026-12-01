@@ -12,7 +12,7 @@ unit WS.Clock;
 // at once, so Darwin reads CLOCK_UPTIME_RAW instead (the mach_absolute_time
 // clock, which like Linux's CLOCK_MONOTONIC does not advance in sleep).
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

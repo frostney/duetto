@@ -16,7 +16,7 @@
 
 program WS.Protocol.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,

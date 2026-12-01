@@ -10,7 +10,7 @@
 
 program WS.Transport.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,

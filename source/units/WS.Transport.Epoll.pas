@@ -44,7 +44,7 @@ unit WS.Transport.Epoll;
 //     which ends in a half-close plus an inbound drain rather than a
 //     bare close() — see FinishDeferredClose.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -159,8 +159,8 @@ type
     procedure HandleTlsClosingEvent(AConn: TWSEpollConn; AEvents: Cardinal);
     procedure DrainClosingInput(AConn: TWSEpollConn);
     function DriveTlsWritable(AConn: TWSEpollConn): Boolean;
-    procedure SweepTlsDeadlines(ANowTick: QWord);
-    procedure MaybeSweepTlsDeadlines;
+    procedure SweepDeadlines(ANowTick: QWord);
+    procedure MaybeSweepDeadlines;
     procedure RemoteClosed(AConn: TWSEpollConn);
     procedure DeliverPosts(AChain: PWSPostNode; ADropped: Boolean);
   public
@@ -185,10 +185,10 @@ implementation
 const
   ConnTableGrowth = 64;
   EFD_NONBLOCK = $800;
-  // Granularity of the TLS deadline sweep. Only ever shortens an
+  // Granularity of the deadline sweep. Only ever shortens an
   // epoll_wait that would otherwise park, and only while at least one
   // connection carries a deadline — a plaintext listener never sees it.
-  TlsDeadlinePollMs = 100;
+  DeadlinePollMs = 100;
   // Full-length reads one readiness event may take before the reactor
   // moves on to the rest of the batch: 4 x 256 KB on a non-TLS
   // connection, 4 x the encrypted-input watermark under TLS. Level-
@@ -1264,7 +1264,7 @@ end;
 // is by construction not reaped and needs no test. The reap condition
 // matches too: a session that is dead can never activate, so it leaves
 // on the same pass a timed-out one does.
-procedure TWSEpollTransport.SweepTlsDeadlines(ANowTick: QWord);
+procedure TWSEpollTransport.SweepDeadlines(ANowTick: QWord);
 var
   I: Integer;
   Conn: TWSEpollConn;
@@ -1286,18 +1286,18 @@ end;
 // epoll_wait batch is O(table) per batch — and under handshake churn
 // FTimedCount is permanently positive, so "only while a deadline
 // exists" is no bound at all. Gate it on the clock instead: the
-// deadline resolution is TlsDeadlinePollMs either way (that is already
+// deadline resolution is DeadlinePollMs either way (that is already
 // the epoll_wait bound a live deadline imposes), so amortizing to one
 // scan per poll interval costs nothing and removes the per-batch cost.
-procedure TWSEpollTransport.MaybeSweepTlsDeadlines;
+procedure TWSEpollTransport.MaybeSweepDeadlines;
 var
   NowTick: QWord;
 begin
   if FTimedCount <= 0 then Exit;
   NowTick := WSMonotonicMs;
   if NowTick < FNextSweepTick then Exit;
-  FNextSweepTick := NowTick + QWord(TlsDeadlinePollMs);
-  SweepTlsDeadlines(NowTick);
+  FNextSweepTick := NowTick + QWord(DeadlinePollMs);
+  SweepDeadlines(NowTick);
 end;
 
 procedure TWSEpollTransport.Run(ATimeoutMs: Integer);
@@ -1316,7 +1316,7 @@ begin
     // FTimedCount is always zero and the wait is untouched.
     Wait := ATimeoutMs;
     if FTimedCount > 0 then
-      if (Wait < 0) or (Wait > TlsDeadlinePollMs) then Wait := TlsDeadlinePollMs;
+      if (Wait < 0) or (Wait > DeadlinePollMs) then Wait := DeadlinePollMs;
     // A backed-off listener needs the same courtesy: wake in time to
     // put it back.
     if FAcceptBackoffUntil <> 0 then
@@ -1376,7 +1376,7 @@ begin
       if (Evs[I].events and EPOLLIN) <> 0 then
         HandleReadable(Conn);
     end;
-    MaybeSweepTlsDeadlines;
+    MaybeSweepDeadlines;
     // Wake-independent backstop (once per batch, never per event): a
     // post whose eventfd wake was lost, or that landed after this
     // round's drain, is picked up on the next readiness event. Not

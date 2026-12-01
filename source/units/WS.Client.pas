@@ -35,7 +35,7 @@ unit WS.Client;
 // until lwpt sends with MSG_NOSIGNAL (duetto#79). A Linux process using
 // wss:// should ignore SIGPIPE until then.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

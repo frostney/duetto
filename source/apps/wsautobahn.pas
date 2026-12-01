@@ -15,7 +15,7 @@ program wsautobahn;
 // failure mid-case (1002/1007/1009 from our own machine) is the correct
 // behaviour for many cases.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   Classes, SysUtils,

@@ -12,7 +12,7 @@
 
 program WS.Transport.PostQueue.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   {$ifdef UNIX} cthreads, {$endif}

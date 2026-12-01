@@ -40,7 +40,7 @@ unit WS.Transport;
 // returns (remote close / transport error) the same applies. Neither
 // the connection object nor the OnData buffer may be touched afterwards.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 

@@ -32,7 +32,7 @@ unit WS.Server;
 // OnClientClose, a Post proc) is caught where this unit called it and
 // costs only that connection — see TWSServer.OnError.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -88,16 +88,21 @@ type
     // the handshake, answered a close, read a draining response, sent
     // any byte at all when idle timing is on); FPingDue is when the
     // keepalive ping goes out; 0 = not armed. FSweepAt is the earlier
-    // of the two and the one field the sweeper thread reads — racily,
-    // by design: a torn or stale read only costs a spare post, because
-    // the posted check re-judges against the authoritative values on
-    // this context. FSweepPosted keeps the sweeper from re-posting an
-    // already queued check; it is set right before each post and
-    // cleared by that post's proc before it judges anything.
+    // of the two and the one field the sweeper thread reads without
+    // synchronizing with this context: a stale earlier read costs a
+    // spare post, and a stale later one defers the check to a later
+    // sweep (the posted check re-judges against the authoritative
+    // values on this context). FSweepPosted keeps the sweeper from
+    // re-posting an already queued check; it is set right before each
+    // post and cleared by that post's proc before it judges anything.
+    // FClockArmed tracks whether this connection currently contributes
+    // to FServer.FArmedClocks so the sweeper sleeps without waking when
+    // no connection carries an armed clock.
     FDeadline: QWord;
     FPingDue: QWord;
     FSweepAt: QWord;
     FSweepPosted: Boolean;
+    FClockArmed: Boolean;
     // Own slot in FServer.FRegistry, or -1 when unregistered (set at
     // construction, before the object is reachable). Once registered,
     // written and read only under FServer.FLock; makes the Post
@@ -272,6 +277,7 @@ type
     FPingIntervalMs: Integer;
     FSweeper: TThread;
     FSweepWake: TEvent;
+    FArmedClocks: LongInt;
     FStarted: Boolean;
 
     procedure RegistryAdd(AConn: TWSConnection);
@@ -563,6 +569,11 @@ end;
 
 destructor TWSConnection.Destroy;
 begin
+  if FClockArmed and (FServer <> nil) then
+  begin
+    FClockArmed := False;
+    InterLockedDecrement(FServer.FArmedClocks);
+  end;
   FProto.Free;
   inherited;
 end;
@@ -573,11 +584,28 @@ begin
 end;
 
 procedure TWSConnection.Reschedule;
+var
+  Armed: Boolean;
 begin
   if (FDeadline = 0) or ((FPingDue <> 0) and (FPingDue < FDeadline)) then
     FSweepAt := FPingDue
   else
     FSweepAt := FDeadline;
+  Armed := FSweepAt <> 0;
+  if Armed <> FClockArmed then
+  begin
+    FClockArmed := Armed;
+    if FServer <> nil then
+    begin
+      if Armed then
+      begin
+        if InterLockedIncrement(FServer.FArmedClocks) = 1 then
+          FServer.FSweepWake.SetEvent;
+      end
+      else
+        InterLockedDecrement(FServer.FArmedClocks);
+    end;
+  end;
 end;
 
 procedure TWSConnection.ArmDeadline(AMs: Integer);
@@ -873,6 +901,11 @@ procedure TWSSweeper.Execute;
 begin
   while not Terminated do
   begin
+    if InterLockedExchangeAdd(FServer.FArmedClocks, 0) <= 0 then
+    begin
+      FServer.FSweepWake.WaitFor(INFINITE);
+      Continue;
+    end;
     FServer.FSweepWake.WaitFor(SweepIntervalMs);
     if Terminated then Break;
     FServer.SweepClocks;

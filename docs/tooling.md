@@ -12,7 +12,7 @@
 
 | Tool | Version / source | Role |
 | --- | --- | --- |
-| FPC | 3.2.2 (apt / brew) | compiler, Delphi mode via `source/units/Shared.inc` |
+| FPC | 3.2.2 (apt / brew) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
 | lwpt | 0.10.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
 | Lefthook | ≥ 1.5 | pre-commit formatter hook (`lefthook install`) |
 | Docker | any recent | Autobahn testsuite container |

@@ -10,7 +10,7 @@ unit WS.Utf8;
 // UTF8_REJECT (12) — invalid; unrecoverable.
 // Anything else    — valid so far, mid code point (only OK mid-message).
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -88,19 +88,26 @@ const
   HighBits = UInt64($8080808080808080);
 var
   S: UInt32;
-  Chunk: UInt64;
+  P64: PUInt64;
 begin
   S := AState;
   while ALen > 0 do
   begin
     if S = UTF8_ACCEPT then
     begin
-      // ASCII fast path: 8 bytes at a time while every high bit is clear.
-      // Unaligned loads are fine on x86-64/AArch64 (our targets).
+      // ASCII fast path: direct unaligned 64-bit loads (4x unrolled, 32 B
+      // per pass) while every high bit is clear. Avoids RTL Move per word.
+      while ALen >= 32 do
+      begin
+        P64 := PUInt64(P);
+        if ((P64[0] or P64[1] or P64[2] or P64[3]) and HighBits) <> 0 then
+          Break;
+        Inc(P, 32);
+        Dec(ALen, 32);
+      end;
       while ALen >= 8 do
       begin
-        Move(P^, Chunk, 8);
-        if (Chunk and HighBits) <> 0 then Break;
+        if (PUInt64(P)^ and HighBits) <> 0 then Break;
         Inc(P, 8);
         Dec(ALen, 8);
       end;
