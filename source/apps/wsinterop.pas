@@ -5150,6 +5150,20 @@ begin
   Check(GetTickCount64 - T0 < 3000,
     'start: destroying a never-started server returns promptly');
 
+  // Stop is sticky across all three transports (#47): Stop before Run
+  // makes Run(-1) return immediately, and a second Run(-1) stays stopped.
+  T0 := GetTickCount64;
+  Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  try
+    Srv.Stop;
+    Srv.Run(-1);
+    Srv.Run(-1);
+  finally
+    Srv.Free;
+  end;
+  Check(GetTickCount64 - T0 < 3000,
+    'start: Stop before Run is sticky across repeated Run(-1) calls');
+
   {$ifdef DARWIN}
   // Network.framework refuses (cancels) a connection before Start; the
   // listener is already up, so the TCP connect itself may complete.
