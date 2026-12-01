@@ -146,6 +146,7 @@ type
     procedure TestFragmentedSendWithPingInterleave;
     procedure TestOnFragmentStreamingReceive;
     procedure TestOnFragmentOversizeRejected;
+    procedure TestNoSilentSendDrops;
     procedure TestBufferShrinkHysteresis;
     procedure TestTrimBuffersIdleRelease;
   end;
@@ -1746,6 +1747,121 @@ begin
   end;
 end;
 
+procedure TProtoStreaming.TestNoSilentSendDrops;
+var
+  C, S: TWSProtocol;
+  CS, SS: TSink;
+  P1, P2, MaxCtrl, Oversize: TBytes;
+  RaisedText, RaisedBin, RaisedPing, RaisedPong: Boolean;
+begin
+  CS := TSink.Create;
+  SS := TSink.Create;
+  C := Hook(TWSProtocol.Create(wsrClient, NoDeflate), CS);
+  S := NewServer(SS);
+  try
+    P1 := Bytes('a');
+    P2 := Bytes('b');
+    SetLength(MaxCtrl, WS_MAX_CONTROL_PAYLOAD);
+    FillChar(MaxCtrl[0], Length(MaxCtrl), $50);
+    SetLength(Oversize, WS_MAX_CONTROL_PAYLOAD + 1);
+    FillChar(Oversize[0], Length(Oversize), $58);
+
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
+    Expect<Boolean>(C.SendFragment(@P1[0], Length(P1), False)).ToBe(True);
+
+    // Whole data sends while a fragmented stream is open must fail loudly,
+    // not silently drop while leaving the caller believing they succeeded.
+    RaisedText := False;
+    try
+      C.SendText('x');
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], Length(P1));
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    // The open fragmented stream itself remains usable after the rejected calls.
+    Expect<Boolean>(C.EndMessage(@P2[0], Length(P2))).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.MsgCount).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('ab'))).ToBe(True);
+
+    // Exactly 125-byte control frames sit on RFC 6455's inclusive boundary:
+    // both explicit SendPing/SendPong and the server's auto-pong must accept them.
+    C.SendPing(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Boolean>(C.Failed).ToBe(False);
+    Expect<Integer>(SS.Pings).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastPing, MaxCtrl)).ToBe(True);
+    Expect<Integer>(CS.Pongs).ToBe(1);
+    C.SendPong(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.Pongs).ToBe(1);
+
+    // Control frames over RFC 6455's 125-byte cap must fail loudly too.
+    RaisedPing := False;
+    try
+      C.SendPing(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
+
+    // Negative lengths must also raise EWSProtocol rather than wrapping to UInt64.
+    RaisedText := False;
+    try
+      C.SendText(nil, -1);
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], -1);
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    RaisedPing := False;
+    try
+      C.SendPing(nil, -1);
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(nil, -1);
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
+  finally
+    C.Free; S.Free; CS.Free; SS.Free;
+  end;
+end;
+
 procedure IngestChunked(S: TWSProtocol; const AWire: TBytes;
   AChunkSize: NativeInt);
 var
@@ -1911,6 +2027,7 @@ begin
   Test('fragmented send with interleaved ping', TestFragmentedSendWithPingInterleave);
   Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
   Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
+  Test('mid-fragment data sends and >125 B ping/pong fail loudly', TestNoSilentSendDrops);
   Test('buffer shrink hysteresis keeps >512 KiB streams warm and frees spikes', TestBufferShrinkHysteresis);
   Test('TrimBuffers releases idle >512 KiB spikes without harming in-flight data', TestTrimBuffersIdleRelease);
 end;

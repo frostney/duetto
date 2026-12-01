@@ -38,8 +38,11 @@ const
   // peer that exceeds it is failed with 1009. TWSProtocol, TWSClient and
   // TWSServer all default to it.
   WS_DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
+  // RFC 6455 §5.5 maximum payload length of any control frame (ping/pong/close).
+  WS_MAX_CONTROL_PAYLOAD = 125;
 
 type
+  EWSProtocol = class(Exception);
   TWSRole = (wsrServer, wsrClient);
 
   // Room for any frame header (DirectHeader), so callers need not know
@@ -139,16 +142,22 @@ type
     // flush the out queue, then close TCP.
     function Ingest(P: PByte; ALen: NativeInt): Boolean;
 
+    // Whole-message sends. Raise EWSProtocol if a fragmented BeginMessage
+    // stream is open (use SendFragment/EndMessage to finish it) or ALen < 0.
+    // Valid calls are no-ops after a close is queued; misuse raises regardless.
     procedure SendText(const S: RawByteString); overload;
     procedure SendText(P: PByte; ALen: NativeInt); overload;
     procedure SendBinary(P: PByte; ALen: NativeInt);
     // Fragmented / streamed send (RFC 6455 §5.4, #42). Control frames
     // (SendPing/SendPong/SendClose) may interleave between fragments;
-    // SendText/SendBinary are ignored until EndMessage or AFinal=True.
+    // calling SendText/SendBinary while a stream is open raises EWSProtocol.
     function BeginMessage(AText: Boolean): Boolean;
     function SendFragment(P: PByte; ALen: NativeInt;
       AFinal: Boolean = False): Boolean;
     function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
+    // Control frames (RFC 6455 §5.5). Raise EWSProtocol if ALen < 0 or
+    // ALen > WS_MAX_CONTROL_PAYLOAD; valid calls are no-ops after a close
+    // is queued, while misuse raises regardless.
     procedure SendPing(P: PByte; ALen: NativeInt);
     procedure SendPong(P: PByte; ALen: NativeInt);
     // ACode is reported locally as CloseCode as given; on the wire only
@@ -221,6 +230,11 @@ type
 // 1004/1005/1006/1015 are reserved for local reporting only; 1012-1014
 // were registered post-RFC (load balancer signals) and are accepted.
 function WSValidCloseCode(ACode: Word): Boolean;
+// Validate outbound payload lengths against RFC 6455 rules; raise
+// EWSProtocol on violation so neither WS.Protocol nor WS.Server duplicates
+// the checks or error text.
+procedure WSValidateDataLength(ALen: NativeInt);
+procedure WSValidateControlLength(ALen: NativeInt);
 
 implementation
 
@@ -258,6 +272,18 @@ begin
   else
     Result := False;
   end;
+end;
+
+procedure WSValidateDataLength(ALen: NativeInt);
+begin
+  if ALen < 0 then
+    raise EWSProtocol.Create('data message length cannot be negative');
+end;
+
+procedure WSValidateControlLength(ALen: NativeInt);
+begin
+  if (ALen < 0) or (ALen > WS_MAX_CONTROL_PAYLOAD) then
+    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
 end;
 
 { TWSProtocol }
@@ -492,7 +518,11 @@ var
   ZP: PByte;
   ZLen: NativeInt;
 begin
-  if FCloseSent or FOutInFragment then Exit;
+  WSValidateDataLength(ALen);
+  if FOutInFragment then
+    raise EWSProtocol.Create(
+      'cannot send whole data message while a fragmented message is open');
+  if FCloseSent then Exit;
   if FDeflater <> nil then
   begin
     if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
@@ -555,19 +585,21 @@ end;
 
 procedure TWSProtocol.SendPing(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  WSValidateControlLength(ALen);
+  if not FCloseSent then
     SendFrame(WS_OP_PING, False, P, ALen);
 end;
 
 procedure TWSProtocol.SendPong(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  WSValidateControlLength(ALen);
+  if not FCloseSent then
     SendFrame(WS_OP_PONG, False, P, ALen);
 end;
 
 procedure TWSProtocol.QueueClose(ACode: Word; const AReason: string);
 var
-  Buf: array[0..124] of Byte;
+  Buf: array[0..WS_MAX_CONTROL_PAYLOAD - 1] of Byte;
   N: NativeInt;
 begin
   if FCloseSent then Exit;
@@ -583,7 +615,7 @@ begin
     Buf[0] := ACode shr 8;
     Buf[1] := ACode and $FF;
     N := Length(AReason);
-    if N > 123 then N := 123;
+    if N > WS_MAX_CONTROL_PAYLOAD - 2 then N := WS_MAX_CONTROL_PAYLOAD - 2;
     if N > 0 then Move(AReason[1], Buf[2], N);
     SendFrame(WS_OP_CLOSE, False, @Buf[0], N + 2);
   end;
