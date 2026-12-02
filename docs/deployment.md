@@ -31,7 +31,7 @@ Downstream lwpt projects depend on duetto in their `lwpt.toml`:
 
 ```toml
 [dependencies]
-duetto = "frostney/duetto@^0.8.0"
+duetto = "frostney/duetto@^0.9.0"
 ```
 
 During the sandbox phase the dependency can also be a local path
