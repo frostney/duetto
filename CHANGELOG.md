@@ -2,6 +2,17 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.9.0] - 2026-12-02
+
+### Bug Fixes
+
+- reject mid-fragment data sends and oversize control payloads (#129)
+- add hysteresis and idle trim to >512 KiB buffer shrink (#130)
+- poll inbound socket before idle timeout close (#101) (#128)
+- guard TlsRead against SIGPIPE on Linux (#79) (#127)
+- **Breaking:** 0.8.0 post-release audit cleanup and CI stability (#131)
+  — Run now raises EWSTransport (sticky) on fatal reactor or listener failure across all three transports; server AddHeader/ResponseHeaders now reject reserved headers and duplicate non-Set-Cookie headers (returning 403 on bad ResponseHeaders); client AddHeader rejects duplicate names, ASCII control chars, Content-Length and Transfer-Encoding; conflicting TlsOptions (CaFile with TrustAnchorsPem, or ClientPkcs12Path with ClientPkcs12) raise; and client subprotocol negotiation rejects unoffered Sec-WebSocket-Protocol responses (introduced in 0.8.0).
+
 ## [0.8.0] - 2026-12-01
 
 ### Documentation
