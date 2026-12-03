@@ -10,10 +10,10 @@
 # No timeout-minutes: a job that only calls a reusable workflow cannot
 # take one (the called jobs own their limits).
 #
-# The draft PR is opened with GITHUB_TOKEN, and events from that token do
-# not trigger pr.yml, so the required checks never start on their own:
-# run pr.yml on the automation branch (workflow_dispatch) or close and
-# reopen the PR before it can merge.
+# A pull request opened with the workflow's own token gets its pull_request runs held
+# (`action_required`), so a required check does not report until someone approves them:
+# `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/approve`. A refresh it cannot finish
+# opens one issue in this repository, which the next run that finishes closes.
 name: Update project Agent Skills
 
 on:
@@ -22,13 +22,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read
+  actions: write
   contents: write
+  issues: write
   pull-requests: write
 
 jobs:
   update:
-    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@c2c76e4fab6b4571018f5f75dd921542cc6629b7 # main 2026-10-02
+    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@7f9b0a08709e1779be1534fcc9f6375cef0bc1d6
     with:
       skills-root: "."
       skills-cli-version: "1.5.23"
