@@ -133,12 +133,6 @@
       "skillPath": "run-retro/SKILL.md",
       "computedHash": "a8921f514f78213dbc7f6e016792fea5f82c36b6f0ec034026f75b31110b10ad"
     },
-    "software-engineering-excellence": {
-      "source": "frostney/known-good-route",
-      "sourceType": "github",
-      "skillPath": "software-engineering-excellence/SKILL.md",
-      "computedHash": "3d4c9dd8c612cba41138f5862bd0e7db5716839a798d1e71627a77d11aeb53b7"
-    },
     "test-against-spec": {
       "source": "frostney/known-good-route",
       "sourceType": "github",
