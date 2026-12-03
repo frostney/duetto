@@ -2,18 +2,20 @@
 # (see .agents/skills/maintain-project-skills/references/
 # project-skills-runbook.md). The refresh job runs read-only and regenerates
 # the AGENTS.md skills block (known-good-route:agents markers); the publish
-# job opens or updates a DRAFT pull request on the automation branch,
-# which then goes through ordinary review. Pin: KGR main at the SHA below;
+# job opens a DRAFT pull request on the automation branch, or adds a commit to the
+# open one and returns it to draft, and it then goes through ordinary review.
+# The report job opens one issue when a run is blocked and closes it on the next
+# run that finishes. Pin: KGR main at the SHA below;
 # bump it only after reading the KGR diff between the two pins. Dependabot
 # does not move it: it is a branch SHA, not a release tag.
 #
 # No timeout-minutes: a job that only calls a reusable workflow cannot
 # take one (the called jobs own their limits).
 #
-# The draft PR is opened with GITHUB_TOKEN, and events from that token do
-# not trigger pr.yml, so the required checks never start on their own:
-# run pr.yml on the automation branch (workflow_dispatch) or close and
-# reopen the PR before it can merge.
+# A pull request opened with the workflow's own token gets its pull_request runs held
+# (`action_required`), so a required check does not report until someone approves them:
+# `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/approve`. A refresh it cannot finish
+# opens one issue in this repository, which the next run that finishes closes.
 name: Update project Agent Skills
 
 on:
@@ -24,11 +26,12 @@ on:
 permissions:
   actions: read
   contents: write
+  issues: write
   pull-requests: write
 
 jobs:
   update:
-    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@c2c76e4fab6b4571018f5f75dd921542cc6629b7 # main 2026-10-02
+    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@8ee85dc5e42a2ce52c99c21a0aefd8748f98b0c1
     with:
       skills-root: "."
       skills-cli-version: "1.5.23"
