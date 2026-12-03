@@ -2,8 +2,10 @@
 # (see .agents/skills/maintain-project-skills/references/
 # project-skills-runbook.md). The refresh job runs read-only and regenerates
 # the AGENTS.md skills block (known-good-route:agents markers); the publish
-# job opens or updates a DRAFT pull request on the automation branch,
-# which then goes through ordinary review. Pin: KGR main at the SHA below;
+# job opens a DRAFT pull request on the automation branch, or adds a commit to the
+# open one and returns it to draft, and it then goes through ordinary review.
+# The report job opens one issue when a run is blocked and closes it on the next
+# run that finishes. Pin: KGR main at the SHA below;
 # bump it only after reading the KGR diff between the two pins. Dependabot
 # does not move it: it is a branch SHA, not a release tag.
 #
