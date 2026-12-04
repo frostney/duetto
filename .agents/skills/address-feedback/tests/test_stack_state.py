@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,19 +29,35 @@ counter = int(counter_path.read_text()) if counter_path.exists() else 0
 counter_path.write_text(str(counter + 1))
 args = sys.argv[1:]
 endpoint = next((arg for arg in args if arg.startswith("repos/")), "")
-if args[:3] != ["api", "--method", "GET"]:
+# A REST GET asks for headers and may repeat an ETag, as GitHub's API answers them.
+sent_etag = None
+if args[1:2] == ["--header"]:
+    sent_etag = args[2].split(":", 1)[1].strip()
+    del args[1:3]
+if args[:2] != ["api", "--include"]:
     print("unexpected fake gh invocation: " + repr(args), file=sys.stderr)
     sys.exit(3)
+
+def output(value):
+    import hashlib
+    body = json.dumps(value)
+    etag = 'W/"' + hashlib.sha256(body.encode()).hexdigest() + '"'
+    if sent_etag == etag:
+        print("HTTP/2.0 304 Not Modified\nETag: " + etag + "\r\n\r\n", end="")
+        print("gh: HTTP 304", file=sys.stderr)
+        sys.exit(1)
+    print("HTTP/2.0 200 OK\nETag: " + etag + "\r\n\r\n" + body)
+
 states = scenario.get("states", [scenario["stack"]])
 value = states[min(counter // 4, len(states) - 1)]
 if endpoint == "repos/owner/repo/stacks/7":
-    print(json.dumps(value))
+    output(value)
 elif endpoint.startswith("repos/owner/repo/git/ref/heads/"):
     ref = value["base"]["ref"]
     sha = value.get("resolvedBase", "a"*40)
     if counter % 4 == 3 and (scenario.get("racyReads") == "always" or (scenario.get("racyReads") and counter < 4)):
         sha = "b"*40
-    print(json.dumps({"ref": "refs/heads/"+ref, "object": {"type":"commit", "sha":sha}}))
+    output({"ref": "refs/heads/"+ref, "object": {"type":"commit", "sha":sha}})
 else:
     print("unexpected fake gh endpoint: " + endpoint, file=sys.stderr)
     sys.exit(3)
@@ -98,7 +115,8 @@ class StackStateTest(unittest.TestCase):
             capture_output=True,
             cwd=self.directory,
             env=self.environment,
-            timeout=6,
+            # Only catches a hang: a loaded machine can take seconds to start the helper.
+            timeout=120,
         )
         self.assertTrue(result.stdout, result.stderr)
         return result, json.loads(result.stdout)
@@ -275,7 +293,7 @@ class StackStateTest(unittest.TestCase):
         self.write_scenario(original, changed)
         expected = self.write_expected(baseline)
         # This checks the transition, not subprocess startup speed. run_json's
-        # six-second timeout still bounds a hung test; deadline tests are separate.
+        # process limit still bounds a hung test; deadline tests are separate.
         deadline = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
         _, output = self.run_json(
             "wait",
@@ -320,6 +338,36 @@ class StackStateTest(unittest.TestCase):
         self.assertEqual(output["state"], "pending")
         self.assertEqual(output["metrics"]["observations"], 0)
         self.assertNotIn("unchanged", output["reason"])
+
+    def test_a_stack_wait_on_a_checkpoint_held_past_its_deadline_stays_pending(self) -> None:
+        original = stack(member(11, "head-11"), member(12, "head-12"))
+        self.write_scenario(original)
+        _, baseline = self.run_json("inspect", "--repo", "owner/repo", "--stack", "7")
+        state = self.directory / "stack.json"
+        ready = self.directory / "held"
+        holder = subprocess.Popen(
+            [sys.executable, "-c", (
+                "import pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(ROOT / 'delivery-wait' / 'scripts')!r})\n"
+                "from kgr_github import StateLock\n"
+                f"with StateLock(pathlib.Path({str(state)!r})):\n"
+                f"    pathlib.Path({str(ready)!r}).write_text('held')\n"
+                "    time.sleep(3600)\n"
+            )],
+            env=self.environment,
+        )
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        limit = time.monotonic() + 120
+        while not ready.exists():
+            self.assertIsNone(holder.poll(), "the holder ended before it held the checkpoint")
+            self.assertLess(time.monotonic(), limit, "the holder never held the checkpoint")
+            time.sleep(0.02)
+        _, output = self.run_json("wait", "--repo", "owner/repo", "--stack", "7",
+            "--expect", str(self.write_expected(baseline)), "--interval", "0.01",
+            "--state", str(state), "--deadline", "0.5s")
+        self.assertEqual(output["state"], "pending")
+        self.assertEqual(output["metrics"]["observations"], 0)
+        self.assertIn(f"process {holder.pid}", output["reason"])
 
 
 class ObservationRaceTest(unittest.TestCase):
