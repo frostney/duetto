@@ -2,6 +2,32 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.10.0] - 2026-12-16
+
+### Bug Fixes
+
+- handle BFINAL deflate blocks, UTF-8 close reasons, and RFC negotiation details (#140)
+
+### Internal
+
+- split client compression subgroups per process to prevent wstest OOM (#147)
+- install LWPT with the shared release action (#145)
+- synchronize server bad-close probe before reading flags (#143)
+- split server compression subgroups per process to prevent wstest OOM (#141)
+- enforce conformance and release gates and validate wsecho startup (#139)
+- publish the weekly skills refresh as the skills App so its pull request checks run (#136)
+- refresh project Agent Skills and move the weekly refresh to known-good-route 8ee85dc (#135)
+
+### New Features
+
+- harden transport lifecycle invariants and add output drain notifications (#144)
+- unify upgrade close handling, expose peer close status, and add OnFragment (#142)
+- enforce TLS handshake deadlines and fix connection timing and Windows TLS coverage (#138)
+
+### Performance
+
+- verify ordered benchmark input, trim idle codec scratch, and add LazyDeflate (#146)
+
 ## [0.9.0] - 2026-12-02
 
 ### Bug Fixes
