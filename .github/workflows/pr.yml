@@ -173,9 +173,9 @@ jobs:
       - name: lwpt install --frozen (verify lockfile + committed modules)
         run: lwpt install --frozen
 
-      - name: Check compiler installation failures
+      - name: Check release and conformance gates
         if: matrix.fpc-install == 'apt'
-        run: python3 -m unittest discover -s tools -p 'test_install_macos_fpc.py'
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
 
       - name: lwpt format --check (formatting drift?)
         if: matrix.fpc-install == 'apt'   # platform-independent; one runner

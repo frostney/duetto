@@ -7,7 +7,7 @@ Direction 2: duetto wsprobe client -> python echo server
 Plus raw-socket pokes at wsecho that a conforming client can't emit,
 asserting RFC 6455 close codes from an independent codebase.
 """
-import asyncio, socket, struct, subprocess, sys, time, os
+import asyncio, socket, struct, sys, time, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Extension-less on purpose: on Windows these resolve because CreateProcess
@@ -126,16 +126,38 @@ async def wsprobe_vs_python_server():
             sys.stdout.write(out.decode())
             check(proc.returncode == 0, f"duetto client vs python server ({label})")
 
-async def main():
-    server = subprocess.Popen([WSECHO, "--port=0", "--quiet"],
-                              stdout=subprocess.PIPE, text=True)
+async def check_startup_error(option, expected):
+    server = await asyncio.create_subprocess_exec(
+        WSECHO, option, "--quiet", stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
     try:
-        port = int(server.stdout.readline().split()[-1])
+        output, _ = await asyncio.wait_for(server.communicate(), 10)
+        check(server.returncode == expected and b"listening on " not in output,
+              f"wsecho {option} exits {expected} without announcing readiness")
+    finally:
+        if server.returncode is None:
+            server.kill()
+            await server.wait()
+
+
+async def main():
+    await check_startup_error("--port=-1", 2)
+    await check_startup_error("--port=65536", 2)
+    await check_startup_error("--bind=invalid", 1)
+    server = await asyncio.create_subprocess_exec(
+        WSECHO, "--port=0", "--quiet", stdout=asyncio.subprocess.PIPE)
+    try:
+        line = await asyncio.wait_for(server.stdout.readline(), 10)
+        port = int(line.split()[-1])
+        check(line.strip() == f"listening on {port}".encode() and 0 < port <= 65535,
+              "wsecho announces its assigned port")
         await client_vs_wsecho(port)
         violations(port)
         await wsprobe_vs_python_server()
     finally:
-        server.terminate()
+        if server.returncode is None:
+            server.terminate()
+        await server.wait()
     print()
     print("cross-check: ALL PASSED" if failures == 0
           else f"cross-check: {failures} FAILURE(S)")

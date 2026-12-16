@@ -65,10 +65,9 @@ recorded reason.
 
 - The diff has been self-reviewed against the issue or mini-spec,
   criterion by criterion.
-- The pull request is opened ready-for-review (not draft) so external
-  review actually runs, and **the external review (CodeRabbit) has
-  completed and been triaged before merge** — a review skipped on a
-  draft does not count.
+- Open the pull request ready for review. Complete and triage the
+  [Codex review](docs/tooling.md#code-review) before merging. A skipped
+  review or a successful automation check cannot establish completion.
 - Required CI checks pass before the squash-merge; deferred follow-up
   work is explicit, not hidden.
 - A fix that alters concurrency or lifecycle behaviour (locks, deferred
@@ -82,8 +81,10 @@ recorded reason.
 
 ## Release readiness
 
-- [ci.yml](.github/workflows/ci.yml) is green on the release commit —
-  the full platform matrix and the Autobahn suite in both directions.
+- Verify the main push of [ci.yml](.github/workflows/ci.yml) on the
+  release PR's merge commit before tagging. Use the
+  [release gate](docs/deployment.md#release-flow) for the full platform
+  matrix and the Autobahn suite in both directions.
 - The release goes through `/create-release`: changelog lands before
   the tag, the tag is unprefixed SemVer matching `version` in
   `lwpt.toml` (see [deployment.md](docs/deployment.md)).
