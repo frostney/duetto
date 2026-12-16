@@ -257,10 +257,57 @@ begin
       'IOCP: cancellation completions release the live peer and pending accept');
   finally
     if Fd <> -1 then CloseSocket(Fd);
+    WSIocpLastAcceptOpFreed := False;
     Transport.Free;
+    Check(WSIocpLastAcceptOpFreed,
+      'IOCP: accept storage freed once Shutdown confirms cancellation');
     Check((Count.Visits = Ord(AWaitNumber = 3)) and
       (Count.Drops + Count.Visits = 1) and (Count.Sentinels = 1),
       'IOCP: each pending post reclaimed once after the failed wait');
+    Count.Free;
+  end;
+end;
+
+procedure RunBrokenShutdownWaitCase;
+var
+  Transport: TWSIocpTransport;
+  Count: TDropCount;
+  Failed: Boolean;
+  Fd: TSocket;
+begin
+  Count := TDropCount.Create;
+  Transport := TWSIocpTransport.Create(0, WSTransportNoTls, '127.0.0.1');
+  Fd := -1;
+  try
+    Transport.Open;
+    Fd := RawConnect(Transport.Port);
+    Transport.Run(2000);
+    Check((Transport.LiveForTest = 1) and Transport.AcceptPendingForTest,
+      'IOCP: shutdown fallback test starts with live peer and pending accept');
+    Transport.OnPost := Count.Count;
+    Transport.FailWaitNumber := 1;
+    Transport.SubmitPost(1, Count);
+    Failed := False;
+    try
+      Transport.Run(100);
+    except
+      on E: EWSTransport do Failed := Pos('completion port', E.Message) > 0;
+    end;
+    Check(Failed and Transport.IsStopped and (Transport.FailWaitNumber = 0),
+      'IOCP: initial wait failed before testing shutdown fallback failure');
+    Transport.FailWaitNumber := 1;
+    Transport.Shutdown;
+    Check(Transport.AcceptPendingForTest and (Transport.LiveForTest = 1) and
+      (Transport.FailWaitNumber = 0),
+      'IOCP: persistent shutdown fallback failure exits without spinning');
+  finally
+    if Fd <> -1 then CloseSocket(Fd);
+    WSIocpLastAcceptOpFreed := True;
+    Transport.Free;
+    Check(not WSIocpLastAcceptOpFreed,
+      'IOCP: pending accept storage retained when shutdown fallback fails');
+    Check((Count.Visits = 0) and (Count.Drops = 1),
+      'IOCP: pending post reclaimed once when shutdown fallback fails');
     Count.Free;
   end;
 end;
@@ -324,5 +371,6 @@ begin
   RunBrokenWaitCase(2, -1);
   RunBrokenWaitCase(3, 100);
   RunBrokenWaitCase(3, -1);
+  RunBrokenShutdownWaitCase;
   {$endif}
 end;

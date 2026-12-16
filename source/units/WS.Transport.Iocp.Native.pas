@@ -44,6 +44,14 @@ type
 
   TWSIocpEntryArray = array[0..IocpBatchSize - 1] of TOverlappedEntry;
 
+  // Heap-allocated AcceptEx overlapped and address storage so Destroy can
+  // retain it if a persistent dequeue failure leaves cancellation unconfirmed.
+  PWSIocpAcceptOp = ^TWSIocpAcceptOp;
+  TWSIocpAcceptOp = record
+    Overlapped: TOverlapped;
+    Buffer: array[0..(2 * AcceptAddressLength) - 1] of Byte;
+  end;
+
 // FPC 3.2.2's Windows headers are incomplete across Win32/Win64. Keep
 // the small overlapped surface local and bind every export explicitly.
 function C_WSASocketW(AFamily, ASocketType, AProtocol: Integer;
@@ -127,6 +135,16 @@ function WSIocpBoundWait(ATimeout: DWORD; AHadPostWake,
 function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
   ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
   AOverlapped: POverlapped): Boolean;
+
+// Allocate independent AcceptEx storage and release it only once no accept
+// remains pending on the completion port.
+function WSIocpAllocAcceptOp: PWSIocpAcceptOp;
+procedure WSIocpReleaseAcceptOp(var AOp: PWSIocpAcceptOp; APending: Boolean);
+
+{$ifdef DUETTO_TRANSPORT_TEST}
+var
+  WSIocpLastAcceptOpFreed: Boolean;
+{$endif}
 
 {$endif}
 
@@ -387,6 +405,23 @@ begin
      (AOverlapped = nil) then
     Exit(True);
   Result := (AOverlapped^.Internal and $80000000) = 0;
+end;
+
+function WSIocpAllocAcceptOp: PWSIocpAcceptOp;
+begin
+  New(Result);
+  FillChar(Result^, SizeOf(Result^), 0);
+end;
+
+procedure WSIocpReleaseAcceptOp(var AOp: PWSIocpAcceptOp; APending: Boolean);
+begin
+  if AOp = nil then Exit;
+  if not APending then
+    Dispose(AOp);
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  WSIocpLastAcceptOpFreed := not APending;
+  {$endif}
+  AOp := nil;
 end;
 
 {$endif}

@@ -40,7 +40,7 @@ program wsinterop;
 
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
-  {$ifdef WINDOWS} WS.Transport.Iocp, {$endif}
+  {$ifdef WINDOWS} WS.Transport.Iocp, WS.Transport.Iocp.Native, {$endif}
   syncobjs,
   SysUtils, Classes, Sockets, Process,
   TransportSecurity,

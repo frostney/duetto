@@ -152,11 +152,9 @@ type
     FListenSocket: TSocket;
     FAcceptSocket: TSocket;
     FCompletionPort: THandle;
-    FAcceptOverlapped: TOverlapped;
-    // AcceptEx demands room for two addresses of the listener's family
-    // plus 16 bytes each; sized for sockaddr_in6, which covers AF_INET
-    // too. The peer address is never interpreted (no receive prefix).
-    FAcceptBuffer: array[0..(2 * (SizeOf(TSockAddrIn6) + 16)) - 1] of Byte;
+    // Heap-allocated AcceptEx overlapped + address buffer, retained on
+    // Destroy if a persistent dequeue failure leaves an accept unconfirmed.
+    FAcceptOp: PWSIocpAcceptOp;
     FAcceptPending: Boolean;
     // Set when ArmAccept could not arm (WSAENOBUFS, WSAEMFILE, ...):
     // the listener is silent until the tick passes, then Run re-arms.
@@ -776,6 +774,7 @@ begin
   FPosts := TWSPostQueue.Create;
   FSendPool := TWSBufferPool.Create(IocpSendBufferSize, IocpSendPoolCap);
   FRecvPool := TWSBufferPool.Create(IocpReceiveBufferSize, IocpRecvPoolCap);
+  FAcceptOp := WSIocpAllocAcceptOp;
   // Validated before WinSock is even started: a bad literal fails the
   // constructor with nothing to clean up.
   Bind := WSParseBindAddress(ABindAddress);
@@ -818,6 +817,7 @@ end;
 destructor TWSIocpTransport.Destroy;
 begin
   Shutdown;
+  WSIocpReleaseAcceptOp(FAcceptOp, FAcceptPending);
   FPosts.Free;
   FSendPool.Free;
   FRecvPool.Free;
@@ -901,8 +901,8 @@ end;
 procedure TWSIocpTransport.ArmAccept;
 begin
   if IsStopped or FAcceptPending then Exit;
-  if not WSIocpArmAccept(FListenSocket, FFamily, @FAcceptBuffer[0],
-      @FAcceptOverlapped, FAcceptSocket) then
+  if not WSIocpArmAccept(FListenSocket, FFamily, @FAcceptOp^.Buffer[0],
+      @FAcceptOp^.Overlapped, FAcceptSocket) then
   begin
     // Out of a resource (WSAENOBUFS, WSAEMFILE, ...): leave the listener
     // unarmed for a beat rather than for good, and let Run try again.
@@ -1362,7 +1362,7 @@ begin
   if AOverlapped = nil then Exit;
   if ACompletionKey = ListenerCompletionKey then
   begin
-    if AOverlapped = @FAcceptOverlapped then
+    if AOverlapped = @FAcceptOp^.Overlapped then
       HandleAcceptCompletion(ASucceeded);
     Exit;
   end;
