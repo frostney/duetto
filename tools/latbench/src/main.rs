@@ -14,6 +14,10 @@
 //     overruns the next scheduled send time, the overdue send time is
 //     kept as the origin so server queuing is not hidden by coordinated
 //     omission.
+//
+// Setup, measurement, and shutdown are bounded by --io-timeout (default 2s)
+// so unresponsive peers fail cleanly with non-zero exit and no JSON output
+// without adding per-message timer overhead on the hot path.
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
@@ -26,6 +30,10 @@ use tokio::net::TcpStream;
 use tokio::sync::Barrier;
 use tokio_websockets::{ClientBuilder, Config, Connector, Limits, Message};
 
+const MAX_TIME_SECS: f64 = 86_400.0;
+const DEFAULT_IO_TIMEOUT_S: f64 = 2.0;
+
+#[derive(Debug)]
 struct Args {
     url: String,
     conns: usize,
@@ -33,21 +41,70 @@ struct Args {
     warmup_s: f64,
     duration_s: f64,
     rate: f64,
+    io_timeout_s: f64,
     ca_cert: Option<String>,
     text: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn validate_duration_arg(name: &str, value: f64, allow_zero: bool) -> Result<Duration, String> {
+    if !value.is_finite() {
+        return Err(format!("{name} must be finite, got {value}"));
+    }
+    if allow_zero {
+        if value < 0.0 {
+            return Err(format!("{name} must be non-negative, got {value}"));
+        }
+    } else if value <= 0.0 {
+        return Err(format!("{name} must be positive, got {value}"));
+    }
+    if value > MAX_TIME_SECS {
+        return Err(format!("{name} exceeds maximum {MAX_TIME_SECS}s, got {value}"));
+    }
+    Duration::try_from_secs_f64(value)
+        .map_err(|_| format!("{name} is not representable as a duration: {value}"))
+}
+
+fn compute_per_conn_interval(conns: usize, rate: f64) -> Result<Option<Duration>, String> {
+    if !rate.is_finite() {
+        return Err(format!("--rate must be finite, got {rate}"));
+    }
+    if rate < 0.0 {
+        return Err(format!("--rate must be non-negative, got {rate}"));
+    }
+    if rate == 0.0 {
+        return Ok(None);
+    }
+    let interval_s = (conns as f64) / rate;
+    if !interval_s.is_finite() || interval_s <= 0.0 || interval_s > MAX_TIME_SECS {
+        return Err(format!(
+            "--rate={rate} produces an out-of-range per-connection interval ({interval_s}s)"
+        ));
+    }
+    let iv = Duration::try_from_secs_f64(interval_s)
+        .map_err(|_| format!("--rate={rate} interval is not representable"))?;
+    if iv.is_zero() {
+        return Err(format!(
+            "--rate={rate} underflows below 1ns per connection (conns={conns})"
+        ));
+    }
+    Ok(Some(iv))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<Option<Args>, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut url = String::new();
     let mut conns: usize = 100;
     let mut size: usize = 20;
     let mut warmup_s: f64 = 2.0;
     let mut duration_s: f64 = 10.0;
     let mut rate: f64 = 0.0;
+    let mut io_timeout_s: f64 = DEFAULT_IO_TIMEOUT_S;
     let mut ca_cert: Option<String> = None;
     let mut text = false;
 
-    for arg in std::env::args().skip(1) {
+    for arg in iter {
         if let Some(v) = arg.strip_prefix("--url=") {
             url = v.to_string();
         } else if let Some(v) = arg.strip_prefix("--conns=") {
@@ -60,6 +117,8 @@ fn parse_args() -> Result<Args, String> {
             duration_s = v.parse().map_err(|_| format!("invalid --duration: {v}"))?;
         } else if let Some(v) = arg.strip_prefix("--rate=") {
             rate = v.parse().map_err(|_| format!("invalid --rate: {v}"))?;
+        } else if let Some(v) = arg.strip_prefix("--io-timeout=") {
+            io_timeout_s = v.parse().map_err(|_| format!("invalid --io-timeout: {v}"))?;
         } else if let Some(v) = arg.strip_prefix("--ca-cert=") {
             ca_cert = Some(v.to_string());
         } else if arg == "--text" {
@@ -67,9 +126,10 @@ fn parse_args() -> Result<Args, String> {
         } else if arg == "--help" || arg == "-h" {
             eprintln!(
                 "usage: latbench --url=ws[s]://host:port/ [--conns=100] [--size=20] \
-                 [--warmup=2] [--duration=10] [--rate=0] [--ca-cert=PEM] [--text]"
+                 [--warmup=2] [--duration=10] [--rate=0] [--io-timeout=2] \
+                 [--ca-cert=PEM] [--text]"
             );
-            std::process::exit(0);
+            return Ok(None);
         } else {
             return Err(format!("unknown argument: {arg}"));
         }
@@ -81,26 +141,23 @@ fn parse_args() -> Result<Args, String> {
     if conns == 0 {
         return Err("--conns must be positive".to_string());
     }
-    if duration_s <= 0.0 {
-        return Err("--duration must be positive".to_string());
-    }
-    if warmup_s < 0.0 {
-        return Err("--warmup must be non-negative".to_string());
-    }
-    if rate < 0.0 {
-        return Err("--rate must be non-negative".to_string());
-    }
+    let _ = parse_target(&url)?;
+    let _ = validate_duration_arg("--warmup", warmup_s, true)?;
+    let _ = validate_duration_arg("--duration", duration_s, false)?;
+    let _ = validate_duration_arg("--io-timeout", io_timeout_s, false)?;
+    let _ = compute_per_conn_interval(conns, rate)?;
 
-    Ok(Args {
+    Ok(Some(Args {
         url,
         conns,
         size,
         warmup_s,
         duration_s,
         rate,
+        io_timeout_s,
         ca_cert,
         text,
-    })
+    }))
 }
 
 fn parse_target(url: &str) -> Result<(bool, String, u16), String> {
@@ -198,42 +255,51 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-async fn run(args: Args) -> Result<(), String> {
+async fn run(args: Args) -> Result<String, String> {
     let (is_tls, host, port) = parse_target(&args.url)?;
+    let warmup_dur = validate_duration_arg("--warmup", args.warmup_s, true)?;
+    let measure_dur = validate_duration_arg("--duration", args.duration_s, false)?;
+    let io_timeout = validate_duration_arg("--io-timeout", args.io_timeout_s, false)?;
+    let per_conn_interval = compute_per_conn_interval(args.conns, args.rate)?;
     let connector = build_connector(is_tls, args.ca_cert.as_deref())?;
     let payload = build_payload(args.size, args.text);
     let text_mode = args.text;
 
     let mut clients = Vec::with_capacity(args.conns);
     for idx in 0..args.conns {
-        let tcp = TcpStream::connect((host.as_str(), port))
+        let connect_fut = async {
+            let tcp = TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|e| format!("tcp connect #{idx} to {host}:{port} failed: {e}"))?;
+            tcp.set_nodelay(true)
+                .map_err(|e| format!("set_nodelay #{idx} failed: {e}"))?;
+            let wrapped = connector
+                .wrap(&host, tcp)
+                .await
+                .map_err(|e| format!("tls wrap #{idx} to {host}:{port} failed: {e}"))?;
+            let (ws, _resp) = ClientBuilder::new()
+                .uri(&args.url)
+                .map_err(|e| format!("invalid --url {}: {e}", args.url))?
+                .config(Config::default().frame_size(usize::MAX))
+                .limits(Limits::unlimited())
+                .connect_on(wrapped)
+                .await
+                .map_err(|e| format!("ws upgrade #{idx} to {} failed: {e}", args.url))?;
+            Ok::<_, String>(ws)
+        };
+        let ws = tokio::time::timeout(io_timeout, connect_fut)
             .await
-            .map_err(|e| format!("tcp connect #{idx} to {host}:{port} failed: {e}"))?;
-        tcp.set_nodelay(true)
-            .map_err(|e| format!("set_nodelay #{idx} failed: {e}"))?;
-        let wrapped = connector
-            .wrap(&host, tcp)
-            .await
-            .map_err(|e| format!("tls wrap #{idx} to {host}:{port} failed: {e}"))?;
-        let (ws, _resp) = ClientBuilder::new()
-            .uri(&args.url)
-            .map_err(|e| format!("invalid --url {}: {e}", args.url))?
-            .config(Config::default().frame_size(usize::MAX))
-            .limits(Limits::unlimited())
-            .connect_on(wrapped)
-            .await
-            .map_err(|e| format!("ws upgrade #{idx} to {} failed: {e}", args.url))?;
+            .map_err(|_| {
+                format!(
+                    "setup timed out after {:.3}s on conn #{idx} to {}",
+                    args.io_timeout_s, args.url
+                )
+            })??;
         clients.push(ws);
     }
 
     let barrier = Arc::new(Barrier::new(args.conns));
-    let warmup_dur = Duration::from_secs_f64(args.warmup_s);
-    let measure_dur = Duration::from_secs_f64(args.duration_s);
-    let per_conn_interval = if args.rate > 0.0 {
-        Some(Duration::from_secs_f64((args.conns as f64) / args.rate))
-    } else {
-        None
-    };
+    let close_timeout = io_timeout.min(Duration::from_millis(500));
 
     let mut handles = Vec::with_capacity(args.conns);
     for (idx, mut ws) in clients.into_iter().enumerate() {
@@ -332,22 +398,39 @@ async fn run(args: Args) -> Result<(), String> {
                 }
             }
 
-            let _ = ws.close().await;
+            let _ = tokio::time::timeout(close_timeout, ws.close()).await;
             Ok::<(Vec<u64>, u64), String>((samples, verified_messages))
         }));
     }
 
-    let mut all_samples: Vec<u64> = Vec::new();
-    let mut total_verified: u64 = 0;
-    for handle in handles {
-        let (mut s, verified) = handle
-            .await
-            .map_err(|e| format!("worker task panicked: {e}"))??;
-        total_verified += verified;
-        all_samples.append(&mut s);
-    }
+    // One top-level watchdog bounds the entire measurement + close phase with
+    // zero per-message timer overhead on the hot path.
+    let watchdog = warmup_dur
+        .saturating_add(measure_dur)
+        .saturating_add(io_timeout);
+    let join_all = async {
+        let mut all_samples: Vec<u64> = Vec::new();
+        let mut total_verified: u64 = 0;
+        for handle in handles {
+            let (mut s, verified) = handle
+                .await
+                .map_err(|e| format!("worker task panicked: {e}"))??;
+            total_verified += verified;
+            all_samples.append(&mut s);
+        }
+        Ok::<(Vec<u64>, u64), String>((all_samples, total_verified))
+    };
 
-    if all_samples.is_empty() {
+    let (mut all_samples, total_verified) = tokio::time::timeout(watchdog, join_all)
+        .await
+        .map_err(|_| {
+            format!(
+                "measurement timed out after {:.3}s watchdog (unresponsive peer)",
+                watchdog.as_secs_f64()
+            )
+        })??;
+
+    if all_samples.is_empty() || total_verified == 0 {
         return Err("no samples recorded in measurement window".to_string());
     }
 
@@ -365,7 +448,19 @@ async fn run(args: Args) -> Result<(), String> {
     let p999_us = (percentile_ns(&all_samples, 999, 1000) as f64) / 1000.0;
     let max_us = (all_samples[count - 1] as f64) / 1000.0;
 
-    println!(
+    for (name, v) in [
+        ("warmup_s", args.warmup_s),
+        ("duration_s", args.duration_s),
+        ("rate", args.rate),
+        ("throughput_msg_s", throughput),
+        ("mean_us", mean_us),
+    ] {
+        if !v.is_finite() {
+            return Err(format!("non-finite output field {name}: {v}"));
+        }
+    }
+
+    Ok(format!(
         "{{\"url\":\"{}\",\"conns\":{},\"size\":{},\"text\":{},\"warmup_s\":{:.3},\
          \"duration_s\":{:.3},\"rate\":{:.3},\"messages\":{},\"verified_total\":{},\
          \"verified_bytes\":{},\"throughput_msg_s\":{:.2},\"min_us\":{:.2},\
@@ -390,13 +485,13 @@ async fn run(args: Args) -> Result<(), String> {
         p99_us,
         p999_us,
         max_us
-    );
-    Ok(())
+    ))
 }
 
 fn main() {
-    let args = match parse_args() {
-        Ok(a) => a,
+    let args = match parse_args_from(std::env::args().skip(1)) {
+        Ok(Some(a)) => a,
+        Ok(None) => std::process::exit(0),
         Err(e) => {
             eprintln!("latbench: {e}");
             std::process::exit(2);
@@ -409,8 +504,306 @@ fn main() {
         .build()
         .expect("failed to build tokio current_thread runtime");
 
-    if let Err(e) = rt.block_on(run(args)) {
-        eprintln!("latbench: {e}");
-        std::process::exit(1);
+    match rt.block_on(run(args)) {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("latbench: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn parse(flags: &[&str]) -> Result<Option<Args>, String> {
+        parse_args_from(flags.iter().map(|s| s.to_string()))
+    }
+
+    // Minimal test-only RFC 3174 SHA-1 + base64 for Sec-WebSocket-Accept so
+    // loopback tests need zero extra crates or Cargo.lock changes.
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                    _ => (b ^ c ^ d, 0xCA62C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, v) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    async fn accept_ws_raw(sock: &mut TcpStream) {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            req.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&req);
+        let key = text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("sec-websocket-key") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let mut input = key.into_bytes();
+        input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = base64_encode(&sha1(&input));
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    async fn read_masked_frame(sock: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        if sock.read_exact(&mut hdr).await.is_err() {
+            return None;
+        }
+        let opcode = hdr[0] & 0x0F;
+        let len = (hdr[1] & 0x7F) as usize;
+        assert!(len < 126);
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.ok()?;
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.ok()?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        Some((opcode, payload))
+    }
+
+    async fn write_server_frame(sock: &mut TcpStream, opcode: u8, payload: &[u8]) -> bool {
+        assert!(payload.len() < 126);
+        let mut out = Vec::with_capacity(2 + payload.len());
+        out.push(0x80 | opcode);
+        out.push(payload.len() as u8);
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.is_ok()
+    }
+
+    #[test]
+    fn rejects_non_finite_and_unrepresentable_cli_values() {
+        for bad in [
+            vec!["--url=ws://127.0.0.1:9001/", "--rate=NaN"],
+            vec!["--url=ws://127.0.0.1:9001/", "--rate=inf"],
+            vec!["--url=ws://127.0.0.1:9001/", "--rate=-1"],
+            vec!["--url=ws://127.0.0.1:9001/", "--rate=1e55"],
+            vec!["--url=ws://127.0.0.1:9001/", "--duration=NaN"],
+            vec!["--url=ws://127.0.0.1:9001/", "--duration=inf"],
+            vec!["--url=ws://127.0.0.1:9001/", "--duration=0"],
+            vec!["--url=ws://127.0.0.1:9001/", "--warmup=NaN"],
+            vec!["--url=ws://127.0.0.1:9001/", "--warmup=inf"],
+            vec!["--url=ws://127.0.0.1:9001/", "--warmup=-0.1"],
+            vec!["--url=ws://127.0.0.1:9001/", "--io-timeout=NaN"],
+            vec!["--url=ws://127.0.0.1:9001/", "--io-timeout=0"],
+            vec!["--url=ws://127.0.0.1:9001/", "--io-timeout=inf"],
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn silent_upgrade_peer_times_out_with_no_json() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let args = parse(&[
+                &format!("--url=ws://127.0.0.1:{port}/"),
+                "--conns=1",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=0.15",
+            ])
+            .unwrap()
+            .unwrap();
+            let res = run(args).await;
+            assert!(res.is_err(), "silent-upgrade peer must fail");
+            assert!(res.unwrap_err().contains("setup timed out"));
+        });
+    }
+
+    #[test]
+    fn silent_echo_peer_times_out_with_no_json() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                accept_ws_raw(&mut sock).await;
+                let _ = read_masked_frame(&mut sock).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let args = parse(&[
+                &format!("--url=ws://127.0.0.1:{port}/"),
+                "--conns=1",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=0.15",
+            ])
+            .unwrap()
+            .unwrap();
+            let res = run(args).await;
+            assert!(res.is_err(), "silent-echo peer must fail");
+            assert!(res.unwrap_err().contains("measurement timed out"));
+        });
+    }
+
+    #[test]
+    fn valid_echo_returns_json_and_wrong_bytes_fail() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Good echo server.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                accept_ws_raw(&mut sock).await;
+                while let Some((op, payload)) = read_masked_frame(&mut sock).await {
+                    if op == 0x8 {
+                        break;
+                    }
+                    if !write_server_frame(&mut sock, op, &payload).await {
+                        break;
+                    }
+                }
+            });
+            let args = parse(&[
+                &format!("--url=ws://127.0.0.1:{port}/"),
+                "--conns=1",
+                "--size=20",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=1",
+            ])
+            .unwrap()
+            .unwrap();
+            let json = run(args).await.expect("valid echo must succeed");
+            assert!(json.starts_with('{') && json.ends_with('}'));
+            assert!(json.contains("\"messages\":"));
+            assert!(!json.contains("NaN"));
+            srv.abort();
+
+            // Corrupting echo server.
+            let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port2 = listener2.local_addr().unwrap().port();
+            let srv2 = tokio::spawn(async move {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                accept_ws_raw(&mut sock).await;
+                if let Some((op, mut payload)) = read_masked_frame(&mut sock).await {
+                    if let Some(first) = payload.first_mut() {
+                        *first ^= 0xFF;
+                    }
+                    let _ = write_server_frame(&mut sock, op, &payload).await;
+                }
+            });
+            let args2 = parse(&[
+                &format!("--url=ws://127.0.0.1:{port2}/"),
+                "--conns=1",
+                "--size=20",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=1",
+            ])
+            .unwrap()
+            .unwrap();
+            let res2 = run(args2).await;
+            assert!(res2.is_err());
+            assert!(res2.unwrap_err().contains("echo byte mismatch"));
+            srv2.abort();
+        });
     }
 }

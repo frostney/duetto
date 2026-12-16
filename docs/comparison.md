@@ -393,15 +393,23 @@ blocks on `CPU 9 / 8`, 14 s, 100 connections):
 Extracting `HandleHandshakeData` cut `0.3.0`'s regression more than in
 half (`-2.48% -> -1.12%` at 20 B; `-2.59% -> -1.43%` at 1 KiB), showing
 that the accidental exception frame pushed `0.3.0` past the 2% budget.
-Applying the fix to `source/units/WS.Server.pas` (extracting
+Applying the matching fix to `source/units/WS.Server.pas` (extracting
 `HandleHandshakeData`, guarding `NoteActivity` when idle/ping timers are
 off, and avoiding a duplicate `UpdateTrimClock` call in `IngestAndFlush`)
 dropped `HandleData` from `155` to `42` instructions with zero exception
-frames, gave a statistically significant `+0.72%` raw / `+2.18%`
-frequency-adjusted gain at 20 B on current code, and left current code
-`+10.31%` faster than `0.1.0` at 20 B and `+4.05%` (`+6.20%`
-frequency-adjusted) faster at 1 KiB (both 95% CIs exclude any regression
-beyond `-2%`: `t = +6.94` and `+4.73`).
+frames. Keep the two comparisons distinct:
+
+- **Isolated fix effect on current code (`HEAD-fixed` vs `727dca4`):**
+  statistically significant `+0.72%` raw (`t 95% CI [+0.08%, +1.37%]`)
+  and `+2.18%` frequency-adjusted (`[+0.10%, +4.26%]`) at 20 B;
+  inconclusive at 1 KiB (`-0.44%` raw, `-0.11%` frequency-adjusted,
+  `t 95% CI [-2.87%, +2.00%]` under 9–19% SMT sibling contention).
+- **Cumulative change from `0.1.0` (`HEAD-fixed` vs `0.1.0`, including
+  the 2026-09 optimizations and this fix):** `+10.31%` at 20 B
+  (`t 95% CI [+5.75%, +14.87%]`, `+10.56%` frequency-adjusted) and
+  `+4.05%` at 1 KiB (`[+0.76%, +7.33%]`, `+6.20%` frequency-adjusted);
+  both 95% CIs exclude any regression beyond `-2%` (`t = +6.94` and
+  `+4.73`).
 
 ### Peer throughput including `tokio-websockets` (`load_test`, 100 connections)
 
@@ -476,22 +484,35 @@ heavier-load earlier `CPU 10 / 12` series, paced `p99` expanded to
 
 Both `duetto` (`wsecho --pkcs12=...`, `WS.Transport.TlsServer`) and
 uWebSockets (`SSLApp`) linked against the same system OpenSSL 3.0.13 on
-`CPU 9 / 8` (2 balanced groups, `0.0%` steal; `load_test_ssl` 100
-connections, 14 s; `latbench` CA-verified via `--ca-cert`, 100
-connections closed-loop, 8 s):
+`CPU 9 / 8` (`0.0%` steal; `load_test_ssl` 100 connections, 14 s, 3
+balanced groups with strict `--min-windows 3` completeness; `latbench`
+CA-verified via `--ca-cert`, 100 connections closed-loop, 8 s, 2 balanced
+groups):
 
 | Payload | `duetto` `wss://` (`load_test_ssl`, msg/s) | uWebSockets `wss://` (`load_test_ssl`, msg/s) | `duetto` / uWS | `duetto` `wss://` `p50` / `p99` µs (`latbench`) | uWebSockets `wss://` `p50` / `p99` µs (`latbench`) |
 | --- | --- | --- | --- | --- | --- |
-| 20 B | 131,371 [130.7k..132.0k] | 149,371 [149.3k..149.4k] | 88% | 863.4 / 1,334.5 (`116.7k` msg/s) | 587.2 / 1,209.9 (`154.8k` msg/s) |
-| 1 KiB | 114,521 [112.4k..116.7k] | 154,414 [154.0k..154.8k] | 74% | 851.4 / 2,196.7 (`99.4k` msg/s) | 754.4 / 1,411.5 (`126.8k` msg/s) |
-| 16 KiB | 52,933 [52.2k..53.6k] | 51,290 [48.2k..54.4k] | 103% | 2,234.4 / 3,842.1 (`45.6k` msg/s) | 1,930.2 / 2,759.6 (`50.2k` msg/s) |
-| 256 KiB | 3,813 [3.73k..3.90k] | 4,939 [4.94k..4.94k] | 77% | - | - |
+| 20 B | 137,805 [136.4k..139.2k] | 169,226 [168.3k..169.7k] | 81% | 863.4 / 1,334.5 (`116.7k` msg/s) | 587.2 / 1,209.9 (`154.8k` msg/s) |
+| 1 KiB | 123,527 [123.4k..128.7k] | 155,399 [152.1k..156.2k] | 79% | 851.4 / 2,196.7 (`99.4k` msg/s) | 754.4 / 1,411.5 (`126.8k` msg/s) |
+| 16 KiB | 47,293 [42.7k..52.3k] | 45,826 [44.8k..46.2k] | 103% | 2,234.4 / 3,842.1 (`45.6k` msg/s) | 1,930.2 / 2,759.6 (`50.2k` msg/s) |
+| 256 KiB | 3,613 [3.54k..3.67k] | 4,453 [4.33k..4.69k] | 81% | - | - |
 
-`duetto`'s memory-BIO `WS.Transport.TlsServer` wrapper runs at `74%` to
-`103%` of uWebSockets' direct OpenSSL `SSLApp` (reaching `~131k` msg/s
-at 20 B and `~867 MiB/s` each way at 16 KiB on one server core). Note
-that the 20 B and 1 KiB `load_test_ssl` runs saw `10%` to `22%` SMT
-sibling activity on the shared host.
+`duetto`'s memory-BIO `WS.Transport.TlsServer` wrapper runs at `79%` to
+`103%` of uWebSockets' direct OpenSSL `SSLApp` (reaching `~138k` msg/s
+at 20 B under quiet `0.1%`–`0.5%` SMT sibling activity and `~775 MiB/s`
+each way at 16 KiB on one server core). The `16 KiB` and `256 KiB` rows
+saw higher shared-host sibling activity (`5%`–`31%`).
+
+Completeness disclosure: an earlier 2-group matched `wss://` run had one
+incomplete trial (`duetto-wss` 16 KiB group 2 emitted only two 4-second
+windows `[110932.75, 53620.25]` in 14.005 s, leaving one post-ramp
+window; an earlier exploratory `wss://` pilot also had one 2-window
+trial). `tools/seambench.py` was tightened to enforce `--min-windows 3`
+(1 ramp + 2 complete post-ramp windows) and reject incomplete runs,
+retrying solely on window-count completeness independent of score and
+recording every rejected attempt in `invalid_records`. The 3-group table
+above reflects the complete-window rerun (24/24 accepted trials carry
+all 3 windows; one `uWS-wss` 256 KiB attempt emitted 1 window
+`[13846.75]`, was rejected and disclosed, and passed on retry).
 
 ### Resident memory at 10,000 idle connections (Linux epoll and native Windows IOCP)
 

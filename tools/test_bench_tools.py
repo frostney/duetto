@@ -101,6 +101,18 @@ class BenchmarkHelpersTest(unittest.TestCase):
         u_noisy = SEAMBENCH.paired_uncertainty([-4.0, 2.0, -3.5, 1.5, -2.5, 0.5])
         self.assertFalse(u_noisy["ci95_excludes_regression_beyond_threshold"])
 
+    def test_load_test_window_completeness_rejection(self):
+        # Published 14s method requires 1 ramp + 2 post-ramp windows (min_windows=3).
+        with self.assertRaises(ValueError):
+            SEAMBENCH.score_load_test_windows([110932.75, 53620.25], min_windows=3)
+        with self.assertRaises(ValueError):
+            SEAMBENCH.score_load_test_windows([110932.75], min_windows=3)
+        scored = SEAMBENCH.score_load_test_windows([100000.0, 120000.0, 118000.0], min_windows=3)
+        self.assertEqual(scored["ramp_window"], 100000.0)
+        self.assertEqual(scored["post_ramp_windows"], [120000.0, 118000.0])
+        self.assertEqual(scored["best_post_ramp"], 120000.0)
+        self.assertAlmostEqual(scored["mean_post_ramp"], 119000.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

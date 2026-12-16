@@ -124,10 +124,13 @@ one is running.
   with `--server-cpu`/`--client-cpu` (or `--auto-quiet-cores N` to scan
   `/proc/stat` and pick the two quietest physical cores sharing an L3
   cache), supports time-symmetric counterbalanced ABBA/BAAB blocks
-  (`--order-mode abba --size-outer`), records per-trial SMT sibling
-  utilization, CPU frequency, load average, and `%steal`, and computes
-  same-binary controls plus Student-t and bootstrap 95% confidence
-  intervals on paired block differences (`--control-pair`,
+  (`--order-mode abba --size-outer`), enforces complete 4-second window
+  counts (`--min-windows 3`: 1 ramp plus 2 post-ramp windows, rejecting
+  incomplete trials and logging any `--max-incomplete-retries` attempts
+  in `invalid_records` independent of score), records per-trial SMT
+  sibling utilization, CPU frequency, load average, and `%steal`, and
+  computes same-binary controls plus Student-t and bootstrap 95%
+  confidence intervals on paired block differences (`--control-pair`,
   `--compare-groups`).
 
   ```bash
@@ -149,9 +152,12 @@ one is running.
   on every socket). Build with `cargo build --release --locked`
   (`Cargo.lock` is committed; requires `rustc` 1.89+). Supports
   closed-loop (`--rate=0`, 1 in-flight message per connection) and paced
-  aggregate rates (`--rate=N`), verifies every echoed payload byte for
-  byte, and prints one JSON record with exact `p50`/`p90`/`p95`/`p99`/
-  `p99.9` round-trip latency and throughput.
+  aggregate rates (`--rate=N`), validates finite representable timing
+  arguments before connecting, bounds setup/measurement/close with
+  `--io-timeout` (default 2 s, rejecting incomplete runs with non-zero
+  exit and no JSON output), verifies every echoed payload byte for byte,
+  and prints one JSON record with exact `p50`/`p90`/`p95`/`p99`/`p99.9`
+  round-trip latency and throughput.
 
   ```bash
   taskset -c 8 tools/latbench/target/release/latbench \

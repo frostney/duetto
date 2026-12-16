@@ -424,7 +424,33 @@ def stop_server(proc, log):
     log.close()
 
 
-def run_load_test(load_test_bin, port, size, conns, dur, client_cpu, use_ssl, server_cpu=None):
+def score_load_test_windows(windows, min_windows=3):
+    """Validate completeness and score uWebSockets load_test 4-second windows.
+
+    The published method requires 1 ramp-up window plus at least 2 complete
+    post-ramp 4-second windows (min_windows=3). Incomplete runs are rejected
+    rather than scored from a single post-ramp window.
+    """
+    if min_windows < 2:
+        raise ValueError(f"min_windows must be >= 2, got {min_windows}")
+    if len(windows) < min_windows:
+        raise ValueError(
+            f"incomplete load_test run: got {len(windows)} window(s) ({windows}), "
+            f"need at least {min_windows} (1 ramp + {min_windows - 1} post-ramp)"
+        )
+    post_ramp = list(windows[1:])
+    return {
+        "windows": list(windows),
+        "ramp_window": windows[0],
+        "post_ramp_windows": post_ramp,
+        "best_post_ramp": max(post_ramp),
+        "median_post_ramp": statistics.median(post_ramp),
+        "mean_post_ramp": statistics.fmean(post_ramp),
+    }
+
+
+def run_load_test(load_test_bin, port, size, conns, dur, client_cpu, use_ssl,
+                  server_cpu=None, min_windows=3):
     stdbuf = shutil.which("stdbuf") or shutil.which("gstdbuf")
     if not stdbuf:
         raise RuntimeError("GNU stdbuf (or gstdbuf) is required")
@@ -514,20 +540,14 @@ def run_load_test(load_test_bin, port, size, conns, dur, client_cpu, use_ssl, se
         if "Msg/sec:" in line:
             part = line.split("Msg/sec:", 1)[1].strip().split()[0]
             windows.append(float(part))
-    if len(windows) < 2:
-        raise RuntimeError(
-            f"load_test produced fewer than 2 windows ({windows}); stderr={stderr[-300:]}"
-        )
-    post_ramp = windows[1:]
+    try:
+        scored = score_load_test_windows(windows, min_windows=min_windows)
+    except ValueError as exc:
+        raise RuntimeError(f"{exc}; stderr={stderr[-300:]}") from exc
     return {
         "rc": rc,
         "elapsed_s": round(elapsed_s, 3),
-        "windows": windows,
-        "ramp_window": windows[0],
-        "post_ramp_windows": post_ramp,
-        "best_post_ramp": max(post_ramp),
-        "median_post_ramp": statistics.median(post_ramp),
-        "mean_post_ramp": statistics.fmean(post_ramp),
+        **scored,
         "steal_pct": steal_pct,
         "load_1m_before": load_before[0] if load_before else None,
         "load_1m_after": load_after[0] if load_after else None,
@@ -648,6 +668,12 @@ def main():
     parser.add_argument("--sizes", type=int, nargs="+", default=[20, 1024])
     parser.add_argument("--groups", type=int, default=6, help="Number of balanced groups")
     parser.add_argument("--dur", type=int, default=14, help="Seconds per load_test run")
+    parser.add_argument("--min-windows", type=int, default=3,
+                        help="Minimum 4-second Msg/sec windows required for a complete trial "
+                             "(default 3: 1 ramp + 2 post-ramp windows)")
+    parser.add_argument("--max-incomplete-retries", type=int, default=0,
+                        help="Retries per trial purely on window-count incompleteness "
+                             "(independent of score; rejected attempts are disclosed in invalid_records)")
     parser.add_argument("--conns", type=int, default=100, help="Concurrent connections")
     parser.add_argument("--server-cpu", type=int, default=None, help="Pin server with taskset -c")
     parser.add_argument("--client-cpu", type=int, default=None, help="Pin client with taskset -c")
@@ -694,6 +720,7 @@ def main():
     if quiet_scan is not None:
         start_meta["quiet_core_scan"] = quiet_scan
     records = []
+    invalid_records = []
 
     # Pre-flight byte-exact echo verification for every variant.
     verified = {}
@@ -712,26 +739,52 @@ def main():
             stop_server(proc, log)
 
     def run_one(run_idx, g_idx, pos, order, label, size):
-        port = reserve_ephemeral_port()
-        raw_cmd = variants[label]
-        if "{port}" in raw_cmd:
-            cmd = raw_cmd.format(port=port).split()
-        else:
-            cmd = raw_cmd.split() + ["--quiet", "--no-deflate", f"--port={port}"]
-        proc, log, bound_port = start_server(cmd, args.server_cpu)
-        try:
-            res = run_load_test(
-                args.load_test,
-                bound_port,
-                size,
-                args.conns,
-                args.dur,
-                args.client_cpu,
-                args.ssl,
-                server_cpu=args.server_cpu,
-            )
-        finally:
-            stop_server(proc, log)
+        attempts = args.max_incomplete_retries + 1
+        res = None
+        for attempt in range(1, attempts + 1):
+            port = reserve_ephemeral_port()
+            raw_cmd = variants[label]
+            if "{port}" in raw_cmd:
+                cmd = raw_cmd.format(port=port).split()
+            else:
+                cmd = raw_cmd.split() + ["--quiet", "--no-deflate", f"--port={port}"]
+            proc, log, bound_port = start_server(cmd, args.server_cpu)
+            try:
+                res = run_load_test(
+                    args.load_test,
+                    bound_port,
+                    size,
+                    args.conns,
+                    args.dur,
+                    args.client_cpu,
+                    args.ssl,
+                    server_cpu=args.server_cpu,
+                    min_windows=args.min_windows,
+                )
+                break
+            except RuntimeError as exc:
+                if "incomplete load_test run:" in str(exc):
+                    invalid_records.append({
+                        "run": run_idx,
+                        "attempt": attempt,
+                        "group": g_idx,
+                        "pos_in_group": pos,
+                        "group_order": "/".join(order),
+                        "variant": label,
+                        "size": size,
+                        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "reason": str(exc),
+                    })
+                    print(
+                        f"INVALID (incomplete) group={g_idx}/{args.groups} pos={pos} "
+                        f"variant={label} size={size} attempt={attempt}/{attempts}: {exc}",
+                        flush=True,
+                    )
+                    if attempt < attempts:
+                        continue
+                raise
+            finally:
+                stop_server(proc, log)
 
         rec = {
             "run": run_idx,
@@ -895,6 +948,8 @@ def main():
             "order_mode": args.order_mode,
             "size_outer": args.size_outer,
             "dur": args.dur,
+            "min_windows": args.min_windows,
+            "max_incomplete_retries": args.max_incomplete_retries,
             "conns": args.conns,
             "server_cpu": args.server_cpu,
             "client_cpu": args.client_cpu,
@@ -903,6 +958,7 @@ def main():
             "verified_echo": verified,
         },
         "summary": summary,
+        "invalid_records": invalid_records,
         "records": records,
     }
 
