@@ -4537,45 +4537,73 @@ var
 // stress tracker, the watchdog phase marker).
 // ---------------------------------------------------------------------------
 
+type
+  TClientPongProbe = class
+  public
+    Expected: RawByteString;
+    Matched: Boolean;
+    procedure HandlePong(P: PByte; ALen: NativeInt);
+  end;
+
+procedure TClientPongProbe.HandlePong(P: PByte; ALen: NativeInt);
+begin
+  if (ALen = Length(Expected)) and
+     ((ALen = 0) or ((P <> nil) and CompareMem(P, @Expected[1], ALen))) then
+    Matched := True;
+end;
+
 procedure RunClientServerSection;
+var
+  PongProbe: TClientPongProbe;
 begin
   // --- duetto client vs duetto server ---------------------------------------
+  PongProbe := TClientPongProbe.Create;
   Cli := TWSClient.Create;
-  Cli.Connect(Url);
-  Cli.SendText(HelloProbe);
-  Check(Cli.ReadMessage(IsText, Data) and IsText and
-    (Length(Data) = Length(HelloProbe)) and
-    CompareMem(@Data[0], @HelloProbe[1], Length(HelloProbe)),
-    'text echo round-trip');
+  try
+    Cli.Connect(Url);
+    Cli.SendText(HelloProbe);
+    Check(Cli.ReadMessage(IsText, Data) and IsText and
+      (Length(Data) = Length(HelloProbe)) and
+      CompareMem(@Data[0], @HelloProbe[1], Length(HelloProbe)),
+      'text echo round-trip');
 
-  SetLength(Big, 1024 * 1024);
-  for I := 0 to High(Big) do
-    Big[I] := Byte((I * 31 + 7) and $FF);
-  Cli.SendBinary(@Big[0], Length(Big));
-  Check(Cli.ReadMessage(IsText, Data) and (not IsText) and
-    (Length(Data) = Length(Big)) and CompareMem(@Data[0], @Big[0], Length(Big)),
-    'binary echo 1 MiB');
+    SetLength(Big, 1024 * 1024);
+    for I := 0 to High(Big) do
+      Big[I] := Byte((I * 31 + 7) and $FF);
+    Cli.SendBinary(@Big[0], Length(Big));
+    Check(Cli.ReadMessage(IsText, Data) and (not IsText) and
+      (Length(Data) = Length(Big)) and CompareMem(@Data[0], @Big[0], Length(Big)),
+      'binary echo 1 MiB');
 
-  Cli.SendText('one');
-  Cli.SendText('two');
-  Cli.SendText('three');
-  Ok := True;
-  for I := 0 to 2 do
-  begin
-    S := PipelinedMsgs[I];
-    Ok := Ok and Cli.ReadMessage(IsText, Data) and IsText and
-      (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S));
+    Cli.SendText('one');
+    Cli.SendText('two');
+    Cli.SendText('three');
+    Ok := True;
+    for I := 0 to 2 do
+    begin
+      S := PipelinedMsgs[I];
+      Ok := Ok and Cli.ReadMessage(IsText, Data) and IsText and
+        (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S));
+    end;
+    Check(Ok, 'three pipelined messages, in order');
+
+    PongProbe.Expected := 'beat';
+    Cli.Proto.OnPong := PongProbe.HandlePong;
+    Cli.Ping(PongProbe.Expected);
+    S := 'after ping';
+    Cli.SendText(S);
+    Check(Cli.ReadMessage(IsText, Data) and IsText and
+      (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S)),
+      'post-ping text echo undisturbed');
+
+    Cli.Close(1000, 'done');
+    Check(PongProbe.Matched, 'ping auto-ponged with matching payload');
+    Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000), 'clean close echoes 1000');
+  finally
+    if Cli.Proto <> nil then Cli.Proto.OnPong := nil;
+    Cli.Free;
+    PongProbe.Free;
   end;
-  Check(Ok, 'three pipelined messages, in order');
-
-  Cli.Ping('beat');
-  Cli.SendText('after ping');
-  Check(Cli.ReadMessage(IsText, Data) and (Length(Data) = 10),
-    'ping auto-ponged, data stream undisturbed');
-
-  Cli.Close(1000, 'done');
-  Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000), 'clean close echoes 1000');
-  Cli.Free;
 end;
 
 procedure RunHostnameSection;
