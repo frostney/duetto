@@ -128,6 +128,7 @@ type
     procedure SetupTests; override;
     procedure TestPlainOffer;
     procedure TestParameterisedOffer;
+    procedure TestDirectionalWindows;
     procedure TestJunkOfferFallsToNext;
     procedure TestUnknownExtensionIgnored;
     procedure TestDisabledWhenServerForbids;
@@ -212,9 +213,13 @@ begin
     StringReplace(RFCRequest, 'Version: 13', 'Version: 8', []),
     False, HS)).ToBe(False);
   Expect<string>(HS.Failure).ToBe('unsupported version');
+  Expect<Boolean>(HS.UnsupportedVersion).ToBe(True);
+  Expect<Boolean>(Pos('Sec-WebSocket-Version: 13' + CRLF,
+    ServerBuildReject(400, HS.Failure, HS.UnsupportedVersion)) > 0).ToBe(True);
 
   Expect<Boolean>(ServerParseRequest(
     Drop('Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='), False, HS)).ToBe(False);
+  Expect<Boolean>(HS.UnsupportedVersion).ToBe(False);
 
   // Key must decode to exactly 16 bytes (§4.2.1 item 5).
   Expect<Boolean>(ServerParseRequest(
@@ -912,6 +917,36 @@ begin
   Expect<Boolean>(HS.Deflate.ServerNoTakeover).ToBe(True);
 end;
 
+procedure TDeflateNegotiation.TestDirectionalWindows;
+const
+  Param = 'server_max_window_bits=';
+var
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+  Resp, Err: string;
+begin
+  Expect<Boolean>(ServerParseRequest(MakeRequest('permessage-deflate'),
+    True, HS)).ToBe(True);
+  Expect<Integer>(Pos(Param, ServerBuildResponse(HS))).ToBe(0);
+  Expect<Boolean>(ServerParseRequest(MakeRequest(
+    'permessage-deflate; server_max_window_bits=15; client_max_window_bits=8'),
+    True, HS)).ToBe(True);
+  Expect<Boolean>(HS.Deflate.Enabled).ToBe(True);
+  Expect<Integer>(HS.Deflate.ClientMaxBits).ToBe(8);
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(Pos(Param + '15' + CRLF, Resp) > 0).ToBe(True);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    Param + '8', []), HS.Key, True, D, Err)).ToBe(True);
+  Expect<Integer>(D.ServerMaxBits).ToBe(8);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    'client_max_window_bits=8', []), HS.Key, True, D, Err)).ToBe(False);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    Param + '08', []), HS.Key, True, D, Err)).ToBe(False);
+  Expect<Boolean>(ServerParseRequest(MakeRequest(
+    'permessage-deflate; server_max_window_bits=8'), True, HS)).ToBe(True);
+  Expect<Boolean>(HS.Deflate.Enabled).ToBe(False);
+end;
+
 procedure TDeflateNegotiation.TestJunkOfferFallsToNext;
 var
   HS: TWSServerHandshake;
@@ -1055,6 +1090,7 @@ procedure TDeflateNegotiation.SetupTests;
 begin
   Test('plain permessage-deflate offer',         TestPlainOffer);
   Test('parameterised offer honoured',           TestParameterisedOffer);
+  Test('window presence and sender limits',      TestDirectionalWindows);
   Test('invalid offer falls through to next',    TestJunkOfferFallsToNext);
   Test('unknown extension ignored',              TestUnknownExtensionIgnored);
   Test('server policy can refuse deflate',       TestDisabledWhenServerForbids);

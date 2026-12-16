@@ -35,6 +35,7 @@ type
     procedure SetupTests; override;
     procedure TestSharedWindowShrinksRepeats;
     procedure TestNoTakeoverDoesNot;
+    procedure TestFinalBlockAcrossWindow;
   end;
 
   TDeflateDefence = class(TTestSuite)
@@ -353,7 +354,43 @@ begin
   end;
 end;
 
+procedure TDeflateTakeover.TestFinalBlockAcrossWindow;
+const
+  // A final stored block with LEN = 32769, NLEN = 32766. Its last
+  // five bytes cross the ring boundary. The next block refers to them.
+  Header: RawByteString = #1#$01#$80#$FE#$7F;
+  RepeatHello: RawByteString = #$F2#$00#$11#$00#$00;
+var
+  Payload, Encoded, Expected: RawByteString;
+  D: TWSInflater;
+  I: Integer;
+begin
+  Payload := StringOfChar('x', 32764) + 'Hello';
+  Encoded := Header + Payload + RepeatHello;
+  Expected := Payload + 'Hello';
+  D := TWSInflater.Create(15, False, Length(Expected));
+  try
+    // Repeat on one inflater so the second restart also accounts for
+    // the non-zero cursor and the back-reference in the first message.
+    for I := 1 to 2 do
+    begin
+      D.BeginMessage;
+      Expect<Boolean>(D.Feed(@Encoded[1], Length(Encoded))).ToBe(True);
+      Expect<Boolean>(D.Finish).ToBe(True);
+      Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Expected));
+      Expect<Boolean>(CompareMem(D.OutData, @Expected[1], Length(Expected))).ToBe(True);
+    end;
+  finally
+    D.Free;
+  end;
+end;
+
 procedure TDeflateDefence.TestCorruptStream;
+const
+  // Empty stored-block header followed by one partial LEN byte: leaves
+  // bits buffered in the block decoder so Finish must reject it rather
+  // than completing LEN/NLEN with the synthetic 00 00 FF FF tail.
+  PartialStored: array[0..1] of Byte = ($00, $00);
 var
   D: TWSInflater;
   Junk: array[0..15] of Byte;
@@ -365,6 +402,14 @@ begin
   try
     D.BeginMessage;
     OK := D.Feed(@Junk[0], Length(Junk)) and D.Finish;
+    Expect<Boolean>(OK).ToBe(False);
+  finally
+    D.Free;
+  end;
+  D := TWSInflater.Create(15, False, 1 shl 20);
+  try
+    D.BeginMessage;
+    OK := D.Feed(@PartialStored[0], Length(PartialStored)) and D.Finish;
     Expect<Boolean>(OK).ToBe(False);
   finally
     D.Free;
@@ -535,6 +580,7 @@ procedure TDeflateTakeover.SetupTests;
 begin
   Test('shared window shrinks repeats',          TestSharedWindowShrinksRepeats);
   Test('no_context_takeover resets window',      TestNoTakeoverDoesNot);
+  Test('BFINAL retains history across a window wrap', TestFinalBlockAcrossWindow);
 end;
 
 procedure TDeflateDefence.SetupTests;

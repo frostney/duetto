@@ -1073,7 +1073,9 @@ begin
     FTrimDue := 0;
     ArmDeadline(FServer.FCloseTimeoutMs);
     Result := FServer.FlushConn(Self);
-  end;
+  end
+  else if (FProto <> nil) and FProto.CloseSent then
+    FProto.SendClose(ACode, AReason);
 end;
 
 { TWSServer }
@@ -1571,7 +1573,7 @@ begin
       DrainThenDrop(AConn); // drop as soon as the response drains
       Exit;
     end;
-    Resp := ServerBuildReject(400, HS.Failure);
+    Resp := ServerBuildReject(400, HS.Failure, HS.UnsupportedVersion);
     AConn.FTConn.SubmitSend(@Resp[1], Length(Resp)); // best effort
     Exit(DropConn(AConn));
   end;

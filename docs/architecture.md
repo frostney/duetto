@@ -174,8 +174,9 @@ Four nets, from innermost to outermost:
 
 1. **Co-located unit suites** (`lwpt test`, 12 suites in `source/units/*.Test.pas`): RFC §5.7 frame
    vectors and strictness, an exhaustive 16.8M-case UTF-8 differential,
-   handshake acceptance/rejection matrices (including subprotocol and header
-   validation), deflate round-trips with takeover, buffer shrink, and
+   handshake acceptance/rejection matrices (including subprotocol, explicit
+   window sizes and version advertisement), deflate round-trips with takeover,
+   byte-aligned final blocks inside a message, buffer shrink and
    bomb-cap checks, a protocol conformance suite asserting *wire* close
    codes in both roles plus direct-send and streaming-fragment behavior,
    `WS.Transport.PostQueue` (FIFO order, stop rendezvous, edge-triggered

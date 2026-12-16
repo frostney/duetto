@@ -1072,17 +1072,27 @@ begin
     // echo to the reads that follow, or to a later Close.
     if FOpen then
     begin
-      FProto.SendClose(ACode, AReason);
+      try
+        FProto.SendClose(ACode, AReason);
+      except
+        on E: EWSProtocol do raise EWSClient.Create(E.Message);
+      end;
       FlushOut;
     end;
     Exit;
   end;
   // CloseDone, not CloseSent: a close sent from inside OnMessage still
   // gets its bounded wait for the echo here.
+  // A rejected caller-supplied reason leaves the connection usable.
+  if FOpen and not FProto.CloseDone then
+    try
+      FProto.SendClose(ACode, AReason);
+    except
+      on E: EWSProtocol do raise EWSClient.Create(E.Message);
+    end;
   try
     if FOpen and not FProto.CloseDone then
     begin
-      FProto.SendClose(ACode, AReason); // no-op once a close went out
       FlushOut;
       AwaitCloseEcho; // an OnMessage raise unwinds through here
     end;
