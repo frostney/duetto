@@ -6486,6 +6486,9 @@ end;
 {$endif}
 
 procedure RunServerApiSection(var AStressPhase: ShortString);
+const
+  BadCloseWaitMs = 2000;
+  BadClosePollMs = 5;
 var
   ApiSrvT: TServerThread;
   Host: TApiHost;
@@ -6603,10 +6606,10 @@ begin
         (Cli_.ReadMessage(IsText, Data2, 2000) = wrrClosed);
       // AConn.Close flushes immediately before the repeat invalid-UTF-8 Close
       // check runs on the server thread; wait for HandleFragment to finish.
-      Deadline := WSMonotonicMs + 2000;
+      Deadline := WSMonotonicMs + BadCloseWaitMs;
       while (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) = 0) and
             (WSMonotonicMs < Deadline) do
-        Sleep(5);
+        Sleep(BadClosePollMs);
       Check(GotFrag and
         (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) <> 0) and
         Host.BadCloseRejected and Host.RepeatBadCloseRejected and
