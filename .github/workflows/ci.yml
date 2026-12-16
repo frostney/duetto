@@ -46,9 +46,9 @@ on:
   workflow_dispatch:
     inputs:
       split_server:
-        description: Run base, 12 and 13 in fresh fuzzingclient processes
+        description: Run base and each compression subgroup in fresh fuzzingclient processes
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -289,7 +289,7 @@ jobs:
       - name: Autobahn fuzzingclient vs wsecho (server under test)
         timeout-minutes: 20
         env:
-          AUTOBAHN_SPLIT: ${{ inputs.split_server && '1' || '0' }}
+          AUTOBAHN_SPLIT: ${{ (github.event_name != 'workflow_dispatch' || inputs.split_server) && '1' || '0' }}
         run: ./tools/autobahn.sh server
 
       - name: Autobahn fuzzingserver vs wsautobahn (client under test)

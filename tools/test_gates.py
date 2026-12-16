@@ -3,7 +3,10 @@
 import copy
 import hashlib
 import json
+import os
 import runpy
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,16 +97,127 @@ class Reports(unittest.TestCase):
 
     def test_split(self):
         valid = fixture("server")
+        subgroups = ("base", "12.1", "12.2", "12.3", "12.4", "12.5",
+                     "13.1", "13.2", "13.3", "13.4", "13.5", "13.6", "13.7")
         parts = []
-        for family in ("base", "12", "13"):
+        for group in subgroups:
             parts.append({name: {case: value for case, value in cases.items()
-                                 if (case.split(".")[0] if case.startswith(("12.", "13."))
-                                     else "base") == family}
+                                 if (".".join(case.split(".")[:2])
+                                     if case.startswith(("12.", "13."))
+                                     else "base") == group}
                           for name, cases in valid.items()})
-        self.assertEqual([len(p["duetto"]) for p in parts], [301, 90, 126])
+        self.assertEqual([len(p["duetto"]) for p in parts], [301] + [18] * 12)
         self.judge("server", *parts, success=True)
-        self.judge("server", *parts[:2])
+        self.judge("server", *parts[:-1])
         self.judge("server", *parts, parts[0])
+
+    def test_runner_split_and_optional_telemetry(self):
+        repo = Path(__file__).resolve().parent.parent
+        valid = fixture("server")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("tools/autobahn.sh", "tools/autobahn-check.py",
+                        "tools/autobahn-memory.py", "tests/autobahn/fuzzingclient.json"):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo / rel, dst)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            wsecho = build_dir / "wsecho"
+            wsecho.write_text(
+                "#!/usr/bin/env bash\n"
+                "port=9002\n"
+                "for a in \"$@\"; do case \"$a\" in --port=*) port=${a#--port=};; esac; done\n"
+                "echo \"listening on $port\"\n"
+                "trap 'exit 0' TERM INT\n"
+                "while :; do sleep 1; done\n")
+            wsecho.chmod(wsecho.stat().st_mode | stat.S_IXUSR)
+
+            bins = root / "bin"
+            bins.mkdir()
+            (bins / "uname").write_text("#!/usr/bin/env bash\necho Linux\n")
+            (bins / "uname").chmod(0o755)
+            fixture_path = root / "fixture.json"
+            fixture_path.write_text(json.dumps(valid))
+            calls_log = root / "docker-calls.jsonl"
+            docker_stub = bins / "docker"
+            docker_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"fixture = json.loads(Path({str(fixture_path)!r}).read_text())\n"
+                f"log = Path({str(calls_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if not args:\n"
+                "    sys.exit(0)\n"
+                "if args[0] == 'exec':\n"
+                "    # Simulate Linux without cgroup v2 memory.peak counter.\n"
+                "    print('VmRSS: 1024')\n"
+                "    print('VmHWM: 2048')\n"
+                "    sys.exit(0)\n"
+                "if args[0] == 'rm':\n"
+                "    sys.exit(0)\n"
+                "if args[0] == 'run':\n"
+                "    name = args[args.index('--name') + 1]\n"
+                "    vol = args[args.index('-v') + 1].split(':')[0]\n"
+                "    spec = json.loads((Path(vol) / 'spec.json').read_text())\n"
+                "    with log.open('a') as h:\n"
+                "        h.write(json.dumps({'name': name, 'cases': spec.get('cases'),\n"
+                "                            'exclude': spec.get('exclude-cases')}) + '\\n')\n"
+                "    cases_sel = spec.get('cases', ['*'])\n"
+                "    excl = spec.get('exclude-cases', [])\n"
+                "    out = {}\n"
+                "    for agent, items in fixture.items():\n"
+                "        kept = {}\n"
+                "        for cid, val in items.items():\n"
+                "            if cases_sel == ['*']:\n"
+                "                if any(cid.startswith(e[:-1]) for e in excl if e.endswith('*')):\n"
+                "                    continue\n"
+                "                kept[cid] = val\n"
+                "            elif any(cid.startswith(c[:-1]) for c in cases_sel if c.endswith('*')):\n"
+                "                kept[cid] = val\n"
+                "        out[agent] = kept\n"
+                "    server_dir = Path(vol) / 'server'\n"
+                "    server_dir.mkdir(parents=True, exist_ok=True)\n"
+                "    (server_dir / 'index.json').write_text(json.dumps(out))\n"
+                "    sys.exit(0)\n")
+            docker_stub.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bins}:{env['PATH']}"
+            env.pop("AUTOBAHN_SPLIT", None)
+            env.pop("AUTOBAHN_REQUIRE_MEMORY", None)
+
+            # Default split run: 13 subgroup containers, succeeds even without cgroup peak.
+            res = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "server"],
+                                 cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+            self.assertEqual(len(calls), 13)
+            self.assertEqual(calls[0]["exclude"], ["12.*", "13.*"])
+            self.assertEqual([c["cases"] for c in calls[1:]],
+                             [[f"{g}.*"] for g in ("12.1", "12.2", "12.3", "12.4", "12.5",
+                                                   "13.1", "13.2", "13.3", "13.4", "13.5", "13.6", "13.7")])
+            self.assertTrue(all("." not in c["name"] for c in calls))
+
+            # Explicit AUTOBAHN_REQUIRE_MEMORY=1 fails when cgroup counters are missing.
+            calls_log.unlink()
+            env_req = dict(env, AUTOBAHN_REQUIRE_MEMORY="1")
+            res_req = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "server"],
+                                     cwd=root, env=env_req, capture_output=True, text=True)
+            self.assertNotEqual(res_req.returncode, 0)
+            self.assertIn("complete memory samples", res_req.stderr)
+
+            # Explicit AUTOBAHN_SPLIT=0 runs one full container.
+            calls_log.unlink()
+            env_full = dict(env, AUTOBAHN_SPLIT="0")
+            res_full = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "server"],
+                                      cwd=root, env=env_full, capture_output=True, text=True)
+            self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
+            full_calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+            self.assertEqual(len(full_calls), 1)
+            self.assertEqual(full_calls[0]["cases"], ["*"])
+            self.assertEqual(full_calls[0]["exclude"], [])
 
 
 class Release(unittest.TestCase):
@@ -202,6 +316,10 @@ class Release(unittest.TestCase):
         for steps in release_gate.REQUIRED.values():
             for step in steps:
                 self.assertIn(f"name: {step}", workflow)
+        self.assertIn("default: true", workflow)
+        self.assertIn(
+            "AUTOBAHN_SPLIT: ${{ (github.event_name != 'workflow_dispatch' || inputs.split_server) && '1' || '0' }}",
+            workflow)
 
     def test_empty_tag_is_rejected(self):
         with patch.object(sys, "argv", ["gate", self.sha, "--tag", ""]), \

@@ -76,11 +76,16 @@ tools/autobahn.sh client   # suite's fuzzingserver fuzzes build/wsautobahn
   water mark, and each server's RSS and lifetime high water mark. The two servers
   persist across all parts. A peak can occur between samples.
   The last case gives timing context and does not establish the cause.
-- To compare memory use, run `AUTOBAHN_SPLIT=1 tools/autobahn.sh server`
-  or select `split_server` on a manual CI run. Base cases and groups
-  12 and 13 each get a fresh suite process. Compare the maximum recorded
-  peak across processes with the single-process run on the same revision.
-  The whole direction still has 20 minutes.
+- By default (`AUTOBAHN_SPLIT=1`, also the default on CI), Linux server
+  runs split base cases (`1.*`–`10.*`) and each compression subgroup
+  (`12.1`–`12.5`, `13.1`–`13.7`) into fresh suite processes while the two
+  `wsecho` servers persist across all 13 parts, bounding `wstest` RSS
+  well below the runner's 15 GiB limit (observed ~4.7 GiB per subgroup vs
+  14.3 GiB for all of `12.*` and 15.7 GiB OOM in `13.4.17`). Pass
+  `AUTOBAHN_SPLIT=0` (or `split_server=false` on a manual CI run) to run
+  a single-process comparison, and `AUTOBAHN_REQUIRE_MEMORY=1` when
+  complete cgroup memory samples must be mandatory. The whole direction
+  still has 20 minutes.
 
 ## Benchmarks
 
