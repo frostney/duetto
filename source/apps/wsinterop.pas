@@ -7214,7 +7214,9 @@ type
   TTrimProbeHost = class
   public
     ConnId: NativeUInt;
-    Captured, Checked: TEvent;
+    Opened, Captured, Checked: TEvent;
+    OpenedDeflater, OpenedInflater: Boolean;
+    AfterDeflater, AfterInflater: Boolean;
     CapBefore, CapAfter: NativeInt;
     OversizeBefore, OversizeAfter: Boolean;
     procedure OnOpen(AConn: TWSConnection);
@@ -7225,6 +7227,9 @@ type
 procedure TTrimProbeHost.OnOpen(AConn: TWSConnection);
 begin
   ConnId := AConn.Id;
+  OpenedDeflater := AConn.Proto.HasDeflater;
+  OpenedInflater := AConn.Proto.HasInflater;
+  if Opened <> nil then Opened.SetEvent;
 end;
 
 procedure TTrimProbeHost.OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
@@ -7235,6 +7240,8 @@ begin
   // trim clock can elapse under host scheduling jitter.
   CapBefore := AConn.Proto.MsgCapacity;
   OversizeBefore := AConn.Proto.HasOversizeBuffers;
+  AfterDeflater := AConn.Proto.HasDeflater;
+  AfterInflater := AConn.Proto.HasInflater;
   Captured.SetEvent;
 end;
 
@@ -7259,6 +7266,7 @@ begin
   if ACompressed then StressPhase := 'compressed idle trim'
   else StressPhase := 'idle trim';
   Host := TTrimProbeHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
   Host.Captured := TEvent.Create(nil, True, False, '');
   Host.Checked := TEvent.Create(nil, True, False, '');
   TrimSrvT := TServerThread.Create(True);
@@ -7279,6 +7287,14 @@ begin
       Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]), ACompressed);
       Check(Cli_.Deflate.Enabled = ACompressed,
         'idle-trim: negotiated compression ' + BoolToStr(ACompressed, True));
+      if ACompressed then
+      begin
+        Check((not Cli_.Proto.HasDeflater) and (not Cli_.Proto.HasInflater),
+          'lazy-deflate: client leaves both codecs nil after connect');
+        Check((Host.Opened.WaitFor(2000) = wrSignaled) and
+          (not Host.OpenedDeflater) and (not Host.OpenedInflater),
+          'lazy-deflate: server leaves both codecs nil after handshake');
+      end;
       SetLength(Big, 600 * 1024);
       FillChar(Big[0], Length(Big), $5A);
       Cli_.SendBinary(@Big[0], Length(Big));
@@ -7286,6 +7302,9 @@ begin
         (not IsText) and (Length(Reply) = Length(Big)) and
         CompareMem(@Reply[0], @Big[0], Length(Big)),
         'idle-trim: 600 KiB echo round-trip succeeded');
+      if ACompressed then
+        Check(Cli_.Proto.HasDeflater and Cli_.Proto.HasInflater,
+          'lazy-deflate: client allocates both codecs after compressed round-trip');
       EchoDoneMs := WSMonotonicMs;
       // A zero-timeout poll before the quiet window elapses must keep client
       // buffers warm so polling clients retain large-message performance.
@@ -7304,6 +7323,9 @@ begin
         (ACompressed or (Host.CapBefore > 512 * 1024)),
         Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
           [Host.CapBefore]));
+      if ACompressed then
+        Check(Ready and Host.AfterDeflater and Host.AfterInflater,
+          'lazy-deflate: server allocates both codecs after compressed round-trip');
       // After >2x BufferTrimIdleMs of silence (and client ReadMessage timeout),
       // both client and server idle trim clocks must release all >512 KiB
       // buffers even with PingIntervalMs=0 and IdleTimeoutMs=0.
@@ -7340,6 +7362,48 @@ begin
     TrimSrvT.Free;
     Host.Checked.Free;
     Host.Captured.Free;
+    Host.Opened.Free;
+    Host.Free;
+  end;
+end;
+
+procedure RunEagerDeflateDefaultCase;
+var
+  SrvT_: TServerThread;
+  Host: TTrimProbeHost;
+  Cli_: TWSClient;
+begin
+  StressPhase := 'eager deflate default';
+  Host := TTrimProbeHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
+  SrvT_ := TServerThread.Create(True);
+  SrvT_.Srv := TWSServer.Create(0, True);
+  SrvT_.Srv.OnOpen := Host.OnOpen;
+  SrvT_.Srv.Start;
+  SrvT_.Start;
+  try
+    Cli_ := TWSClient.Create;
+    try
+      Check((not SrvT_.Srv.LazyDeflate) and (not Cli_.LazyDeflate),
+        'eager-deflate: LazyDeflate defaults to False on client and server');
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [SrvT_.Srv.Port]), True);
+      Check(Cli_.Deflate.Enabled and Cli_.Proto.HasDeflater and
+        Cli_.Proto.HasInflater,
+        'eager-deflate: client allocates both codecs on connect by default');
+      Check((Host.Opened.WaitFor(2000) = wrSignaled) and
+        Host.OpenedDeflater and Host.OpenedInflater,
+        'eager-deflate: server allocates both codecs on handshake by default');
+      Cli_.Close(1000, '');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    SrvT_.Terminate;
+    SrvT_.Srv.Stop;
+    SrvT_.WaitFor;
+    SrvT_.Srv.Free;
+    SrvT_.Free;
+    Host.Opened.Free;
     Host.Free;
   end;
 end;
@@ -7673,6 +7737,7 @@ begin
   RunClientApiSection(StressPhase);
   RunIdleBufferTrimCase(False);
   RunIdleBufferTrimCase(True);
+  RunEagerDeflateDefaultCase;
   RunChurnRssSection;
   RunServerTlsSection;
   RunStressSection;

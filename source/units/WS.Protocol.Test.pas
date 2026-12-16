@@ -1753,22 +1753,48 @@ var
   Hdr: TWSFrameHeaderBuf;
   Msg: TBytes;
 begin
+  // Eager mode remains the default: both directions allocate on Create.
+  NegotiatedPair(C, S, 256);
+  try
+    Expect<Boolean>(C.HasDeflater and C.HasInflater).ToBe(True);
+    Expect<Boolean>(S.HasDeflater and S.HasInflater).ToBe(True);
+  finally
+    C.Free;
+    S.Free;
+  end;
+
   NegotiatedPair(C, S, 256, True);
   CS := TSink.Create;
   SS := TSink.Create;
   try
     Hook(C, CS);
     Hook(S, SS);
+    // Lazy mode starts with neither codec allocated on either peer.
+    Expect<Boolean>(C.HasDeflater or C.HasInflater).ToBe(False);
+    Expect<Boolean>(S.HasDeflater or S.HasInflater).ToBe(False);
     Expect<Integer>(S.DirectHeader(False, 2048, Hdr)).ToBe(0);
     Msg := CapPayload(2048, False);
+    // Server send allocates only the server deflater.
     S.SendBinary(@Msg[0], Length(Msg));
+    Expect<Boolean>(S.HasDeflater).ToBe(True);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
+    Expect<Boolean>(C.HasDeflater or C.HasInflater).ToBe(False);
     Expect<Boolean>((S.OutPtr^ and $40) <> 0).ToBe(True);
+    // Client receive allocates only the client inflater.
     Wire(S, C);
+    Expect<Boolean>(C.HasInflater).ToBe(True);
+    Expect<Boolean>(C.HasDeflater).ToBe(False);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
     Expect<Boolean>(SameBytes(CS.LastMsg, Msg)).ToBe(True);
+    // Client send allocates only the client deflater.
     C.SendBinary(@Msg[0], 256);
+    Expect<Boolean>(C.HasDeflater).ToBe(True);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
     Expect<Boolean>(((C.OutPtr^ and $40) <> 0) and
       ((C.OutPtr[1] and $80) <> 0)).ToBe(True);
+    // Server receive allocates the server inflater.
     Wire(C, S);
+    Expect<Boolean>(S.HasInflater).ToBe(True);
     Expect<Boolean>((Length(SS.LastMsg) = 256) and
       CompareMem(@SS.LastMsg[0], @Msg[0], 256)).ToBe(True);
     C.SendBinary(@Msg[0], 257);

@@ -198,6 +198,11 @@ type
     // the 512 KiB shrink floor, so the server only arms its idle trim timer
     // for connections that actually hold a spike.
     function HasOversizeBuffers: Boolean; inline;
+    // True once the corresponding permessage-deflate codec has been allocated.
+    // Eager connections allocate both on Create; lazy ones allocate each
+    // direction independently on first compressed send or receive.
+    function HasDeflater: Boolean; inline;
+    function HasInflater: Boolean; inline;
 
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
@@ -426,6 +431,16 @@ begin
     (Length(FCarry) > BufferShrinkFloor) or
     ((FDeflater <> nil) and FDeflater.HasOversizeScratch) or
     ((FInflater <> nil) and FInflater.HasOversizeScratch);
+end;
+
+function TWSProtocol.HasDeflater: Boolean;
+begin
+  Result := FDeflater <> nil;
+end;
+
+function TWSProtocol.HasInflater: Boolean;
+begin
+  Result := FInflater <> nil;
 end;
 
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
