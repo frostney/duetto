@@ -2157,13 +2157,16 @@ end;
 
 // A listening socket on 127.0.0.1 at a kernel-assigned port; -1 when
 // any step fails (the socket is then already closed).
-function OpenLoopbackListener(out APort: Word): Tsocket;
+function OpenLoopbackListener(out APort: Word;
+  ARecvBuf: LongInt = 0): Tsocket;
 var
   SA: TInetSockAddr;
   Len: LongInt; // socklen_t on POSIX, int on WinSock: 32 bits on both
 begin
   Result := fpSocket(AF_INET, SOCK_STREAM, 0);
   if Result < 0 then Exit(-1);
+  if ARecvBuf > 0 then
+    fpSetSockOpt(Result, SOL_SOCKET, SO_RCVBUF, @ARecvBuf, SizeOf(ARecvBuf));
   FillChar(SA, SizeOf(SA), 0);
   SA.sin_family := AF_INET;
   SA.sin_addr.s_addr := htonl($7F000001);
@@ -4889,7 +4892,7 @@ var
   CliFd, SrvFd: Tsocket;
   RecvBuf: LongInt;
   Buf: array[0..4095] of Byte;
-  Got, ClientBytes: Integer;
+  Got, ClientBytes, WaitLeft: Integer;
   StopAt: QWord;
 begin
   PeerReleased := False;
@@ -4928,9 +4931,11 @@ begin
     // before RobustPeerReadMs. A leaked open socket stalls WaitSocket
     // until StopAt and leaves PeerReleased False.
     StopAt := WSMonotonicMs + RobustPeerReadMs;
-    while WSMonotonicMs < StopAt do
+    while True do
     begin
-      Got := WaitSocket(CliFd, False, Integer(StopAt - WSMonotonicMs));
+      WaitLeft := RemainingMs(StopAt);
+      if WaitLeft <= 0 then Break;
+      Got := WaitSocket(CliFd, False, WaitLeft);
       if Got <= 0 then Break;
       Got := fpRecv(CliFd, @Buf[0], SizeOf(Buf), 0);
       if Got <= 0 then
@@ -4943,29 +4948,6 @@ begin
     if SrvFd >= 0 then CloseSocket(SrvFd);
     CloseSocket(CliFd);
   end;
-end;
-
-function OpenSmallBufLoopbackListener(ARecvBuf: LongInt;
-  out APort: Word): Tsocket;
-var
-  SA: TInetSockAddr;
-  Len: LongInt;
-begin
-  Result := fpSocket(AF_INET, SOCK_STREAM, 0);
-  if Result < 0 then Exit(-1);
-  if ARecvBuf > 0 then
-    fpSetSockOpt(Result, SOL_SOCKET, SO_RCVBUF, @ARecvBuf, SizeOf(ARecvBuf));
-  FillChar(SA, SizeOf(SA), 0);
-  SA.sin_family := AF_INET;
-  SA.sin_addr.s_addr := htonl($7F000001);
-  Len := SizeOf(SA);
-  if (fpBind(Result, @SA, SizeOf(SA)) <> 0) or (fpListen(Result, 1) <> 0) or
-     (fpGetSockName(Result, @SA, @Len) <> 0) then
-  begin
-    CloseSocket(Result);
-    Exit(-1);
-  end;
-  APort := ntohs(SA.sin_port);
 end;
 
 procedure CheckTlsUpgradeWriteStall(const ATls: TWSClientTls;
@@ -4995,7 +4977,7 @@ begin
     SrvT.Srv.Start;
     SrvT.Start;
 
-    Listener := OpenSmallBufLoopbackListener(8192, ProxyPort);
+    Listener := OpenLoopbackListener(ProxyPort, 8192);
     if Listener < 0 then
     begin
       Check(False, 'tls: HandshakeTimeoutMs bounds a stalled encrypted upgrade write (no listener)');
