@@ -135,8 +135,6 @@ type
     procedure SetOnFragment(AHandler: TWSClientFragment);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
     procedure Deliver(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
-    function RawRead(P: PByte; ALen: Integer): Integer;
-    function RawWrite(P: PByte; ALen: Integer): Integer;
     function TlsRead(P: PByte; ALen: Integer): Integer;
     function TlsWrite(P: PByte; ALen: Integer): Integer;
     procedure FlushOut;
@@ -155,6 +153,11 @@ type
     function ReadUpgradeResponse(ADeadline: QWord; out AHeaderEnd: Integer;
       const APeer: string): RawByteString;
     procedure AwaitCloseEcho;
+  protected
+    function RawRead(P: PByte; ALen: Integer): Integer; virtual;
+    function RawWrite(P: PByte; ALen: Integer): Integer; virtual;
+    procedure FinishUpgrade(const AKey: string; AOfferDeflate: Boolean;
+      AMaxMessage: NativeInt; ADeadline: QWord; const APeer: string);
   public
     constructor Create;
     destructor Destroy; override;
@@ -869,13 +872,41 @@ begin
   until AHeaderEnd > 0;
 end;
 
+procedure TWSClient.FinishUpgrade(const AKey: string; AOfferDeflate: Boolean;
+  AMaxMessage: NativeInt; ADeadline: QWord; const APeer: string);
+var
+  Raw: RawByteString;
+  HdrEnd: Integer;
+  Err: string;
+begin
+  Raw := ReadUpgradeResponse(ADeadline, HdrEnd, APeer);
+  if not ClientParseResponse(Copy(Raw, 1, HdrEnd), AKey, AOfferDeflate,
+      FProtocols, FDeflate, FSelectedProtocol, Err) then
+    raise EWSClient.Create('handshake rejected: ' + Err);
+  if FUseTls and (ADeadline <> WSNoDeadline) then
+    try
+      TransportSecurityClearDeadline(FTls);
+    except
+      on E: ETransportSecurityError do
+        raise EWSClient.Create('TLS handshake failed: ' + E.Message);
+    end;
+
+  FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
+  if Assigned(FOnFragment) then FProto.OnFragment := Deliver
+  else FProto.OnMessage := ProtoMessage;
+  FOpen := True;
+
+  // Anything the server pipelined behind its 101 goes straight in.
+  if HdrEnd < Length(Raw) then
+    Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd);
+end;
+
 procedure TWSClient.Connect(const AUrl: string; AOfferDeflate: Boolean;
   AMaxMessage: NativeInt);
 var
   Url: TWSUrl;
   Key, Req, Err: string;
-  Raw: RawByteString;
-  HdrEnd, Sent, Written: Integer;
+  Sent, Written: Integer;
   Deadline: QWord;
   TlsOpts: TTransportSecurityClientOptions;
 begin
@@ -930,26 +961,7 @@ begin
       Inc(Sent, Written);
     end;
 
-    Raw := ReadUpgradeResponse(Deadline, HdrEnd, Url.Authority);
-    if not ClientParseResponse(Copy(Raw, 1, HdrEnd), Key, AOfferDeflate,
-        FProtocols, FDeflate, FSelectedProtocol, Err) then
-      raise EWSClient.Create('handshake rejected: ' + Err);
-    if FUseTls and (Deadline <> WSNoDeadline) then
-      try
-        TransportSecurityClearDeadline(FTls);
-      except
-        on E: ETransportSecurityError do
-          raise EWSClient.Create('TLS handshake failed: ' + E.Message);
-      end;
-
-    FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
-    if Assigned(FOnFragment) then FProto.OnFragment := Deliver
-    else FProto.OnMessage := ProtoMessage;
-    FOpen := True;
-
-    // Anything the server pipelined behind its 101 goes straight in.
-    if HdrEnd < Length(Raw) then
-      Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd);
+    FinishUpgrade(Key, AOfferDeflate, AMaxMessage, Deadline, Url.Authority);
   except
     // Nothing half-open survives a failed Connect (a raising OnMessage
     // or OnFragment on pipelined data included). The protocol object stays for

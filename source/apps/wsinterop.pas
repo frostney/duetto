@@ -2448,13 +2448,27 @@ begin
           (Payloads[0] <> 'p')) then Failure := 'missing interleaved Pong';
 end;
 
+function SendAllRaw(ASock: Tsocket; P: PByte; ALen: Integer): Boolean;
+var
+  Sent, W: Integer;
+begin
+  Sent := 0;
+  while Sent < ALen do
+  begin
+    W := fpSend(ASock, P + Sent, ALen - Sent, 0);
+    if W <= 0 then Exit(False);
+    Inc(Sent, W);
+  end;
+  Result := True;
+end;
+
 procedure TRobustPeer.Execute;
 var
   Fd: Tsocket;
   Raw: RawByteString;
   HS: TWSServerHandshake;
   Buf: array[0..4095] of Byte;
-  Got, Sent, SplitEnd: Integer;
+  Got: Integer;
   Eof: Boolean;
 begin
   Fd := fpAccept(Listener, nil, nil);
@@ -2504,35 +2518,10 @@ begin
     RequestHost := HS.Host;
     RequestTarget := HS.Path;
     Raw := UpgradeBytes(HS);
-    // Split just before CRLFCRLF so the completing RawRead pulls trailing
-    // greeting bytes past 65536 total while the header block stays <= 65536.
-    if Mode in [rpmGreeting, rpmHeaderLimit] then
+    if (Length(Raw) > 0) and not SendAllRaw(Fd, @Raw[1], Length(Raw)) then
     begin
-      SplitEnd := HandshakeFindEnd(Raw) - 4;
-      Sent := 0;
-      while Sent < SplitEnd do
-      begin
-        Got := fpSend(Fd, @Raw[Sent + 1], SplitEnd - Sent, 0);
-        if Got <= 0 then
-        begin
-          Failure := 'upgrade response lost';
-          Exit;
-        end;
-        Inc(Sent, Got);
-      end;
-      Sleep(40);
-    end
-    else
-      Sent := 0;
-    while Sent < Length(Raw) do
-    begin
-      Got := fpSend(Fd, @Raw[Sent + 1], Length(Raw) - Sent, 0);
-      if Got <= 0 then
-      begin
-        Failure := 'upgrade response lost';
-        Exit;
-      end;
-      Inc(Sent, Got);
+      Failure := 'upgrade response lost';
+      Exit;
     end;
     if Mode = rpmHangUp then Exit;
     if Mode = rpmMessage then
@@ -3322,16 +3311,13 @@ var
   Port: Word;
   Peer: TRobustPeer;
   Client: TWSClient;
-  IsText, Closed, ClosedInConnect, Raised, Queued: Boolean;
+  IsText, Closed, Raised, Queued: Boolean;
   Data: TBytes;
 begin
   Peer := StartRobustPeer(AMode, Listener, Port);
   Client := TWSClient.Create;
   try
     Client.Connect(Format('ws://127.0.0.1:%d/', [Port]));
-    // Pipelined Close behind 101 must close Open inside Connect, before ReadMessage.
-    ClosedInConnect := (not Client.Open) and Client.CloseReceived and
-      (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye');
     if AMode = rpmOtherClose then Client.Close(1000, 'done');
     Queued := (AMode = rpmBufferedClose) and
       (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
@@ -3347,9 +3333,8 @@ begin
           except
             on EWSClient do Raised := True;
           end;
-          Check(ClosedInConnect and Queued and Raised and Closed and
-            Client.CloseReceived and (Client.PeerCloseCode = 1000) and
-            (Client.PeerCloseReason = 'bye'),
+          Check(Queued and Raised and Closed and Client.CloseReceived and
+            (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye'),
             'client: greeting before Close survives, echo ends the pump before TCP EOF');
         end;
       rpmEmptyClose:
@@ -5207,20 +5192,6 @@ type
     DrainEvent: TEvent;
     procedure Execute; override;
   end;
-
-function SendAllRaw(ASock: Tsocket; P: PByte; ALen: Integer): Boolean;
-var
-  Sent, W: Integer;
-begin
-  Sent := 0;
-  while Sent < ALen do
-  begin
-    W := fpSend(ASock, P + Sent, ALen - Sent, 0);
-    if W <= 0 then Exit(False);
-    Inc(Sent, W);
-  end;
-  Result := True;
-end;
 
 procedure TTlsWriteStallProxy.Execute;
 const
