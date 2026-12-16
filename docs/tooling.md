@@ -158,9 +158,10 @@ The test and Autobahn jobs use [setup-lwpt](https://github.com/frostney/setup-lw
 to verify and install the release named by `LWPT_VERSION`. The action
 revision is pinned separately by commit. When updating it, change all
 four calls in `pr.yml` and `ci.yml` together. The workflows install FPC
-first. On Windows the action selects the compiler and units for
-`fpc-win-target` from that installation. Each job still verifies the
-committed modules and lockfile with `lwpt install --frozen`.
+first. On Windows the action selects the compiler and units for the
+CI job's `target` or the PR job's `fpc-win-target` from that installation.
+Each job still verifies the committed modules and lockfile with
+`lwpt install --frozen`.
 
 ### Dependency layout note
 

@@ -81,12 +81,10 @@ jobs:
           - target: x86_64-win64
             runner: windows-latest
             fpc-install: choco
-            fpc-win-target: x86_64-win64
             exe: .exe
           - target: i386-win32
             runner: windows-latest
             fpc-install: choco
-            fpc-win-target: i386-win32
             exe: .exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -131,7 +129,7 @@ jobs:
         uses: frostney/setup-lwpt@7db1bcf0bea3964a19208bc980344cc20bf74359
         with:
           version: ${{ env.LWPT_VERSION }}
-          windows-target: ${{ matrix.fpc-win-target }}
+          windows-target: ${{ runner.os == 'Windows' && matrix.target || '' }}
           windows-fpc-root: ${{ runner.os == 'Windows' && env.WINDOWS_FPC_ROOT || '' }}
 
       - name: lwpt install --frozen (verify lockfile + committed modules)
