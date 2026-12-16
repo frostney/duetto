@@ -7,7 +7,7 @@ Direction 2: duetto wsprobe client -> python echo server
 Plus raw-socket pokes at wsecho that a conforming client can't emit,
 asserting RFC 6455 close codes from an independent codebase.
 """
-import asyncio, socket, struct, subprocess, sys, time, os
+import asyncio, socket, struct, sys, time, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Extension-less on purpose: on Windows these resolve because CreateProcess
@@ -60,14 +60,21 @@ async def client_vs_wsecho(port):
         check(await ws.recv() == big, "py->duetto deflate 400 KB echo")
 
 # --------------------------------------------------- raw violations, direction 1
-def raw_handshake(port):
-    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+def raw_upgrade(s, version):
     s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
               b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-              b"Sec-WebSocket-Version: 13\r\n\r\n")
+              b"Sec-WebSocket-Version: " + version + b"\r\n\r\n")
     buf = b""
     while b"\r\n\r\n" not in buf:
-        buf += s.recv(4096)
+        part = s.recv(4096)
+        if not part:
+            raise EOFError("connection closed before the upgrade headers")
+        buf += part
+    return buf.split(b"\r\n\r\n", 1)[0]
+
+def raw_handshake(port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    buf = raw_upgrade(s, b"13")
     assert b"101" in buf.split(b"\r\n")[0]
     return s
 
@@ -91,6 +98,13 @@ def read_close_code(s):
         return -1
 
 def violations(port):
+    for version in (b"8", b"12"):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
+            headers = raw_upgrade(peer, version).lower().split(b"\r\n")
+            check(headers[0].startswith(b"http/1.1 400 ") and
+                  headers.count(b"sec-websocket-version: 13") == 1,
+                  f"unsupported version {version.decode()} advertises version 13")
+
     s = raw_handshake(port)
     s.sendall(b"\x81\x05hello")                      # unmasked client text
     check(read_close_code(s) == 1002, "raw unmasked frame -> 1002"); s.close()
@@ -126,16 +140,38 @@ async def wsprobe_vs_python_server():
             sys.stdout.write(out.decode())
             check(proc.returncode == 0, f"duetto client vs python server ({label})")
 
-async def main():
-    server = subprocess.Popen([WSECHO, "--port=0", "--quiet"],
-                              stdout=subprocess.PIPE, text=True)
+async def check_startup_error(option, expected):
+    server = await asyncio.create_subprocess_exec(
+        WSECHO, option, "--quiet", stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
     try:
-        port = int(server.stdout.readline().split()[-1])
+        output, _ = await asyncio.wait_for(server.communicate(), 10)
+        check(server.returncode == expected and b"listening on " not in output,
+              f"wsecho {option} exits {expected} without announcing readiness")
+    finally:
+        if server.returncode is None:
+            server.kill()
+            await server.wait()
+
+
+async def main():
+    await check_startup_error("--port=-1", 2)
+    await check_startup_error("--port=65536", 2)
+    await check_startup_error("--bind=invalid", 1)
+    server = await asyncio.create_subprocess_exec(
+        WSECHO, "--port=0", "--quiet", stdout=asyncio.subprocess.PIPE)
+    try:
+        line = await asyncio.wait_for(server.stdout.readline(), 10)
+        port = int(line.split()[-1])
+        check(line.strip() == f"listening on {port}".encode() and 0 < port <= 65535,
+              "wsecho announces its assigned port")
         await client_vs_wsecho(port)
         violations(port)
         await wsprobe_vs_python_server()
     finally:
-        server.terminate()
+        if server.returncode is None:
+            server.terminate()
+        await server.wait()
     print()
     print("cross-check: ALL PASSED" if failures == 0
           else f"cross-check: {failures} FAILURE(S)")

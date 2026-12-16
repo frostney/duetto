@@ -19,8 +19,9 @@ type
     Enabled: Boolean;
     ServerNoTakeover: Boolean;  // our compressor resets per message (server role)
     ClientNoTakeover: Boolean;  // peer compressor resets per message
-    ServerMaxBits: Integer;     // window bits our compressor uses, 9..15
-    ClientMaxBits: Integer;     // window bits peer compressor uses, 9..15
+    ServerMaxBits: Integer;     // server compressor, 8..15 on receipt
+    ClientMaxBits: Integer;     // client compressor, 8..15 on receipt
+    ServerMaxBitsPresent: Boolean;
     procedure Reset;
   end;
 
@@ -49,6 +50,7 @@ type
     Host: string;
     Key: string;
     Version: Integer;
+    UnsupportedVersion: Boolean;
     Protocols: string;          // raw Sec-WebSocket-Protocol value (app decides)
     SelectedProtocol: string;   // chosen subprotocol echoed in 101 ('' = none)
     ExtraHeaders: string;       // validated 'Name: Value'#13#10 lines appended to 101
@@ -109,7 +111,8 @@ function HandshakeMatchProtocol(const AOffered: string;
 function ServerParseRequest(const ARaw: RawByteString; AAllowDeflate: Boolean;
   out AHS: TWSServerHandshake): Boolean;
 function ServerBuildResponse(const AHS: TWSServerHandshake): RawByteString;
-function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString;
+function ServerBuildReject(ACode: Integer; const AReason: string;
+  AAdvertiseVersion: Boolean = False): RawByteString;
 
 // --- client role ---------------------------------------------------------
 // Crypto-quality random bytes (/dev/urandom on Unix, Randomize fallback).
@@ -277,6 +280,7 @@ begin
   ClientNoTakeover := False;
   ServerMaxBits := 15;
   ClientMaxBits := 15;
+  ServerMaxBitsPresent := False;
 end;
 
 function HandshakeFindEnd(ABuf: PByte; ALen: Integer): Integer; overload;
@@ -618,25 +622,25 @@ begin
 
     if Name = 'server_no_context_takeover' then
     begin
-      if (Value <> '') or SeenServerNT then Exit;
+      if (EQ <> 0) or SeenServerNT then Exit;
       SeenServerNT := True;
       D.ServerNoTakeover := True;
     end
     else if Name = 'client_no_context_takeover' then
     begin
-      if (Value <> '') or SeenClientNT then Exit;
+      if (EQ <> 0) or SeenClientNT then Exit;
       SeenClientNT := True;
       D.ClientNoTakeover := True;
     end
     else if Name = 'server_max_window_bits' then
     begin
-      // In offers and responses this always carries a value 8..15. We
-      // can honor 9..15 (zlib cannot produce a true 8-bit window), so an
-      // 8 makes this offer unacceptable.
+      // The receiver can inflate every RFC window. Only our own
+      // compressor needs at least 9 bits.
       if SeenServerMB then Exit;
       SeenServerMB := True;
-      if not TryStrToInt(Value, Bits) then Exit;
-      if (Bits < 9) or (Bits > 15) then Exit;
+      if not TryStrToInt(Value, Bits) or (IntToStr(Bits) <> Value) then Exit;
+      if (Bits < 8) or (Bits > 15) or ((Bits = 8) and not AIsResponse) then Exit;
+      D.ServerMaxBitsPresent := True;
       D.ServerMaxBits := Bits;
     end
     else if Name = 'client_max_window_bits' then
@@ -646,12 +650,12 @@ begin
       if Value = '' then
       begin
         // Valid only in an offer: "I could limit my window if you ask."
-        if AIsResponse then Exit;
+        if AIsResponse or (EQ <> 0) then Exit;
       end
       else
       begin
-        if not TryStrToInt(Value, Bits) then Exit;
-        if (Bits < 9) or (Bits > 15) then Exit;
+        if not TryStrToInt(Value, Bits) or (IntToStr(Bits) <> Value) then Exit;
+        if (Bits < 8) or (Bits > 15) or ((Bits = 8) and AIsResponse) then Exit;
         D.ClientMaxBits := Bits;
       end;
     end
@@ -914,9 +918,12 @@ begin
     Exit;
   end;
 
-  AHS.Version := StrToIntDef(H[ShiVersion].Value, -1);
-  if AHS.Version <> 13 then
+  if H[ShiVersion].Value = '13' then
+    AHS.Version := 13
+  else
   begin
+    AHS.Version := StrToIntDef(H[ShiVersion].Value, -1);
+    AHS.UnsupportedVersion := H[ShiVersion].Value <> '';
     AHS.Failure := 'unsupported version';
     Exit;
   end;
@@ -963,9 +970,8 @@ begin
       B.App('; server_no_context_takeover');
     if AHS.Deflate.ClientNoTakeover then
       B.App('; client_no_context_takeover');
-    // Echo server_max_window_bits only when the client constrained it;
-    // 15 is the default so a silent 15 needs no parameter.
-    if AHS.Deflate.ServerMaxBits < 15 then
+    // An explicitly offered 15 still requires an answer (§7.1.2.1).
+    if AHS.Deflate.ServerMaxBitsPresent or (AHS.Deflate.ServerMaxBits < 15) then
     begin
       B.App('; server_max_window_bits=');
       B.App(IntToStr(AHS.Deflate.ServerMaxBits));
@@ -978,7 +984,8 @@ begin
   Result := B.Done;
 end;
 
-function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString;
+function ServerBuildReject(ACode: Integer; const AReason: string;
+  AAdvertiseVersion: Boolean): RawByteString;
 var
   StatusText: string;
   B: TWSStrBuilder;
@@ -997,7 +1004,7 @@ begin
   B.App(' ');
   B.App(StatusText);
   B.App(#13#10'Connection: close'#13#10);
-  if ACode = 426 then
+  if (ACode = 426) or AAdvertiseVersion then
     B.App('Sec-WebSocket-Version: 13'#13#10);
   B.App('Content-Length: ');
   B.App(IntToStr(Length(AReason)));
