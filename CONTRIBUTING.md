@@ -50,9 +50,9 @@ request is mergeable when:
 4. Documentation naming the changed surface is updated in its one
    canonical place, and [`docs/comparison.md`](docs/comparison.md) is
    never left claiming numbers the change invalidated.
-5. The review is complete before the merge: a draft is marked ready only
-   when CI is green, and the merge waits for the automated review to
-   finish.
+5. Complete the [Codex review](docs/tooling.md#code-review) and
+   address its findings before merging. For a draft, wait for CI to
+   pass before marking it ready for review.
 
 Pull requests are squash-merged; branches are merged forward, never
 rebased.

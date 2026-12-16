@@ -44,12 +44,17 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      split_server:
+        description: Run base, 12 and 13 in fresh fuzzingclient processes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
-  LWPT_VERSION: "0.10.0"
+  LWPT_VERSION: "0.11.0"
 
 jobs:
   test:
@@ -110,12 +115,9 @@ jobs:
           fpc -iV
           [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
 
-      - name: Install FPC (brew)
+      - name: Install verified FPC 3.2.2 (macOS)
         if: matrix.fpc-install == 'brew'
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+        run: tools/install-macos-fpc.sh ${{ matrix.target }}
 
       # One official installer carries native win32 and the win64 cross
       # set (choco's package is i386-only and downloads.freepascal.org
@@ -148,7 +150,7 @@ jobs:
           done
           if [ -z "$FPC_BIN" ]; then echo "::error::Chocolatey FPC install: fpc.exe not found"; exit 1; fi
           echo "Using FPC at $FPC_BIN"
-          echo "$(dirname "$FPC_BIN")" >> "$GITHUB_PATH"
+          dirname "$FPC_BIN" >> "$GITHUB_PATH"
           echo "LWPT_FPC=$(cygpath -w "$FPC_BIN")" >> "$GITHUB_ENV"
           INSTANTFPC_BIN=$(find "$(dirname "$FPC_BIN")" -name instantfpc.exe -type f 2>/dev/null | head -1)
           if [ -n "$INSTANTFPC_BIN" ]; then
@@ -222,11 +224,11 @@ jobs:
       - name: lwpt test (co-located unit suites)
         run: lwpt test
 
-      # WSINTEROP_REQUIRE_TLS: the Linux and macOS legs carry the server's
-      # runtime TLS coverage; a missing OpenSSL must fail, not skip.
+      # The openssl CLI generates temporary loopback identities only.
+      # All Windows client and server handshakes run through SChannel.
       - name: wsinterop (live-socket battery, own client vs own server)
         env:
-          WSINTEROP_REQUIRE_TLS: ${{ (matrix.fpc-install == 'apt' || matrix.fpc-install == 'brew') && '1' || '' }}
+          WSINTEROP_REQUIRE_TLS: '1'
         run: ./build/wsinterop${{ matrix.exe }}
 
       # Cross-implementation net vs the python `websockets` reference,
@@ -286,6 +288,8 @@ jobs:
 
       - name: Autobahn fuzzingclient vs wsecho (server under test)
         timeout-minutes: 20
+        env:
+          AUTOBAHN_SPLIT: ${{ inputs.split_server && '1' || '0' }}
         run: ./tools/autobahn.sh server
 
       - name: Autobahn fuzzingserver vs wsautobahn (client under test)
@@ -324,11 +328,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install FPC (brew)
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+      - name: Install verified FPC 3.2.2 (macOS)
+        run: tools/install-macos-fpc.sh aarch64-darwin
 
       - name: Install lwpt (release binary, checksum-verified)
         run: |
@@ -372,29 +373,7 @@ jobs:
           "$HOME/Library/Python/2.7/bin/wstest" --help >/dev/null
 
       - name: Autobahn fuzzingclient vs wsecho (native, both agents)
-        run: |
-          set -euo pipefail
-          ./build/wsecho --port=9002 --quiet &
-          PID_DEFLATE=$!
-          ./build/wsecho --port=9003 --quiet --no-deflate &
-          PID_PLAIN=$!
-          sleep 1
-          mkdir -p reports-macos
-          cat > "$RUNNER_TEMP/fuzzingclient-macos.json" <<'JSON'
-          {
-              "outdir": "./reports-macos",
-              "servers": [
-                  {"agent": "duetto-macos", "url": "ws://127.0.0.1:9002"},
-                  {"agent": "duetto-macos-nodeflate", "url": "ws://127.0.0.1:9003"}
-              ],
-              "cases": ["*"],
-              "exclude-cases": [],
-              "exclude-agent-cases": {}
-          }
-          JSON
-          "$HOME/Library/Python/2.7/bin/wstest" -m fuzzingclient -s "$RUNNER_TEMP/fuzzingclient-macos.json"
-          kill "$PID_DEFLATE" "$PID_PLAIN" || true
-          python3 tools/autobahn-check.py --direction=server reports-macos/index.json
+        run: WSTEST="$HOME/Library/Python/2.7/bin/wstest" ./tools/autobahn.sh server-macos
 
       - name: Upload macOS Autobahn reports
         if: always()
@@ -402,4 +381,4 @@ jobs:
         with:
           name: autobahn-macos-reports
           retention-days: 30
-          path: reports-macos/
+          path: tests/autobahn/reports/

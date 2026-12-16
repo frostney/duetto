@@ -33,8 +33,8 @@ once on protocol failure, after queueing the appropriate close frame
 | `WS.Url` | RFC 6455 §3 `ws://` / `wss://` URIs for the client: case-insensitive scheme, ASCII registered names, IPv4 and bracketed IPv6 literals, RFC 3986 userinfo accepted and never sent (RFC 6455 has no URI credentials), port 1–65535 with the scheme default when absent, the §3 resource name (`ws://h?x=1` requests `/?x=1`), fragments refused (§3), control characters and spaces refused in host, path and query, and the §4.1 `Host` value (brackets kept, port only when it is not the scheme default) |
 | `WS.Deflate` | RFC 7692 over paszlib: raw deflate, sync flush, 4-byte tail, context takeover control, `TWSDeflater.CompressTo` buffer reuse, inflate output cap, and 512 KiB `DeflateShrinkFloor` memory shrink |
 | `WS.Protocol` | the sans-I/O machine above, including fragmented/streamed sends (`BeginMessage`/`SendFragment`/`EndMessage` with interleaved control frames), opt-in `OnFragment` streaming receive, 512 KiB `BufferShrinkFloor` hysteresis (`FOut`/`FMsg`/`FCarry`, read via `OutCapacity`/`MsgCapacity`/`CarryCapacity`, shrink after 8 below-floor cycles or on idle via `TrimBuffers`, triggered automatically by `TWSServer.BufferTrimIdleMs` — default 5 s even with keepalive off — and by `TWSClient.ReadMessage` on timeout), and loud `EWSProtocol` rejection of whole-message sends mid-fragment, negative lengths, and >125 B control payloads instead of silent drops |
-| `WS.Client.Connect` | client TCP resolution (`getaddrinfo`, `AF_UNSPEC`) and RFC 8305 Happy Eyeballs v2 connection racer: IPv6/IPv4 interleaving, 250 ms stagger (shortened when `ConnectTimeoutMs < 250 ms`), 10 ms minimum spacing, multi-socket `poll`/`select` readiness within one shared `ConnectTimeoutMs` deadline |
-| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` or pre-connect `OnFragment` inside the read that completed them; a transport/peer failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` and caller API misuse (sending when disconnected, mid-fragment whole-message sends, negative lengths on `SendText`/`SendBinary`/`Ping`, or >125 B `Ping`) raise `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the 101 wait and the close echo — over `wss://` the last two bound only the wait for the first ciphertext, and the TLS handshake itself stays unbounded until it can run on a non-blocking socket and lwpt can disarm its deadline afterwards — and `BufferTrimIdleMs` (5 s by default) trims idle >512 KiB protocol buffers on bounded `ReadMessage` timeouts once the quiet window has elapsed (polls retain oversized buffers until the configured quiet window has elapsed, after which `ReadMessage(..., 0)` or short bounded reads can also trim them); plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Linux `wss://` (lwpt's macOS and Windows TLS paths do not retry it), and reconnects release everything the previous connection held |
+| `WS.Client.Connect` | client TCP resolution (`getaddrinfo`, `AF_UNSPEC`) and RFC 8305 Happy Eyeballs v2 connection racer: IPv6/IPv4 interleaving, 250 ms stagger shortened to share a tight budget, 10 ms minimum spacing even after immediate failures, multi-socket `poll`/`select` readiness within one shared `ConnectTimeoutMs` deadline |
+| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` or pre-connect `OnFragment` inside the read that completed them; a transport/peer failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` and caller API misuse (sending when disconnected, mid-fragment whole-message sends, negative lengths on `SendText`/`SendBinary`/`Ping`, or >125 B `Ping`) raise `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the opening handshake and the close echo — over `wss://`, a positive `HandshakeTimeoutMs` bounds TLS negotiation, the encrypted upgrade send and the 101 wait under one monotonic deadline via lwpt's `StartBoundedTransportSecurity` (disarmed by `TransportSecurityClearDeadline` before ordinary traffic so established sessions outlive the handshake budget, with `<= 0` opting out), while `CloseTimeoutMs` over `wss://` still bounds only the wait for the first ciphertext — and `BufferTrimIdleMs` (5 s by default) trims idle >512 KiB protocol buffers on bounded `ReadMessage` timeouts once the quiet window has elapsed (polls retain oversized buffers until the configured quiet window has elapsed, after which `ReadMessage(..., 0)` or short bounded reads can also trim them); plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Unix `wss://` waits inside lwpt's `TransportSecurity`, and reconnects release everything the previous connection held |
 | `WS.Transport` | the completion-shaped transport contract (ADR-0001, ADR-0007): submit sends/closes, receive data/lifecycle completions on the transport's execution context (ADR-0003), gather send (`SupportsGather` / `SubmitSendV`, ADR-0004), `PeerAddress`/`PeerPort` formatting (`WSFormatIPv4`/`WSFormatIPv6` normalizing `::ffff:a.b.c.d`), `PendingBytes`, `PollInbound` (non-blocking inbound drain before idle close, #101), `ReloadTls(APkcs12Path, APassphrase)`, `EWSTransport` error propagation out of `Run`, `IsStopped`, and `WSParseBindAddress` |
 | `WS.Transport.ConnMap` | O(1) open-addressed connection-ID lookup table used by all three transports and `TWSServer` |
 | `WS.Transport.BufferPool` | lock-free / single-thread slab pool for IOCP send (256 KiB) and receive (64 KiB) buffers |
@@ -199,10 +199,11 @@ in that transport drain are already out of the session registry, so
 
 Four nets, from innermost to outermost:
 
-1. **Co-located unit suites** (`lwpt test`, 12 suites in `source/units/*.Test.pas`): RFC §5.7 frame
+1. **Co-located unit suites** (`lwpt test`, 13 suites in `source/units/*.Test.pas`): RFC §5.7 frame
    vectors and strictness, an exhaustive 16.8M-case UTF-8 differential,
-   handshake acceptance/rejection matrices (including subprotocol and header
-   validation), deflate round-trips with takeover, buffer shrink, and
+   handshake acceptance/rejection matrices (including subprotocol, explicit
+   window sizes and version advertisement), deflate round-trips with takeover,
+   byte-aligned final blocks inside a message, buffer shrink and
    bomb-cap checks, a protocol conformance suite asserting *wire* close
    codes in both roles plus direct-send and streaming-fragment behavior,
    `WS.Transport.PostQueue` (FIFO order, stop rendezvous, edge-triggered
@@ -210,21 +211,21 @@ Four nets, from innermost to outermost:
    `WS.Transport.BufferPool` (slab pool reuse and bounds),
    `WS.Transport.TlsServer` (flow control and accepted-prefix carry),
    `WS.Transport` (bind-address parser, `PeerAddress` normalization, default
-   gather), `WS.Url`, and `WS.Clock`.
+   gather), `WS.Url`, `WS.Clock`, and the `WS.Client.Connect` launch schedule.
 2. **`wsinterop`**: own client ↔ own server over real TCP, plus raw-socket
    violations, client-delivery, client-robustness (including socket-level
-   Happy Eyeballs v2 standard and short-budget racing against a pending
-   full-backlog listener), client-URL, upgrade-hook, handler-fault,
+   Happy Eyeballs v2 with controlled pending sockets, immediate failures,
+   a live fallback and a Linux accept queue stall), client-URL, upgrade-hook, handler-fault,
    handshake-size, limits, plaintext egress-backpressure, `server-push`
    (ID-safe `Post`, coalesced `Wake`, `PostAll`, `PendingOutput`),
    `server-api` (`PeerAddress`/`PeerPort`, `Ping`, subprotocol negotiation,
    custom 101 headers, fragmented send and `OnFragment` streaming receive),
    `client-api` (`Origin`, custom headers, subprotocol negotiation,
-   fragmented send, pre-connect `TlsOptions` validation), and — on Linux —
-   a `wss://` section (handshake, echo, flow control, `close_notify`,
-   handshake deadline, inbound budget, live `ReloadTls`, custom
-   `TlsOptions.CaFile` / `PeerCertificate` with isolated `SSL_CERT_FILE`,
-   and Linux `SIGPIPE=SIG_DFL` teardown).
+   fragmented send, pre-connect `TlsOptions` validation), and a native
+   `wss://` section on each platform (handshake, echo, scoped trust,
+   peer certificate, live `ReloadTls` and close). Linux also checks
+   flow control, `close_notify`, handshake deadline, inbound budget,
+   isolated `SSL_CERT_FILE` and `SIGPIPE=SIG_DFL` teardown.
 3. **The Autobahn testsuite** in both directions via Docker — the industry
    conformance net. See [tooling.md](tooling.md#autobahn-testsuite) for how
    it runs and is judged.

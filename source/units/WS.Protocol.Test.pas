@@ -98,6 +98,8 @@ type
     procedure SetupTests; override;
     procedure TestCleanClose;
     procedure TestPeerCloseAtEveryCut;
+    procedure TestOutboundReason;
+    procedure TestPingAfterLocalClose;
     procedure TestCloseCodeMatrix;
     procedure TestOneByteClosePayload;
     procedure TestBadUtf8CloseReason;
@@ -159,6 +161,8 @@ type
     procedure TestCompressedBitOnWire;
     procedure TestLargeCompressible;
     procedure TestByteByByteCompressed;
+    procedure TestFinalBlock;
+    procedure TestFinalBlockBoundaries;
     procedure TestCompressedExactCap;
     procedure TestCompressedContinuationOverCapWire;
   end;
@@ -661,6 +665,98 @@ end;
 
 { ───────── close handshake ───────── }
 
+procedure TProtoClose.TestOutboundReason;
+var
+  Role: TWSRole;
+  P, Peer: TWSProtocol;
+  Sink: TSink;
+  Cut, Width: Integer;
+  Prefix, Reason, CodePoint: string;
+  Refused: Boolean;
+begin
+  for Role := Low(TWSRole) to High(TWSRole) do
+    for Width := 2 to 4 do
+      for Cut := 1 to Width do
+      begin
+        case Width of
+          2: CodePoint := #$C3#$A9;
+          3: CodePoint := #$E2#$82#$AC;
+          4: CodePoint := #$F0#$9F#$8C#$80;
+        end;
+        Prefix := StringOfChar('x', 123 - Cut);
+        Reason := Prefix + CodePoint + 'end';
+        P := TWSProtocol.Create(Role, NoDeflate);
+        Sink := TSink.Create;
+        if Role = wsrClient then Peer := NewServer(Sink)
+        else Peer := Hook(TWSProtocol.Create(wsrClient, NoDeflate), Sink);
+        try
+          Refused := False;
+          try
+            P.SendClose(1001, Reason + #$C0);
+          except
+            on EWSProtocol do Refused := True;
+          end;
+          Expect<Boolean>(Refused).ToBe(True);
+          Expect<Boolean>(P.CloseSent).ToBe(False);
+          Expect<Integer>(P.CloseCode).ToBe(1005);
+          Expect<Integer>(P.OutPending).ToBe(0);
+          P.SendClose(1000, Reason);
+          Expect<string>(P.CloseReason).ToBe(Reason);
+          Refused := False;
+          try
+            P.SendClose(1001, #$C0);
+          except
+            on EWSProtocol do Refused := True;
+          end;
+          Expect<Boolean>(Refused).ToBe(True);
+          Wire(P, Peer);
+          Expect<Integer>(Sink.CloseCode).ToBe(1000);
+          if Cut = Width then Prefix := Prefix + CodePoint;
+          Expect<string>(Sink.CloseReason).ToBe(Prefix);
+        finally
+          Peer.Free;
+          Sink.Free;
+          P.Free;
+        end;
+      end;
+end;
+
+procedure TProtoClose.TestPingAfterLocalClose;
+var
+  Role: TWSRole;
+  P: TWSProtocol;
+  Payload: TBytes;
+  H: TWSFrameHeader;
+begin
+  Payload := Bytes('hi');
+  for Role := Low(TWSRole) to High(TWSRole) do
+  begin
+    P := TWSProtocol.Create(Role, NoDeflate);
+    try
+      P.SendClose(1000);
+      P.OutConsume(P.OutPending);
+      P.SendPong(@Payload[0], Length(Payload));
+      Expect<Integer>(P.OutPending).ToBe(0);
+      Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_PING, True, False,
+        False, Role = wsrServer, Payload, $01020304)])).ToBe(True);
+      Expect<Boolean>(ParseFrameHeader(P.OutPtr, P.OutPending, H) = wprOK).ToBe(True);
+      Expect<Integer>(H.Opcode).ToBe(WS_OP_PONG);
+      Expect<Boolean>(H.Masked).ToBe(Role = wsrClient);
+      Expect<Integer>(H.PayloadLen).ToBe(2);
+      if H.Masked then ApplyMask(P.OutPtr + H.HeaderLen, 2, H.MaskKey, 0);
+      Expect<Boolean>(CompareMem(P.OutPtr + H.HeaderLen, @Payload[0], 2)).ToBe(True);
+      P.OutConsume(P.OutPending);
+      IngestAll(P, [BuildFrame(WS_OP_CLOSE, True, False, False,
+        Role = wsrServer, nil, $01020304), BuildFrame(WS_OP_PING, True,
+        False, False, Role = wsrServer, Payload, $05060708)]);
+      Expect<Boolean>(P.CloseReceived).ToBe(True);
+      Expect<Integer>(P.OutPending).ToBe(0);
+    finally
+      P.Free;
+    end;
+  end;
+end;
+
 procedure TProtoClose.TestCleanClose;
 var
   C, S: TWSProtocol;
@@ -1019,6 +1115,105 @@ begin
   end;
 end;
 
+const
+  // RFC 7692 §7.2.3.4. A stored-block header follows the padded end.
+  FinalHello: RawByteString = #$F3#$48#$CD#$C9#$C9#$07#$00;
+  // The length/distance pair refers back to the preceding Hello.
+  WithHistory: RawByteString = #$F2#$00#$11#$00#$00;
+
+procedure TProtoDeflate.TestFinalBlock;
+var
+  Role: TWSRole;
+  Params: TWSDeflateParams;
+  P: TWSProtocol;
+  Sink: TSink;
+  NoContext, Split: Boolean;
+  Frame: TBytes;
+  I: Integer;
+begin
+  for Role := Low(TWSRole) to High(TWSRole) do
+    for NoContext := False to True do
+      for Split := False to True do
+      begin
+        Params.Reset;
+        Params.Enabled := True;
+        Params.ServerNoTakeover := NoContext;
+        Params.ClientNoTakeover := NoContext;
+        Sink := TSink.Create;
+        P := Hook(TWSProtocol.Create(Role, Params), Sink);
+        try
+          Frame := BuildFrame(WS_OP_TEXT, True, True, False, Role = wsrServer,
+            Bytes(FinalHello + #0), $01020304);
+          if Split then
+          begin
+            for I := 0 to High(Frame) do
+              Expect<Boolean>(P.Ingest(@Frame[I], 1)).ToBe(True);
+          end
+          else
+            Expect<Boolean>(P.Ingest(@Frame[0], Length(Frame))).ToBe(True);
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('Hello'))).ToBe(True);
+          if NoContext then Frame := Bytes(FinalHello + #0)
+          else Frame := Bytes(WithHistory);
+          Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_TEXT, True, True, False,
+            Role = wsrServer, Frame, $05060708)])).ToBe(True);
+          Expect<Integer>(Sink.MsgCount).ToBe(2);
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('Hello'))).ToBe(True);
+        finally
+          P.Free;
+          Sink.Free;
+        end;
+      end;
+end;
+
+procedure TProtoDeflate.TestFinalBlockBoundaries;
+var
+  Role: TWSRole;
+  Params: TWSDeflateParams;
+  P: TWSProtocol;
+  Sink: TSink;
+  Cap, N: Integer;
+  OK: Boolean;
+begin
+  Params.Reset;
+  Params.Enabled := True;
+  for Role := Low(TWSRole) to High(TWSRole) do
+  begin
+    for Cap := 9 to 11 do
+    begin
+      Sink := TSink.Create;
+      P := Hook(TWSProtocol.Create(Role, Params, Cap), Sink);
+      try
+        OK := IngestAll(P, [BuildFrame(WS_OP_TEXT, False, True, False,
+          Role = wsrServer, Bytes(FinalHello), $01020304),
+          BuildFrame(WS_OP_CONT, True, False, False, Role = wsrServer,
+          Bytes(WithHistory), $05060708)]);
+        Expect<Boolean>(OK).ToBe(Cap >= 10);
+        if OK then
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('HelloHello'))).ToBe(True)
+        else
+        begin
+          Expect<Integer>(Sink.MsgCount).ToBe(0);
+          Expect<Integer>(WireCloseCode(P)).ToBe(1009);
+        end;
+      finally
+        P.Free;
+        Sink.Free;
+      end;
+    end;
+    for N := 1 to Length(FinalHello) do
+    begin
+      P := TWSProtocol.Create(Role, Params);
+      try
+        Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_TEXT, True, True,
+          False, Role = wsrServer, Bytes(Copy(FinalHello, 1, N)), $01020304)])).ToBe(False);
+        Expect<Integer>(WireCloseCode(P)).ToBe(1007);
+      finally
+        P.Free;
+      end;
+    end;
+  end;
+end;
+
 procedure TProtoDeflate.TestByteByByteCompressed;
 var
   C, S: TWSProtocol;
@@ -1078,6 +1273,8 @@ end;
 
 procedure TProtoClose.SetupTests;
 begin
+  Test('valid UTF-8 close prefix and rejected invalid input', TestOutboundReason);
+  Test('automatic Pong until peer Close', TestPingAfterLocalClose);
   Test('clean close handshake completes',      TestCleanClose);
   Test('a final message and peer Close survive every cut', TestPeerCloseAtEveryCut);
   Test('close-code wire matrix',               TestCloseCodeMatrix);
@@ -1444,6 +1641,8 @@ end;
 
 procedure TProtoDeflate.SetupTests;
 begin
+  Test('BFINAL, byte splits and context takeover', TestFinalBlock);
+  Test('BFINAL between fragments, cap and truncation', TestFinalBlockBoundaries);
   Test('negotiated round trip both ways',      TestNegotiatedRoundTrip);
   Test('RSV1 + mask verified on the wire',     TestCompressedBitOnWire);
   Test('512 KB compressible shrinks and echoes', TestLargeCompressible);

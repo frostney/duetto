@@ -166,6 +166,8 @@ type
     // codes a peer may legally receive are sent (WSValidCloseCode) — a
     // reserved or out-of-range code such as 1005/1006/1015 goes out as
     // a close frame with no status, the §7.4.1 "no status" form.
+    // Invalid UTF-8 raises EWSProtocol before changing state. The full
+    // reason stays local, with at most 123 complete UTF-8 bytes sent.
     procedure SendClose(ACode: Word = 1000; const AReason: string = '');
 
     // Enqueue raw pre-framed bytes (e.g. the server's 101 response) so they
@@ -622,7 +624,12 @@ begin
     Buf[0] := ACode shr 8;
     Buf[1] := ACode and $FF;
     N := Length(AReason);
-    if N > WS_MAX_CONTROL_PAYLOAD - 2 then N := WS_MAX_CONTROL_PAYLOAD - 2;
+    if N > WS_MAX_CONTROL_PAYLOAD - 2 then
+    begin
+      N := WS_MAX_CONTROL_PAYLOAD - 2;
+      // The first omitted byte must start a new UTF-8 character.
+      while (N > 0) and ((Ord(AReason[N + 1]) and $C0) = $80) do Dec(N);
+    end;
     if N > 0 then Move(AReason[1], Buf[2], N);
     SendFrame(WS_OP_CLOSE, False, @Buf[0], N + 2);
   end;
@@ -630,6 +637,8 @@ end;
 
 procedure TWSProtocol.SendClose(ACode: Word; const AReason: string);
 begin
+  if (AReason <> '') and not Utf8Valid(@AReason[1], Length(AReason)) then
+    raise EWSProtocol.Create('close reason is not UTF-8');
   if not FCloseSent then
   begin
     FCloseCode := ACode;
@@ -665,7 +674,9 @@ begin
   case H.Opcode of
     WS_OP_PING:
       begin
-        SendPong(P, H.PayloadLen);
+        // RFC 6455 §5.5.2 exempts only a received Close. A locally
+        // initiated Close still permits the mandatory automatic Pong.
+        if not FCloseReceived then SendFrame(WS_OP_PONG, False, P, H.PayloadLen);
         if Assigned(FOnPing) then FOnPing(P, H.PayloadLen);
       end;
     WS_OP_PONG:

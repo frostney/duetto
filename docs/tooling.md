@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-- FPC **3.2.2** (Delphi mode) is the pinned compiler; the [lwpt](https://github.com/frostney/lwpt) **0.10.0 release binary** is the single toolchain entry point for install / build / test / format.
+- FPC **3.2.2** (Delphi mode) is the pinned compiler; the [lwpt](https://github.com/frostney/lwpt) **0.11.0 release binary** is the single toolchain entry point for install / build / test / format.
 - The Autobahn testsuite runs via Docker (`crossbario/autobahn-testsuite`) through `tools/autobahn.sh`, judged by `tools/autobahn-check.py`.
 - Lefthook runs `lwpt format` pre-commit; markdownlint and the PR workflow are the blocking gates.
 - CI: `pr.yml` is the pre-merge gate (native Linux, macOS and win64), `ci.yml` (push to main) adds the per-arch platform matrix and the Autobahn suite, and `release.yml` publishes the GitHub Release when a version tag is pushed.
@@ -12,8 +12,8 @@
 
 | Tool | Version / source | Role |
 | --- | --- | --- |
-| FPC | 3.2.2 (apt / brew) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
-| lwpt | 0.10.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
+| FPC | 3.2.2 (apt, pinned Homebrew bottles or Windows installer) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
+| lwpt | 0.11.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
 | Lefthook | ≥ 1.5 | pre-commit formatter hook (`lefthook install`) |
 | Docker | any recent | Autobahn testsuite container |
 | git-cliff | latest | changelog generation from Conventional Commits |
@@ -60,15 +60,27 @@ tools/autobahn.sh client   # suite's fuzzingserver fuzzes build/wsautobahn
   (agent `duetto`) and without (agent `duetto-nodeflate`).
 - The client direction runs `wsautobahn` twice: agent `duetto` and agent
   `duetto-deflate` (permessage-deflate offered).
-- `tools/autobahn-check.py --direction={client|server}` judges
-  `index.json`: `behavior` must be OK / INFORMATIONAL / UNIMPLEMENTED —
-  plus NON-STRICT in the server direction only — and `behaviorClose`
-  OK / INFORMATIONAL / UNIMPLEMENTED; anything else fails the run.
-  `tools/autobahn.sh` passes the direction it ran, and the verdict line
-  names it; without `--direction` the server-direction rules apply and
-  the verdict line says `unspecified`. Neither direction currently has a
-  NON-STRICT case; the client direction fails on one so the gap closed by
-  duetto#72 cannot reopen.
+- Pass `--direction=client`, `server` or `server-macos` to
+  `tools/autobahn-check.py` with one or more `index.json` paths.
+  Each report must include both expected agents. Together the reports
+  must cover all 517 cases in suite 25.10.1 exactly once per agent.
+  Only the agent without compression skips cases 12 and 13 (216
+  UNIMPLEMENTED results with OK close). Three informational cases
+  require INFORMATIONAL for both outcomes. Remaining cases require
+  OK for both outcomes, with NON-STRICT behaviour allowed only on the
+  server. Update the case inventory when changing the suite version.
+- Each invocation creates a fresh directory under the reports root.
+  Linux server runs retain the log and `memory.csv` alongside each
+  report. The CSV samples the last printed case, container usage and
+  peak (when cgroup v2 exposes them), the test process's RSS and high
+  water mark, and each server's RSS and lifetime high water mark. The two servers
+  persist across all parts. A peak can occur between samples.
+  The last case gives timing context and does not establish the cause.
+- To compare memory use, run `AUTOBAHN_SPLIT=1 tools/autobahn.sh server`
+  or select `split_server` on a manual CI run. Base cases and groups
+  12 and 13 each get a fresh suite process. Compare the maximum recorded
+  peak across processes with the single-process run on the same revision.
+  The whole direction still has 20 minutes.
 
 ## Benchmarks
 
@@ -119,11 +131,23 @@ LOAD_TEST=~/src/uWebSockets/benchmarks/load_test \
   Autobahn container needs Docker, which GitHub's macOS runners lack),
   giving the Network.framework transport the same Autobahn net as
   epoll; the client direction stays on the Linux job.
-- **`.github/workflows/release.yml`** — version tag push: checks the tag
-  against `version` in `lwpt.toml` and publishes the GitHub Release with
-  that version's `CHANGELOG.md` section as its notes. It builds nothing
-  and attaches no assets, because consumers resolve duetto from the tag
-  (see [deployment.md](deployment.md)).
+- **`.github/workflows/release.yml`** — version tag push: runs
+  `tools/release_gate.py` to verify the main-push `ci.yml` run and check
+  the tag against `version` in `lwpt.toml`, then publishes the GitHub
+  Release with that version's `CHANGELOG.md` section as its notes. It
+  builds nothing and attaches no assets, because consumers resolve
+  duetto from the tag (see [deployment.md](deployment.md)).
+
+The macOS jobs use `tools/install-macos-fpc.sh` to install FPC 3.2.2 from
+a [pinned Homebrew formula](https://github.com/Homebrew/homebrew-core/blob/94c30bd1ad2d70aee21702e42d84ec7519a277c8/Formula/f/fpc.rb).
+The installer verifies the archive digest and checks the compiler version,
+CPU and OS before adding it to the job path.
+
+All native test jobs set `WSINTEROP_REQUIRE_TLS=1`. The OpenSSL command on
+PATH creates two temporary server identities, a signing CA and an unrelated
+CA. Tests set client trust for the connection on Windows and macOS and
+exercise certificate rotation. They leave the system trust store alone.
+The macOS transport uses Network.framework and Windows uses SChannel.
 
 The test workflows install the lwpt release binary from a checksum-verified
 tarball (no sibling checkout, no bootstrap). Every leg — Windows
@@ -188,21 +212,19 @@ absent, so `wss://` stays untested locally, and win32 is the only Wine
 target because Wine's win64 needs a 64-bit userland the i386 image
 does not carry.
 
-## Code review (CodeRabbit)
+## Code review
 
-CodeRabbit reads `.coderabbit.config.ts`, which inherits the central
-`frostney/coderabbit` settings and the web-UI settings (`inheritance:
-true`) and excludes the vendored Agent Skills from review, using the
-shared `excludeVendoredSkills` function from `frostney/coderabbit`. Every skill
-listed in `skills-lock.json` is installed from upstream by the skills CLI
-and refreshed by `.github/workflows/update-project-skills.yml`, so findings
-on it belong upstream. A skill under `.agents/skills` that the lock does
-not list is project-authored and is reviewed like any other file. The
-config reads the lock through `skills-lock.yaml`, a symlink, because the
-config sandbox imports `.yaml` but not `.json`.
+Codex reviews the committed diff for the pull request. Record the head
+SHA, the review result and the disposition of every finding. Check fixes
+on the final revision, including a focused review of lifecycle and
+concurrency changes. A skipped, incomplete or earlier review cannot
+clear the change.
 
-Pull requests opened by a bot (the skills updater, Dependabot) are skipped
-by CodeRabbit's automatic review.
+The [automation list](../.github/delivery/review-automations.json) is
+empty because this review runs outside GitHub checks. The feedback
+helper still inventories review comments and open threads. Its result
+alone cannot establish that the Codex review ran. Triage any additional
+bot comments like other feedback.
 
 ## Markdown
 
