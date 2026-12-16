@@ -4793,11 +4793,13 @@ type
   TSlowTlsUpgradeHook = class
   public
     DelayMs: Integer;
+    Entered: LongInt;
     function Accept(var AContext: TWSUpgradeContext): Boolean;
   end;
 
 function TSlowTlsUpgradeHook.Accept(var AContext: TWSUpgradeContext): Boolean;
 begin
+  InterlockedExchange(Entered, 1);
   Sleep(DelayMs);
   Result := True;
 end;
@@ -4810,9 +4812,11 @@ var
   Cli: TWSClient;
   Error: string;
   Elapsed: Integer;
+  ReachedUpgrade: Boolean;
 begin
   Hook := TSlowTlsUpgradeHook.Create;
   Hook.DelayMs := RobustTimeoutMs + 400;
+  Hook.Entered := 0;
   SrvT := nil;
   Cli := nil;
   try
@@ -4827,8 +4831,10 @@ begin
     Cli.HandshakeTimeoutMs := RobustTimeoutMs;
     Elapsed := TimedConnect(Cli,
       Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]), Error);
-    WriteLn('       tls upgrade stall: ', Error, ' (', Elapsed, ' ms)');
-    Check((not Cli.Open) and (Pos('EWSClient', Error) = 1) and
+    ReachedUpgrade := InterlockedCompareExchange(Hook.Entered, 0, 0) = 1;
+    WriteLn('       tls upgrade stall: ', Error, ' (', Elapsed, ' ms, entered=',
+      ReachedUpgrade, ')');
+    Check(ReachedUpgrade and (not Cli.Open) and (Pos('EWSClient', Error) = 1) and
       (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
       'tls: HandshakeTimeoutMs bounds an encrypted 101 stall after TLS negotiation');
   finally
@@ -4845,6 +4851,216 @@ begin
       SrvT.Free;
     end;
     Hook.Free;
+  end;
+end;
+
+type
+  TTlsWriteStallProxy = class(TThread)
+  public
+    Listener: Tsocket;
+    ServerPort: Word;
+    Stalled: LongInt;
+    PeerReleased: Boolean;
+    DrainEvent: TEvent;
+    procedure Execute; override;
+  end;
+
+function SendAllRaw(ASock: Tsocket; P: PByte; ALen: Integer): Boolean;
+var
+  Sent, W: Integer;
+begin
+  Sent := 0;
+  while Sent < ALen do
+  begin
+    W := fpSend(ASock, P + Sent, ALen - Sent, 0);
+    if W <= 0 then Exit(False);
+    Inc(Sent, W);
+  end;
+  Result := True;
+end;
+
+procedure TTlsWriteStallProxy.Execute;
+const
+  // A client TLS handshake without client auth sends well under 2 KiB,
+  // so reaching 8 KiB proves TLS negotiation completed and the client
+  // entered the encrypted upgrade request write.
+  StallAfterClientBytes = 8192;
+var
+  CliFd, SrvFd: Tsocket;
+  RecvBuf: LongInt;
+  Buf: array[0..4095] of Byte;
+  Got, ClientBytes: Integer;
+  StopAt: QWord;
+begin
+  PeerReleased := False;
+  CliFd := fpAccept(Listener, nil, nil);
+  if CliFd < 0 then Exit;
+  SrvFd := -1;
+  try
+    RecvBuf := 8192;
+    fpSetSockOpt(CliFd, SOL_SOCKET, SO_RCVBUF, @RecvBuf, SizeOf(RecvBuf));
+    SrvFd := RawConnectEx(ServerPort, False);
+    if SrvFd < 0 then Exit;
+    ClientBytes := 0;
+    StopAt := WSMonotonicMs + 5000;
+    while (not Terminated) and (ClientBytes < StallAfterClientBytes) and
+          (WSMonotonicMs < StopAt) do
+    begin
+      if WaitSocket(SrvFd, False, 5) > 0 then
+      begin
+        Got := fpRecv(SrvFd, @Buf[0], SizeOf(Buf), 0);
+        if (Got <= 0) or not SendAllRaw(CliFd, @Buf[0], Got) then Break;
+      end;
+      if WaitSocket(CliFd, False, 5) > 0 then
+      begin
+        Got := fpRecv(CliFd, @Buf[0], SizeOf(Buf), 0);
+        if Got <= 0 then Break;
+        Inc(ClientBytes, Got);
+        if not SendAllRaw(SrvFd, @Buf[0], Got) then Break;
+      end;
+    end;
+    if ClientBytes >= StallAfterClientBytes then
+    begin
+      InterlockedExchange(Stalled, 1);
+      DrainEvent.WaitFor(5000);
+    end;
+    // Drain any buffered ciphertext until the peer closes (FIN or RST)
+    // before RobustPeerReadMs. A leaked open socket stalls WaitSocket
+    // until StopAt and leaves PeerReleased False.
+    StopAt := WSMonotonicMs + RobustPeerReadMs;
+    while WSMonotonicMs < StopAt do
+    begin
+      Got := WaitSocket(CliFd, False, Integer(StopAt - WSMonotonicMs));
+      if Got <= 0 then Break;
+      Got := fpRecv(CliFd, @Buf[0], SizeOf(Buf), 0);
+      if Got <= 0 then
+      begin
+        PeerReleased := True;
+        Break;
+      end;
+    end;
+  finally
+    if SrvFd >= 0 then CloseSocket(SrvFd);
+    CloseSocket(CliFd);
+  end;
+end;
+
+function OpenSmallBufLoopbackListener(ARecvBuf: LongInt;
+  out APort: Word): Tsocket;
+var
+  SA: TInetSockAddr;
+  Len: LongInt;
+begin
+  Result := fpSocket(AF_INET, SOCK_STREAM, 0);
+  if Result < 0 then Exit(-1);
+  if ARecvBuf > 0 then
+    fpSetSockOpt(Result, SOL_SOCKET, SO_RCVBUF, @ARecvBuf, SizeOf(ARecvBuf));
+  FillChar(SA, SizeOf(SA), 0);
+  SA.sin_family := AF_INET;
+  SA.sin_addr.s_addr := htonl($7F000001);
+  Len := SizeOf(SA);
+  if (fpBind(Result, @SA, SizeOf(SA)) <> 0) or (fpListen(Result, 1) <> 0) or
+     (fpGetSockName(Result, @SA, @Len) <> 0) then
+  begin
+    CloseSocket(Result);
+    Exit(-1);
+  end;
+  APort := ntohs(SA.sin_port);
+end;
+
+procedure CheckTlsUpgradeWriteStall(const ATls: TWSClientTls;
+  const ATlsCfg: TWSTransportTls);
+var
+  CleanCfg: TWSTransportTls;
+  SrvT: TServerThread;
+  Proxy: TTlsWriteStallProxy;
+  Listener: Tsocket;
+  ProxyPort: Word;
+  Cli: TWSClient;
+  Pad, Error: string;
+  Elapsed: Integer;
+  ReachedWrite, Released: Boolean;
+begin
+  CleanCfg := ATlsCfg;
+  CleanCfg.HandshakeDeadlineMs := 0;
+  CleanCfg.InboundHandshakeBudget := 0;
+  SrvT := nil;
+  Proxy := nil;
+  Listener := -1;
+  Cli := nil;
+  try
+    SrvT := TServerThread.Create(True);
+    SrvT.Srv := TWSServer.Create(0, CleanCfg, True);
+    SrvT.Srv.OnMessage := Echo.OnMsg;
+    SrvT.Srv.Start;
+    SrvT.Start;
+
+    Listener := OpenSmallBufLoopbackListener(8192, ProxyPort);
+    if Listener < 0 then
+    begin
+      Check(False, 'tls: HandshakeTimeoutMs bounds a stalled encrypted upgrade write (no listener)');
+      Exit;
+    end;
+    Proxy := TTlsWriteStallProxy.Create(True);
+    Proxy.Listener := Listener;
+    Proxy.ServerPort := SrvT.Srv.Port;
+    Proxy.Stalled := 0;
+    Proxy.DrainEvent := TEvent.Create(nil, True, False, '');
+    Proxy.Start;
+
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := RobustTimeoutMs;
+    Pad := StringOfChar('a', 4 * 1024 * 1024);
+    Cli.AddHeader('X-Pad-0', Pad);
+    Cli.AddHeader('X-Pad-1', Pad);
+    Elapsed := TimedConnect(Cli,
+      Format('wss://127.0.0.1:%d/', [ProxyPort]), Error);
+    ReachedWrite := InterlockedCompareExchange(Proxy.Stalled, 0, 0) = 1;
+    // Wake the proxy before freeing Cli so PeerReleased proves Connect
+    // itself released the socket on timeout rather than relying on Free.
+    if Listener >= 0 then
+    begin
+      CloseSocket(Listener);
+      Listener := -1;
+    end;
+    Proxy.DrainEvent.SetEvent;
+    Proxy.WaitFor;
+    Released := Proxy.PeerReleased;
+    WriteLn('       tls upgrade write stall: ', Error, ' (', Elapsed,
+      ' ms, stalled=', ReachedWrite, ', released=', Released, ')');
+    Check(ReachedWrite and Released and (not Cli.Open) and
+      (Pos('EWSClient', Error) = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs),
+      'tls: HandshakeTimeoutMs bounds a stalled encrypted upgrade write');
+  finally
+    FreeAndNil(Cli);
+    if Proxy <> nil then
+    begin
+      Proxy.Terminate;
+      if Proxy.DrainEvent <> nil then Proxy.DrainEvent.SetEvent;
+      if Listener >= 0 then
+      begin
+        CloseSocket(Listener);
+        Listener := -1;
+      end;
+      Proxy.WaitFor;
+      Proxy.DrainEvent.Free;
+      Proxy.Free;
+    end
+    else if Listener >= 0 then
+      CloseSocket(Listener);
+    if SrvT <> nil then
+    begin
+      SrvT.Terminate;
+      if SrvT.Srv <> nil then
+      begin
+        SrvT.Srv.Stop;
+        SrvT.WaitFor;
+        SrvT.Srv.Free;
+      end;
+      SrvT.Free;
+    end;
   end;
 end;
 
@@ -5368,6 +5584,7 @@ begin
         CliTls.TrustMode := wtmAnchorsOnly;
         CheckTlsUnboundedOptOut(CliTls, TlsUrl);
         CheckTlsUpgradeStall(CliTls, TlsCfg);
+        CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
       finally
         C_setenv('SSL_CERT_FILE', PAnsiChar(AnsiString(TlsDir + 'ca.crt')), 1);
       end;
@@ -5546,6 +5763,7 @@ begin
       Check(TlsOk, 'tls: native wss + ReloadTls rotates to a different cert while keeping open session (#82)');
       CheckTlsUnboundedOptOut(CliTls, TlsUrl);
       CheckTlsUpgradeStall(CliTls, TlsCfg);
+      CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
     finally
       if TlsSrvT <> nil then
       begin
