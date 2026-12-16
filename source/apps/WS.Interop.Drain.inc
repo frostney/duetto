@@ -200,6 +200,7 @@ begin
   Host := TDrainHost.Create;
   Runner := TServerThread.Create(True);
   Runner.Srv := TWSServer.Create(0, ServerTls, False, WS_DEFAULT_MAX_MESSAGE, '127.0.0.1');
+  Runner.Srv.IdleTimeoutMs := 5000;
   Runner.Srv.OnMessage := Host.OnMsg;
   Runner.Srv.Start;
   Runner.Start;
@@ -211,10 +212,13 @@ begin
     Client.TlsOptions := ClientTls;
     Client.Connect(Format('wss://127.0.0.1:%d/', [Runner.Srv.Port]));
     Client.SendText('T');
-    Check((Client.ReadMessage(TextFrame, Data, 5000) = wrrMessage) and
+    // Unbounded ReadMessage over wss:// drains TLS records already buffered
+    // inside the client TLS layer (e.g. SChannel EncryptedInput), while the
+    // server's 5 s IdleTimeoutMs still unblocks the read if the wake stalls.
+    Check(Client.ReadMessage(TextFrame, Data) and
       not TextFrame and (AsRaw(Data) = StringOfChar('t', DrainTlsPayload)),
       'output drain: TLS write at capacity delivers every byte once');
-    Check((Client.ReadMessage(TextFrame, Data, 5000) = wrrMessage) and
+    Check(Client.ReadMessage(TextFrame, Data) and
       TextFrame and (AsRaw(Data) = 'resumed'),
       'output drain: TLS retry reaches zero without more client input');
     Client.Close;
