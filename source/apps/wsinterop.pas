@@ -4541,14 +4541,12 @@ type
   TClientPongProbe = class
   public
     Expected: RawByteString;
-    Count: Integer;
     Matched: Boolean;
     procedure HandlePong(P: PByte; ALen: NativeInt);
   end;
 
 procedure TClientPongProbe.HandlePong(P: PByte; ALen: NativeInt);
 begin
-  Inc(Count);
   if (ALen = Length(Expected)) and
      ((ALen = 0) or ((P <> nil) and CompareMem(P, @Expected[1], ALen))) then
     Matched := True;
