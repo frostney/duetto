@@ -231,8 +231,11 @@ type
       ATimeoutMs: Integer): TWSReadResult; overload;
 
     // Initiate the closing handshake, wait at most CloseTimeoutMs for the
-    // echo, then drop TCP regardless. Never raises on a dead connection;
-    // an exception from OnMessage during the wait propagates, after the
+    // echo, then drop TCP regardless. AReason must be valid UTF-8 (trimmed
+    // to a complete UTF-8 prefix within 123 bytes on the wire); invalid
+    // UTF-8 raises EWSClient before touching the connection or transport,
+    // leaving it open and usable. Never raises on a dead connection; an
+    // exception from OnMessage during the wait propagates, after the
     // socket and TLS session have been released.
     procedure Close(ACode: Word = 1000; const AReason: string = '');
 
