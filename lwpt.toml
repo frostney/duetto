@@ -17,15 +17,15 @@ units = ["source/units"]
 exclude = [".lwpt/**"]
 
 [dependencies]
-# Resolved from the lwpt 0.10.0 release tag via include filters (one
+# Resolved from the lwpt 0.11.0 release tag via include filters (one
 # filtered fetch per package). httpclient brings HTTPClient +
 # TransportSecurity (TLS) + StringBuffer; cli is the option/parser/help
 # framework the source/apps programs build their flags on.
 # httpclient's test fixtures and scripts are excluded at fetch: only
 # its own tests use them, and those are excluded too.
-httpclient = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/httpclient/**"], exclude = ["**/*.Test.pas", "**/Tests.*.pas", "packages/httpclient/source/fixtures/**", "packages/httpclient/scripts/**"] }
-testing = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/testing/**"], exclude = ["**/*.Test.pas"] }
-cli = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/cli/**"], exclude = ["**/*.Test.pas"] }
+httpclient = { source = "frostney/lwpt", version = "^0.11.0", include = ["packages/httpclient/**"], exclude = ["**/*.Test.pas", "**/Tests.*.pas", "packages/httpclient/source/fixtures/**", "packages/httpclient/scripts/**"] }
+testing = { source = "frostney/lwpt", version = "^0.11.0", include = ["packages/testing/**"], exclude = ["**/*.Test.pas"] }
+cli = { source = "frostney/lwpt", version = "^0.11.0", include = ["packages/cli/**"], exclude = ["**/*.Test.pas"] }
 
 [build]
 wsecho    = { source = "source/apps/wsecho.pas",    output = "build/wsecho" }

@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 env:
-  LWPT_VERSION: "0.10.0"
+  LWPT_VERSION: "0.11.0"
 
 jobs:
   build-and-test:
@@ -86,12 +86,9 @@ jobs:
           fpc -iV
           [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
 
-      - name: Install FPC (brew)
+      - name: Install verified FPC 3.2.2 (macOS)
         if: matrix.fpc-install == 'brew'
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+        run: tools/install-macos-fpc.sh aarch64-darwin
 
       # One official installer carries native win32 and the win64 cross
       # set (choco's package is i386-only and downloads.freepascal.org
@@ -204,13 +201,11 @@ jobs:
       - name: lwpt test (co-located unit suites)
         run: lwpt test
 
-      # WSINTEROP_REQUIRE_TLS turns the wss:// section from "skip when
-      # OpenSSL is missing" into a failure: the Linux leg is the only
-      # runtime TLS coverage the server has, and a green run that
-      # silently skipped it is no coverage at all.
+      # The openssl CLI generates temporary loopback identities only.
+      # All Windows client and server handshakes run through SChannel.
       - name: wsinterop (live-socket battery, own client vs own server)
         env:
-          WSINTEROP_REQUIRE_TLS: ${{ matrix.fpc-install == 'apt' && '1' || '' }}
+          WSINTEROP_REQUIRE_TLS: '1'
         run: ./build/wsinterop${{ matrix.exe }}
 
   docs:

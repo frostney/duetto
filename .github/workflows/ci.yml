@@ -54,7 +54,7 @@ permissions:
   contents: read
 
 env:
-  LWPT_VERSION: "0.10.0"
+  LWPT_VERSION: "0.11.0"
 
 jobs:
   test:
@@ -115,12 +115,9 @@ jobs:
           fpc -iV
           [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
 
-      - name: Install FPC (brew)
+      - name: Install verified FPC 3.2.2 (macOS)
         if: matrix.fpc-install == 'brew'
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+        run: tools/install-macos-fpc.sh ${{ matrix.target }}
 
       # One official installer carries native win32 and the win64 cross
       # set (choco's package is i386-only and downloads.freepascal.org
@@ -227,11 +224,11 @@ jobs:
       - name: lwpt test (co-located unit suites)
         run: lwpt test
 
-      # WSINTEROP_REQUIRE_TLS: the Linux and macOS legs carry the server's
-      # runtime TLS coverage; a missing OpenSSL must fail, not skip.
+      # The openssl CLI generates temporary loopback identities only.
+      # All Windows client and server handshakes run through SChannel.
       - name: wsinterop (live-socket battery, own client vs own server)
         env:
-          WSINTEROP_REQUIRE_TLS: ${{ (matrix.fpc-install == 'apt' || matrix.fpc-install == 'brew') && '1' || '' }}
+          WSINTEROP_REQUIRE_TLS: '1'
         run: ./build/wsinterop${{ matrix.exe }}
 
       # Cross-implementation net vs the python `websockets` reference,
@@ -331,11 +328,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install FPC (brew)
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+      - name: Install verified FPC 3.2.2 (macOS)
+        run: tools/install-macos-fpc.sh aarch64-darwin
 
       - name: Install lwpt (release binary, checksum-verified)
         run: |
