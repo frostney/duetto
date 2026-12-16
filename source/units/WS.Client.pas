@@ -8,18 +8,18 @@ unit WS.Client;
 // the TLS shim, the opening handshake, and a pump loop. ReadMessage blocks
 // until a complete message arrives (pings are answered invisibly along the
 // way) or the connection ends; a bounded overload caps the wait instead.
-// An optional OnMessage handler takes delivery synchronously, inside the
+// An optional OnMessage or OnFragment handler takes delivery inside the
 // read, for applications that must answer a message before anything
 // later in the same read is acted on.
 //
 // Failure contract: a dead peer, a reset, a failed send or a TLS error
 // never raises out of a send, a read or Close. It ends the connection
 // (Open goes False), and the next ReadMessage reports it (False /
-// wrrClosed, CloseCode 1006 unless a close frame arrived). Connect raises
+// wrrClosed, PeerCloseCode 1006 unless a Close arrived). Connect raises
 // on a failure to connect, always EWSClient, TLS failures included.
 // Otherwise only misuse raises (EWSClient: a send on a connection that
-// has already ended, a read from inside OnMessage), plus whatever an
-// OnMessage handler raises, which propagates out of the call that was
+// has already ended, a read from inside a handler), plus whatever a
+// delivery handler raises, which propagates out of the call that was
 // reading.
 //
 // EINTR (a signal landing in a blocking call) is retried on plaintext
@@ -99,6 +99,8 @@ type
   // bytes to keep them.
   TWSClientMessage = procedure(AClient: TWSClient; AText: Boolean;
     P: PByte; Len: NativeInt) of object;
+  TWSClientFragment = procedure(AClient: TWSClient;
+    AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt) of object;
 
   TWSClient = class
   private
@@ -109,7 +111,8 @@ type
     FOpen: Boolean;
     FDeflate: TWSDeflateParams;
     FOnMessage: TWSClientMessage;
-    FDelivering: Boolean; // inside OnMessage, i.e. inside FProto.Ingest
+    FOnFragment: TWSClientFragment;
+    FDelivering: Boolean; // inside a callback from FProto.Ingest
     FConnectTimeoutMs: Integer;
     FHandshakeTimeoutMs: Integer;
     FCloseTimeoutMs: Integer;
@@ -129,7 +132,10 @@ type
     FRecvBuf: TBytes;
 
     procedure SetOrigin(const AValue: string);
+    procedure SetOnMessage(AHandler: TWSClientMessage);
+    procedure SetOnFragment(AHandler: TWSClientFragment);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure Deliver(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
     function RawRead(P: PByte; ALen: Integer): Integer;
     function RawWrite(P: PByte; ALen: Integer): Integer;
     function TlsRead(P: PByte; ALen: Integer): Integer;
@@ -137,7 +143,8 @@ type
     procedure FlushOut;
     procedure NoteOversizeActivity; inline;
     procedure MaybeTrimIdleBuffers;
-    function PumpOnce: Boolean;
+    procedure Ingest(P: PByte; ALen: NativeInt);
+    procedure PumpOnce;
     function WaitReadable(ATimeoutMs: Integer): Boolean;
     procedure PopMessage(out AText: Boolean; out AData: TBytes); inline;
     procedure RefuseReadInHandler; inline;
@@ -173,7 +180,7 @@ type
     // connect, TLS, a timeout or a rejected upgrade — and leaves no
     // socket or TLS session behind. A client is reusable: Connect after
     // Close, after a failed Connect or after a connection ended by itself
-    // (a dead peer, a raising OnMessage) first releases everything the
+    // (a dead peer, a raising receive handler) first releases everything the
     // previous connection held, its undrained ReadMessage queue
     // included. Until then that queue stays readable, so messages that
     // arrived before a close are not lost to it. Connect on an open
@@ -233,7 +240,7 @@ type
 
     // Initiate the closing handshake, wait at most CloseTimeoutMs for the
     // echo, then drop TCP regardless. Never raises on a dead connection;
-    // an exception from OnMessage during the wait propagates, after the
+    // an exception from OnMessage or OnFragment during the wait propagates, after the
     // socket and TLS session have been released.
     procedure Close(ACode: Word = 1000; const AReason: string = '');
 
@@ -259,7 +266,16 @@ type
     // the unbounded form returns False once the connection has ended;
     // the bounded form returns wrrTimeout or wrrClosed. Messages queued
     // before the handler was assigned are still returned by ReadMessage.
-    property OnMessage: TWSClientMessage read FOnMessage write FOnMessage;
+    property OnMessage: TWSClientMessage read FOnMessage write SetOnMessage;
+
+    // Choose OnFragment before Connect, with OnMessage unset. This uses
+    // the same synchronous pump and handler rules, including for data
+    // pipelined behind the 101. Each call borrows P for Len bytes. Copy
+    // any bytes you retain. AFirst starts a message and AFinal commits it,
+    // possibly with Len = 0. A text character may span callbacks. Discard
+    // an unfinished message on failure. Compressed messages arrive in
+    // one validated call. Changing this mode while open raises EWSClient.
+    property OnFragment: TWSClientFragment read FOnFragment write SetOnFragment;
 
     // Timeouts, in milliseconds, read by the next Connect or Close. Every
     // bound runs on WSMonotonicMs, so a wall-clock step cannot move it.
@@ -316,8 +332,15 @@ type
     // DER-encoded peer leaf certificate for an active wss:// session, or
     // empty on ws:// or when not connected (#40).
     function PeerCertificate: TBytes;
+    // The local decision (also when the peer replies differently), the
+    // peer's status when it closed first, or 1006 on unexplained loss.
     function CloseCode: Word;
     function CloseReason: string;
+    // Retained through Close until the next Connect. No received Close
+    // gives 1006, an empty Close gives 1005. Neither is a wire code.
+    function CloseReceived: Boolean;
+    function PeerCloseCode: Word;
+    function PeerCloseReason: string;
   end;
 
 function WSClientDefaultTls: TWSClientTls;
@@ -647,28 +670,51 @@ begin
   end;
 end;
 
+procedure TWSClient.SetOnMessage(AHandler: TWSClientMessage);
+begin
+  if Assigned(AHandler) and Assigned(FOnFragment) then
+    raise EWSClient.Create('choose either OnMessage or OnFragment');
+  FOnMessage := AHandler;
+end;
+
+procedure TWSClient.SetOnFragment(AHandler: TWSClientFragment);
+begin
+  if FOpen or FDelivering then
+    raise EWSClient.Create('set OnFragment before Connect');
+  if Assigned(AHandler) and Assigned(FOnMessage) then
+    raise EWSClient.Create('choose either OnMessage or OnFragment');
+  FOnFragment := AHandler;
+end;
+
+procedure TWSClient.Deliver(AText, AFirst, AFinal: Boolean; P: PByte;
+  ALen: NativeInt);
+var
+  Returned: Boolean;
+begin
+  // A send inside an earlier callback in this same read may have failed.
+  if not FOpen then Exit;
+  FDelivering := True;
+  Returned := False;
+  try
+    if Assigned(FOnFragment) then
+      FOnFragment(Self, AText, AFirst, AFinal, P, ALen)
+    else
+      FOnMessage(Self, AText, P, ALen);
+    Returned := True;
+  finally
+    FDelivering := False;
+    // An exception unwinding Ingest loses the rest of the read.
+    if not Returned then FOpen := False;
+  end;
+end;
+
 procedure TWSClient.ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
 var
   N: Integer;
-  Returned: Boolean;
 begin
   if Assigned(FOnMessage) then
   begin
-    // A send inside an earlier handler call of this same read may have
-    // found the socket dead; the rest of the read is not the
-    // application's to see.
-    if not FOpen then Exit;
-    FDelivering := True;
-    Returned := False;
-    try
-      FOnMessage(Self, AText, P, ALen);
-      Returned := True;
-    finally
-      FDelivering := False;
-      // An exception is unwinding Ingest mid-read: the rest of the read
-      // is lost, so the stream cannot be trusted again.
-      if not Returned then FOpen := False;
-    end;
+    Deliver(AText, True, True, P, ALen);
     Exit;
   end;
   N := Length(FQueue);
@@ -755,7 +801,7 @@ function TWSClient.ReadUpgradeResponse(ADeadline: QWord;
   out AHeaderEnd: Integer; const APeer: string): RawByteString;
 var
   Buf: array[0..8191] of Byte;
-  Got, Ready: Integer;
+  Got, Ready, Scanned: Integer;
 begin
   Result := '';
   AHeaderEnd := 0;
@@ -785,11 +831,13 @@ begin
         raise EWSClient.Create('connection lost in handshake: ' + FTlsError);
       raise EWSClient.Create('connection lost in handshake');
     end;
-    SetLength(Result, Length(Result) + Got);
-    Move(Buf[0], Result[Length(Result) - Got + 1], Got);
-    if Length(Result) > 64 * 1024 then
+    Scanned := Length(Result);
+    SetLength(Result, Scanned + Got);
+    Move(Buf[0], Result[Scanned + 1], Got);
+    AHeaderEnd := HandshakeFindEnd(@Result[1], Length(Result), Scanned);
+    if (AHeaderEnd > 64 * 1024) or
+       ((AHeaderEnd = 0) and (Length(Result) >= 64 * 1024)) then
       raise EWSClient.Create('handshake response too large');
-    AHeaderEnd := HandshakeFindEnd(Result);
   until AHeaderEnd > 0;
 end;
 
@@ -803,10 +851,10 @@ var
   Deadline: QWord;
   TlsOpts: TTransportSecurityClientOptions;
 begin
-  // Inside OnMessage the previous connection's read is still running on
+  // Inside a handler the previous connection's read is still running on
   // the protocol object a reconnect would free.
   if FDelivering then
-    raise EWSClient.Create('cannot connect from inside OnMessage');
+    raise EWSClient.Create('cannot connect from inside a delivery handler');
   if FOpen then raise EWSClient.Create('already connected');
   ResetConnection;
   // Refused before any socket exists, a URL carrying CR/LF included.
@@ -847,17 +895,16 @@ begin
       raise EWSClient.Create('handshake rejected: ' + Err);
 
     FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
-    FProto.OnMessage := ProtoMessage;
+    if Assigned(FOnFragment) then FProto.OnFragment := Deliver
+    else FProto.OnMessage := ProtoMessage;
     FOpen := True;
 
     // Anything the server pipelined behind its 101 goes straight in.
     if HdrEnd < Length(Raw) then
-      if not FProto.Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd) then
-        FOpen := False;
-    FlushOut;
+      Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd);
   except
     // Nothing half-open survives a failed Connect (a raising OnMessage
-    // on a pipelined message included). The protocol object stays for
+    // or OnFragment on pipelined data included). The protocol object stays for
     // CloseCode until the next Connect or Free.
     FOpen := False;
     ReleaseTransport;
@@ -865,22 +912,23 @@ begin
   end;
 end;
 
-function TWSClient.PumpOnce: Boolean;
+procedure TWSClient.Ingest(P: PByte; ALen: NativeInt);
+var
+  Accepted: Boolean;
+begin
+  Accepted := FProto.Ingest(P, ALen);
+  NoteOversizeActivity;
+  FlushOut; // a Close echo must leave before retiring this connection
+  if not Accepted or FProto.CloseDone then FOpen := False;
+end;
+
+procedure TWSClient.PumpOnce;
 var
   Got: Integer;
 begin
-  Result := False;
   Got := RawRead(@FRecvBuf[0], Length(FRecvBuf));
-  if Got <= 0 then
-  begin
-    FOpen := False;
-    Exit;
-  end;
-  Result := FProto.Ingest(@FRecvBuf[0], Got);
-  NoteOversizeActivity;
-  FlushOut; // pongs / close echoes leave immediately
-  if not Result then FOpen := False;
-  if FProto.CloseDone then FOpen := False;
+  if Got <= 0 then FOpen := False
+  else Ingest(@FRecvBuf[0], Got);
 end;
 
 // True when the socket has bytes to read within ATimeoutMs milliseconds
@@ -917,7 +965,7 @@ begin
   // Ingest is not re-entrant, and FRecvBuf is what the running handler
   // may be looking at.
   if FDelivering then
-    raise EWSClient.Create('cannot read from inside OnMessage');
+    raise EWSClient.Create('cannot read from inside a delivery handler');
 end;
 
 function TWSClient.ReadMessage(out AText: Boolean; out AData: TBytes): Boolean;
@@ -1042,7 +1090,7 @@ begin
 end;
 
 // Pump until the peer's close echo arrives or CloseTimeoutMs runs out.
-// Messages arriving meanwhile still queue (or reach OnMessage).
+// Messages arriving meanwhile still queue (or reach OnMessage / OnFragment).
 procedure TWSClient.AwaitCloseEcho;
 var
   Deadline: QWord;
@@ -1067,7 +1115,7 @@ begin
   end;
   if FDelivering then
   begin
-    // Inside OnMessage the read below us is still running and cannot be
+    // Inside OnMessage or OnFragment the read below us is still running and cannot be
     // re-entered to wait for the echo: send the close frame and leave the
     // echo to the reads that follow, or to a later Close.
     if FOpen then
@@ -1077,14 +1125,14 @@ begin
     end;
     Exit;
   end;
-  // CloseDone, not CloseSent: a close sent from inside OnMessage still
+  // CloseDone, not CloseSent: a close sent from inside OnMessage or OnFragment still
   // gets its bounded wait for the echo here.
   try
     if FOpen and not FProto.CloseDone then
     begin
       FProto.SendClose(ACode, AReason); // no-op once a close went out
       FlushOut;
-      AwaitCloseEcho; // an OnMessage raise unwinds through here
+      AwaitCloseEcho; // a receive-handler raise unwinds through here
     end;
   finally
     FOpen := False;
@@ -1094,12 +1142,29 @@ end;
 
 function TWSClient.CloseCode: Word;
 begin
-  if FProto <> nil then Result := FProto.CloseCode else Result := 1006;
+  if (FProto = nil) or (not FOpen and not FProto.CloseSent and
+     not FProto.CloseReceived) then Exit(1006);
+  Result := FProto.CloseCode;
 end;
 
 function TWSClient.CloseReason: string;
 begin
   if FProto <> nil then Result := FProto.CloseReason else Result := '';
+end;
+
+function TWSClient.CloseReceived: Boolean;
+begin
+  Result := (FProto <> nil) and FProto.CloseReceived;
+end;
+
+function TWSClient.PeerCloseCode: Word;
+begin
+  if FProto <> nil then Result := FProto.PeerCloseCode else Result := 1006;
+end;
+
+function TWSClient.PeerCloseReason: string;
+begin
+  if FProto <> nil then Result := FProto.PeerCloseReason else Result := '';
 end;
 
 end.

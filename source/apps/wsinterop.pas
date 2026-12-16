@@ -1760,9 +1760,9 @@ begin
         if Ok then
         begin
           Cli.Close(1000, '');
-          if Cli.CloseCode <> 1000 then
+          if not Cli.CloseReceived or (Cli.PeerCloseCode <> 1000) then
             MarkFailed(Format('clean close echoed %d, expected 1000',
-              [Cli.CloseCode]));
+              [Cli.PeerCloseCode]));
         end;
       finally
         Cli.Free;
@@ -2274,7 +2274,7 @@ begin
     Client.SendText('close from the handler');
     while Client.ReadMessage(IsText, Data) do ;
     Check((Handler.Calls = 1) and (not Client.Open) and
-      (Client.CloseCode = 1000),
+      Client.CloseReceived and (Client.PeerCloseCode = 1000),
       'client Close inside OnMessage completes through the pumping read');
   finally
     Client.Free;
@@ -2355,9 +2355,14 @@ type
   // Every mode but the hang-ups then reads until the client goes away,
   // so Finished says the client released its socket.
   TRobustPeerMode = (rpmHangUpAtOnce, rpmHangUp, rpmSilent, rpmMessage,
-    rpmAnswerClose);
+    rpmAnswerClose, rpmGreeting, rpmHeaderLimit, rpmHeaderOverflow,
+    rpmBufferedClose, rpmEmptyClose, rpmOtherClose, rpmFragments,
+    rpmBadFragment, rpmTruncatedFragment);
 
   TRobustPeer = class(TThread)
+  private
+    function UpgradeBytes(const AHS: TWSServerHandshake): RawByteString;
+    procedure CheckAnswers(const AWire: RawByteString);
   public
     Listener: Tsocket;
     Mode: TRobustPeerMode;
@@ -2376,6 +2381,8 @@ type
   public
     procedure Fail(AClient: TWSClient; AText: Boolean; P: PByte;
       Len: NativeInt);
+    procedure FailFragment(AClient: TWSClient; AText, AFirst, AFinal: Boolean;
+      P: PByte; Len: NativeInt);
   end;
 
 procedure TRaisingHandler.Fail(AClient: TWSClient; AText: Boolean;
@@ -2384,13 +2391,74 @@ begin
   raise EInteropHandlerRaise.Create('handler raised on purpose');
 end;
 
+procedure TRaisingHandler.FailFragment(AClient: TWSClient;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+begin
+  Fail(AClient, AText, P, Len);
+end;
+
+// Send the 101 and the first frames together. Keep TCP open until the
+// client releases it, so an extra read after Close would have to time out.
+function TRobustPeer.UpgradeBytes(const AHS: TWSServerHandshake): RawByteString;
+const
+  Prefix = 'X-Pad: ';
+var
+  Size: Integer;
+begin
+  Result := ServerBuildResponse(AHS);
+  case Mode of
+    rpmGreeting, rpmHeaderLimit, rpmHeaderOverflow:
+      begin
+        Size := 64000;
+        if Mode = rpmHeaderLimit then Size := 65536;
+        if Mode = rpmHeaderOverflow then Size := 65537;
+        Insert(Prefix + StringOfChar('x', Size - Length(Result) -
+          Length(Prefix) - 2) + #13#10, Result, Length(Result) - 1);
+        if Mode <> rpmHeaderOverflow then
+          Result := Result + BuildFrameBytes(WS_OP_BINARY, StringOfChar('b', 4096), False);
+      end;
+    rpmBufferedClose:
+      Result := Result + BuildFrameBytes(WS_OP_TEXT, 'OK', False) +
+        BuildFrameBytes(WS_OP_CLOSE, #$03#$E8'bye', False);
+    rpmEmptyClose: Result := Result + BuildFrameBytes(WS_OP_CLOSE, '', False);
+    rpmFragments:
+      // U+00E9 across a Ping, then compressed "Hello" from RFC 7692.
+      Result := Result + #$01#1#$C3#$89#1'p'#$80#1#$A9 +
+        #$C1#7#$F2#$48#$CD#$C9#$C9#$07#$00 +
+        BuildFrameBytes(WS_OP_CLOSE, #$03#$E8, False);
+    rpmBadFragment: Result := Result + #$01#1#$C3#$80#1'x';
+    rpmTruncatedFragment: Result := Result + #$01#1#$C3#$80#0;
+  end;
+end;
+
+procedure TRobustPeer.CheckAnswers(const AWire: RawByteString);
+var
+  Ops: TBytes;
+  Payloads: array[0..1] of RawByteString;
+  N: Integer;
+begin
+  if not (Mode in [rpmBufferedClose, rpmFragments, rpmBadFragment,
+      rpmTruncatedFragment]) then Exit;
+  if not SplitClientFrames(AWire, Ops, Payloads, N) or (N = 0) or
+     (Ops[N - 1] <> WS_OP_CLOSE) then
+    Failure := 'missing client Close'
+  else if Mode in [rpmBadFragment, rpmTruncatedFragment] then
+  begin
+    if Copy(Payloads[N - 1], 1, 2) <> #$03#$EF then Failure := 'expected 1007';
+  end
+  else if Copy(Payloads[N - 1], 1, 2) <> #$03#$E8 then
+    Failure := 'expected Close echo 1000'
+  else if (Mode = rpmFragments) and ((N <> 2) or (Ops[0] <> WS_OP_PONG) or
+          (Payloads[0] <> 'p')) then Failure := 'missing interleaved Pong';
+end;
+
 procedure TRobustPeer.Execute;
 var
   Fd: Tsocket;
   Raw: RawByteString;
   HS: TWSServerHandshake;
   Buf: array[0..4095] of Byte;
-  Got: Integer;
+  Got, Sent: Integer;
   Eof: Boolean;
 begin
   Fd := fpAccept(Listener, nil, nil);
@@ -2416,15 +2484,25 @@ begin
       Move(Buf[0], Raw[Length(Raw) - Got + 1], Got);
     until HandshakeFindEnd(Raw) > 0;
     Request := Raw;
-    if not ServerParseRequest(Raw, False, HS) then
+    if not ServerParseRequest(Raw, Mode = rpmFragments, HS) then
     begin
       Failure := 'upgrade request rejected: ' + HS.Failure;
       Exit;
     end;
     RequestHost := HS.Host;
     RequestTarget := HS.Path;
-    Raw := ServerBuildResponse(HS);
-    fpSend(Fd, @Raw[1], Length(Raw), 0);
+    Raw := UpgradeBytes(HS);
+    Sent := 0;
+    while Sent < Length(Raw) do
+    begin
+      Got := fpSend(Fd, @Raw[Sent + 1], Length(Raw) - Sent, 0);
+      if Got <= 0 then
+      begin
+        Failure := 'upgrade response lost';
+        Exit;
+      end;
+      Inc(Sent, Got);
+    end;
     if Mode = rpmHangUp then Exit;
     if Mode = rpmMessage then
     begin
@@ -2440,7 +2518,10 @@ begin
     if (Mode = rpmAnswerClose) and
        (fpRecv(Fd, @Buf[0], SizeOf(Buf), 0) > 0) then
       RawSendFrame(Fd, WS_OP_TEXT, RobustPeerMessage, False);
-    RawReadToEof(Fd, Eof);
+    if (Mode = rpmOtherClose) and
+       (fpRecv(Fd, @Buf[0], SizeOf(Buf), 0) > 0) then
+      RawSendFrame(Fd, WS_OP_CLOSE, #$03#$E9'leaving', False);
+    CheckAnswers(RawReadToEof(Fd, Eof));
   finally
     CloseSocket(Fd);
   end;
@@ -2476,7 +2557,7 @@ begin
   Result.Start;
 end;
 
-// True when APeer ended within ABoundMs. Either way it is waited for and
+// True when APeer ended successfully within ABoundMs. Either way it is waited for and
 // freed with its listener: a client that never reached it leaves it in
 // accept, and a throwaway connection releases it.
 function FinishRobustPeer(APeer: TRobustPeer; AListener: Tsocket;
@@ -2491,7 +2572,10 @@ begin
   end;
   APeer.WaitFor;
   if APeer.Failure <> '' then
+  begin
+    Result := False;
     WriteLn('       peer: ', APeer.Failure);
+  end;
   APeer.Free;
   CloseSocket(AListener);
 end;
@@ -2794,6 +2878,8 @@ begin
     Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
     WriteLn('       close: ', Elapsed, ' ms ', Error, Escaped);
     Check((Error = '') and (Escaped = '') and (not Client.Open) and
+      (Client.CloseCode = 1000) and (not Client.CloseReceived) and
+      (Client.PeerCloseCode = 1006) and
       WithinTimeout(Elapsed, RobustTimeoutMs) and Released,
       Format('client: CloseTimeoutMs %d bounds Close against a peer that ' +
       'never echoes, and the socket is released', [RobustTimeoutMs]));
@@ -2873,10 +2959,10 @@ begin
   end;
 end;
 
-// A raising OnMessage ends the connection inside ReadMessage and leaves
+// A raising callback ends the connection inside ReadMessage and leaves
 // its socket for the next Connect to release: the old peer must see the
 // client go away, and the new connection must work.
-procedure RunClientReconnectAfterRaiseCase(const AUrl: string);
+procedure RunClientReconnectAfterRaiseCase(const AUrl: string; AFragments: Boolean);
 var
   Peer: TRobustPeer;
   Listener: Tsocket;
@@ -2893,15 +2979,20 @@ begin
   Raised := False;
   Echoed := False;
   try
-    Client.OnMessage := Handler.Fail;
-    // The message trails the 101, so the raise comes out of ReadMessage.
+    if AFragments then Client.OnFragment := Handler.FailFragment
+    else Client.OnMessage := Handler.Fail;
+    // Usually delivered by ReadMessage, or by Connect if both reads coalesce.
     TimedConnect(Client, Format('ws://127.0.0.1:%d/', [PeerPort]), Error);
-    try
-      Client.ReadMessage(IsText, Data, RobustDelayMs + RobustSlackMs);
-    except
-      on EInteropHandlerRaise do Raised := True;
-    end;
-    Client.OnMessage := nil;
+    Raised := Pos('EInteropHandlerRaise:', Error) = 1;
+    if Error = '' then
+      try
+        Client.ReadMessage(IsText, Data, RobustDelayMs + RobustSlackMs);
+      except
+        on EInteropHandlerRaise do Raised := True;
+      end;
+    Raised := Raised and not Client.Open and not Client.CloseReceived;
+    if AFragments then Client.OnFragment := nil
+    else Client.OnMessage := nil;
     TimedConnect(Client, AUrl, Error);
     Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
     if Error = '' then
@@ -2913,9 +3004,12 @@ begin
     end
     else
       WriteLn('       reconnect: ', Error);
-    Check(Raised and Released and Echoed,
-      'client: a reconnect after a raising OnMessage releases the old ' +
-      'socket and works');
+    if AFragments then
+      Check(Raised and Released and Echoed,
+        'client: a reconnect after a raising OnFragment releases the old socket and works')
+    else
+      Check(Raised and Released and Echoed,
+        'client: a reconnect after a raising OnMessage releases the old socket and works');
   finally
     Client.Free;
     Handler.Free;
@@ -3005,10 +3099,203 @@ begin
 end;
 {$endif}
 
+type
+  TClientFragments = class
+  public
+    Starts, Ends, Calls, Guards: Integer;
+    Bytes: RawByteString;
+    CompressedOnce: Boolean;
+    procedure Receive(AClient: TWSClient; AText, AFirst, AFinal: Boolean;
+      P: PByte; Len: NativeInt);
+  end;
+
+procedure TClientFragments.Receive(AClient: TWSClient;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+var
+  IsText: Boolean;
+  Data: TBytes;
+  Old: Integer;
+begin
+  if not AText then raise Exception.Create('expected text fragment');
+  Inc(Calls);
+  if AFirst then Inc(Starts);
+  if Calls = 1 then
+  begin
+    try
+      AClient.ReadMessage(IsText, Data, 0);
+    except
+      on EWSClient do Inc(Guards);
+    end;
+    try
+      AClient.Connect('ws://127.0.0.1/');
+    except
+      on EWSClient do Inc(Guards);
+    end;
+    try
+      AClient.OnFragment := nil;
+    except
+      on EWSClient do Inc(Guards);
+    end;
+  end;
+  Old := Length(Bytes);
+  SetLength(Bytes, Old + Len);
+  if Len > 0 then Move(P^, Bytes[Old + 1], Len);
+  if AFinal then
+  begin
+    Inc(Ends);
+    if Ends = 2 then CompressedOnce := AFirst and (Len = 5);
+  end;
+end;
+
+procedure RunClientFragmentCase(AMode: TRobustPeerMode);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  Sink: TClientFragments;
+  Other: TRaisingHandler;
+  IsText, Closed, Released: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  Sink := TClientFragments.Create;
+  Other := TRaisingHandler.Create;
+  try
+    Client.OnMessage := Other.Fail;
+    try
+      Client.OnFragment := Sink.Receive;
+    except
+      on EWSClient do Inc(Sink.Guards);
+    end;
+    Client.OnMessage := nil;
+    Client.OnFragment := Sink.Receive;
+    try
+      Client.OnMessage := Other.Fail;
+    except
+      on EWSClient do Inc(Sink.Guards);
+    end;
+    Client.Connect(Format('ws://127.0.0.1:%d/', [Port]), True);
+    Closed := Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrClosed;
+    Client.Close;
+    if AMode = rpmFragments then
+      Check(Closed and (Sink.Guards = 5) and (Sink.Starts = 2) and
+        (Sink.Ends = 2) and (Sink.Calls >= 3) and Sink.CompressedOnce and
+        (Sink.Bytes = #$C3#$A9'Hello') and (Client.PeerCloseCode = 1000),
+        'client: pre-connect fragments, split UTF-8, Ping, compressed message and guards')
+    else if AMode = rpmBadFragment then
+      Check(Closed and (Sink.Starts = 1) and (Sink.Ends = 0) and
+        (Client.CloseCode = 1007) and not Client.CloseReceived and
+        (Client.PeerCloseCode = 1006),
+        'client: late invalid text never delivers a final fragment or a peer Close')
+    else
+      Check(Closed and (Sink.Starts = 1) and (Sink.Ends = 0) and
+        (Client.CloseCode = 1007) and not Client.CloseReceived and
+        (Client.PeerCloseCode = 1006),
+        'client: truncated UTF-8 at FIN fails terminal validation with 1007');
+  finally
+    Client.Free;
+    Sink.Free;
+    Other.Free;
+    Released := FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs);
+    Check(Released, 'client: raw peer received the expected control frames');
+  end;
+end;
+
+procedure RunClientGreetingCase(AMode: TRobustPeerMode; ASize: Integer);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  Error: string;
+  IsText: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  try
+    TimedConnect(Client, Format('ws://127.0.0.1:%d/', [Port]), Error);
+    if AMode = rpmHeaderOverflow then
+      Check(not Client.Open and (Pos('handshake response too large', Error) > 0),
+        'client: refuses a 65537-byte header')
+    else
+      Check((Error = '') and
+        (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
+        not IsText and (AsText(Data) = StringOfChar('b', 4096)),
+        Format('client: a %d-byte header excludes the binary greeting', [ASize]));
+  finally
+    Client.Free;
+    Check(FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs),
+      'client: released the greeting socket');
+  end;
+end;
+
+procedure RunClientPeerCloseCase(AMode: TRobustPeerMode);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  IsText, Closed, Raised, Queued: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  try
+    Client.Connect(Format('ws://127.0.0.1:%d/', [Port]));
+    if AMode = rpmOtherClose then Client.Close(1000, 'done');
+    Queued := (AMode = rpmBufferedClose) and
+      (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
+      IsText and (AsText(Data) = 'OK');
+    Closed := (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrClosed)
+      and not Client.Open;
+    case AMode of
+      rpmBufferedClose:
+        begin
+          Raised := False;
+          try
+            Client.SendText('too late');
+          except
+            on EWSClient do Raised := True;
+          end;
+          Check(Queued and Raised and Closed and Client.CloseReceived and
+            (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye'),
+            'client: greeting before Close survives, echo ends the pump before TCP EOF');
+        end;
+      rpmEmptyClose:
+        Check(Closed and Client.CloseReceived and (Client.PeerCloseCode = 1005)
+          and (Client.CloseCode = 1005), 'client: statusless Close is 1005');
+      rpmHangUp:
+        Check(Closed and not Client.CloseReceived and (Client.PeerCloseCode = 1006)
+          and (Client.CloseCode = 1006), 'client: EOF without Close is 1006');
+      rpmOtherClose:
+        Check(Closed and Client.CloseReceived and (Client.PeerCloseCode = 1001) and
+          (Client.PeerCloseReason = 'leaving') and (Client.CloseCode = 1000) and
+          (Client.CloseReason = 'done'), 'client: keeps local and peer close results apart');
+    end;
+  finally
+    Client.Free;
+    Check(FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs),
+      'client: peer verified closing exchange');
+  end;
+end;
+
 procedure RunClientRobustnessSection(const AUrl: string;
   var AStressPhase: ShortString);
 begin
   AStressPhase := 'client robustness';
+  RunClientGreetingCase(rpmGreeting, 64000);
+  RunClientGreetingCase(rpmHeaderLimit, 65536);
+  RunClientGreetingCase(rpmHeaderOverflow, 65537);
+  RunClientPeerCloseCase(rpmBufferedClose);
+  RunClientPeerCloseCase(rpmEmptyClose);
+  RunClientPeerCloseCase(rpmOtherClose);
+  RunClientPeerCloseCase(rpmHangUp);
+  RunClientFragmentCase(rpmFragments);
+  RunClientFragmentCase(rpmBadFragment);
+  RunClientFragmentCase(rpmTruncatedFragment);
   RunClientResetSendCase;
   RunClientConnectTimeoutCase;
   RunClientHandshakeTimeoutCase;
@@ -3016,7 +3303,8 @@ begin
   RunClientCloseTimeoutCase;
   RunClientCloseRaiseCase;
   RunClientReconnectQueueCase(AUrl);
-  RunClientReconnectAfterRaiseCase(AUrl);
+  RunClientReconnectAfterRaiseCase(AUrl, False);
+  RunClientReconnectAfterRaiseCase(AUrl, True);
   {$ifdef UNIX}
   RunClientInterruptedReadCase;
   {$endif}
@@ -3731,7 +4019,8 @@ begin
   // could read Matched a step early.
   while (Host.Matched < FaultSectionCases) and (GetTickCount64 < Deadline) do
     Sleep(10);
-  Check((Cli.CloseCode = 1000) and (Host.Matched = FaultSectionCases),
+  Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000) and
+    (Host.Matched = FaultSectionCases),
     'raising OnClientClose: the close completes, OnError gets that ' +
     'connection and exception');
   Cli.Free;
@@ -4200,7 +4489,7 @@ begin
     'ping auto-ponged, data stream undisturbed');
 
   Cli.Close(1000, 'done');
-  Check(Cli.CloseCode = 1000, 'clean close echoes 1000');
+  Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000), 'clean close echoes 1000');
   Cli.Free;
 end;
 
@@ -4876,7 +5165,8 @@ begin
           'tls: bounded read on an idle wss stream reports wrrTimeout');
 
         TlsCli.Close(1000, 'done');
-        Check(TlsCli.CloseCode = 1000, 'tls: clean close echoes 1000 over wss');
+        Check(TlsCli.CloseReceived and (TlsCli.PeerCloseCode = 1000),
+          'tls: clean close echoes 1000 over wss');
       except
         on E: Exception do
           Check(False, 'tls: wss client session raised: ' + E.Message);
