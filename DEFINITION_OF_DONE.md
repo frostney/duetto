@@ -36,10 +36,8 @@ recorded reason.
   negative paths (violations must close with the right code).
 - `./build/wsinterop` passes when client, server, or protocol behaviour
   changed — on the platform whose transport the change touches, and on
-  Linux and macOS with `WSINTEROP_REQUIRE_TLS=1` when server TLS is
-  involved (the wss:// section runs on both Linux and macOS; when its
-  TLS prerequisites are missing it prints a skip, which the knob turns
-  into a failure).
+  all native platforms with `WSINTEROP_REQUIRE_TLS=1` when server TLS is
+  involved. This makes missing TLS prerequisites fail the battery.
 - Protocol-behaviour changes anticipate the Autobahn suite: it runs on
   every push to main in both directions and a red or skipped suite
   blocks release; run `tools/autobahn.sh` locally (Linux + Docker) when

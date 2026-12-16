@@ -29,17 +29,10 @@ program wsinterop;
 // abrupt raw-socket drops and server-initiated pushes, ended by a
 // Shutdown with connections still open.
 //
-// On Linux there is also a wss:// section (duetto#22): a third server
-// (after the echo and plain-request ones) with server TLS terminated by
-// the epoll transport itself, driven from a runtime-generated CA + leaf
-// identity. It is Linux-only because of what the CLIENT half needs, not
-// the server half — see the skip line at the section itself for why
-// macOS and Windows are excluded. The whole section is {$ifdef LINUX};
-// on Linux it skips with a clear line when the openssl CLI or the
-// libssl server backend is unavailable, so a bare container without them
-// stays green. Set WSINTEROP_REQUIRE_TLS to turn any such skip into a
-// hard failure (the CI knob that keeps the section from silently
-// vanishing).
+// The wss:// section creates an ephemeral CA and two server identities
+// with the openssl CLI. Windows and macOS exercise native TLS using
+// per-client trust anchors. WSINTEROP_REQUIRE_TLS makes coverage mandatory
+// on every native CI target.
 //
 // Exit 0 = every check passed.
 
@@ -48,7 +41,7 @@ program wsinterop;
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
   syncobjs,
-  SysUtils, Classes, Sockets,
+  SysUtils, Classes, Sockets, Process,
   TransportSecurity,
   WS.Client, WS.Client.Connect, WS.Clock, WS.Frame, WS.Handshake,
   WS.Protocol, WS.Server, WS.Transport, WS.Transport.TlsServer;
@@ -986,10 +979,8 @@ begin
 end;
 
 // ---------------------------------------------------------------------------
-// Server TLS section helpers (Unix: Linux + macOS; duetto#22, #82)
+// Server TLS section helpers (duetto#22, #82)
 // ---------------------------------------------------------------------------
-
-{$ifdef UNIX}
 
 const
   TlsPassphrase = 'duetto-interop';
@@ -1001,91 +992,96 @@ begin
   Result := CompareMem(@A[0], @B[0], Length(A));
 end;
 
-function TlsOpenSslPresent: Boolean;
+// The external tool creates fixtures only. Client and server use the
+// platform's TLS implementation and never install a test root.
+function TlsOpenSsl: string;
 begin
-  try
-    Result := ExecuteProcess('/bin/sh',
-      ['-c', 'command -v openssl >/dev/null 2>&1']) = 0;
-  except
-    Result := False;
-  end;
+  Result := FileSearch({$ifdef WINDOWS}'openssl.exe'{$else}'openssl'{$endif},
+    GetEnvironmentVariable('PATH'), [sfoStripQuotes]);
 end;
 
-// A throwaway CA and two distinct leaves it signs (identity.p12 +
-// identity2.p12 for #82 live reload verification), plus an unrelated CA
-// (other-ca.crt) in ADir. Strict identity validation in lwpt rejects
-// self-signed leaves, so a real two-level chain is required.
-function TlsGenerateIdentity(const ADir: string): Boolean;
+procedure RemoveTlsIdentity(const ADir: string);
 var
+  Entry: TSearchRec;
+begin
+  if FindFirst(ADir + '*', faAnyFile, Entry) = 0 then
+  try
+    repeat
+      if (Entry.Attr and faDirectory) = 0 then DeleteFile(ADir + Entry.Name);
+    until FindNext(Entry) <> 0;
+  finally
+    FindClose(Entry);
+  end;
+  RemoveDir(ADir);
+end;
+
+function TlsGenerateIdentity(out ADir: string): Boolean;
+var
+  ID: TGuid;
   Cnf: TStringList;
-  Script: string;
+  OpenSsl: string;
+
+  function Run(const Args: array of string): Boolean;
+  var
+    Output: string;
+  begin
+    Result := RunCommandInDir(ADir, OpenSsl, Args, Output, [poStderrToOutput]);
+    if not Result then WriteLn('       openssl ', Args[0], ': ', Output);
+  end;
+
+  function NewRoot(const AName: string): Boolean;
+  begin
+    Result := Run(['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-days',
+      '2', '-nodes', '-keyout', AName + '.key', '-out', AName + '.crt',
+      '-subj', '/CN=duetto-' + AName, '-config', 'leaf.cnf', '-extensions', 'ca_ext']);
+  end;
+
+  function NewLeaf(const ASuffix: string): Boolean;
+  var
+    Leaf: string;
+  begin
+    Leaf := 'leaf' + ASuffix;
+    Result := Run(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout',
+      Leaf + '.key', '-out', Leaf + '.csr', '-subj', '/CN=localhost' + ASuffix]) and
+      Run(['x509', '-req', '-in', Leaf + '.csr', '-CA', 'ca.crt', '-CAkey',
+      'ca.key', '-CAcreateserial', '-out', Leaf + '.crt', '-days', '2',
+      '-sha256', '-extfile', 'leaf.cnf', '-extensions', 'ext']) and
+      Run(['pkcs12', '-export', '-out', 'identity' + ASuffix + '.p12', '-inkey',
+      Leaf + '.key', '-in', Leaf + '.crt', '-certfile', 'ca.crt',
+      '-passout', 'pass:' + TlsPassphrase]);
+  end;
+
 begin
   Result := False;
-  if not ForceDirectories(ADir) then Exit;
-  Cnf := TStringList.Create;
+  OpenSsl := TlsOpenSsl;
+  if (OpenSsl = '') or (CreateGUID(ID) <> 0) then Exit;
+  ADir := IncludeTrailingPathDelimiter(GetTempDir) + 'duetto-' + GUIDToString(ID);
+  if not CreateDir(ADir) then Exit;
+  ADir := IncludeTrailingPathDelimiter(ADir);
   try
-    // [req] + [req_dn] required by macOS built-in LibreSSL openssl req -config.
-    Cnf.Add('[req]');
-    Cnf.Add('distinguished_name = req_dn');
-    Cnf.Add('[req_dn]');
-    Cnf.Add('[ca_ext]');
-    Cnf.Add('basicConstraints = critical, CA:TRUE');
-    Cnf.Add('keyUsage = critical, keyCertSign, cRLSign');
-    Cnf.Add('[ext]');
-    // The literal-IP DNS entry is deliberate: OpenSSL's hostname check
-    // (the only one lwpt's client configures) matches DNS names by
-    // string, never IP SANs, and the battery must reach the listener
-    // without depending on a resolver that a bare container may not
-    // have. Test-certificate liberty, nothing a real identity would do.
-    Cnf.Add('subjectAltName = DNS:localhost, DNS:127.0.0.1, IP:127.0.0.1');
-    Cnf.Add('basicConstraints = CA:FALSE');
-    Cnf.Add('keyUsage = digitalSignature, keyEncipherment');
-    Cnf.Add('extendedKeyUsage = serverAuth');
+    Cnf := TStringList.Create;
     try
+      Cnf.Add('[req]');
+      Cnf.Add('distinguished_name = req_dn');
+      Cnf.Add('[req_dn]');
+      Cnf.Add('[ca_ext]');
+      Cnf.Add('basicConstraints = critical, CA:TRUE');
+      Cnf.Add('keyUsage = critical, keyCertSign, cRLSign');
+      Cnf.Add('[ext]');
+      // Cover both hostname matching and literal IP verification.
+      Cnf.Add('subjectAltName = DNS:localhost, DNS:127.0.0.1, IP:127.0.0.1');
+      Cnf.Add('basicConstraints = CA:FALSE');
+      Cnf.Add('keyUsage = digitalSignature, keyEncipherment');
+      Cnf.Add('extendedKeyUsage = serverAuth');
       Cnf.SaveToFile(ADir + 'leaf.cnf');
-    except
-      Exit;
+    finally
+      Cnf.Free;
     end;
+    Result := NewRoot('ca') and NewLeaf('') and NewLeaf('2') and NewRoot('other-ca');
   finally
-    Cnf.Free;
+    if not Result then RemoveTlsIdentity(ADir);
   end;
-  Script :=
-    'set -e; cd "' + ADir + '"; ' +
-    'openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes ' +
-    '-keyout ca.key -out ca.crt -subj /CN=duetto-interop-ca ' +
-    '-config leaf.cnf -extensions ca_ext; ' +
-    'openssl req -new -newkey rsa:2048 -nodes -keyout leaf.key ' +
-    '-out leaf.csr -subj /CN=localhost; ' +
-    'openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key ' +
-    '-CAcreateserial -out leaf.crt -days 2 -sha256 ' +
-    '-extfile leaf.cnf -extensions ext; ' +
-    'openssl req -new -newkey rsa:2048 -nodes -keyout leaf2.key ' +
-    '-out leaf2.csr -subj /CN=localhost-rotated; ' +
-    'openssl x509 -req -in leaf2.csr -CA ca.crt -CAkey ca.key ' +
-    '-CAcreateserial -out leaf2.crt -days 2 -sha256 ' +
-    '-extfile leaf.cnf -extensions ext; ' +
-    'openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes ' +
-    '-keyout other-ca.key -out other-ca.crt -subj /CN=duetto-unrelated-ca ' +
-    '-config leaf.cnf -extensions ca_ext; ' +
-    'openssl pkcs12 -export -out identity.p12 -inkey leaf.key ' +
-    '-in leaf.crt -certfile ca.crt -passout pass:' + TlsPassphrase + '; ' +
-    'openssl pkcs12 -export -out identity2.p12 -inkey leaf2.key ' +
-    '-in leaf2.crt -certfile ca.crt -passout pass:' + TlsPassphrase;
-  try
-    // Braces, not a trailing redirect: the redirect has to cover every
-    // command in the script, and openssl chatters on both streams.
-    ExecuteProcess('/bin/sh',
-      ['-c', '{ ' + Script + '; } >"' + ADir + 'openssl.log" 2>&1']);
-  except
-    Exit;
-  end;
-  Result := FileExists(ADir + 'identity.p12') and
-    FileExists(ADir + 'identity2.p12') and
-    FileExists(ADir + 'ca.crt') and
-    FileExists(ADir + 'other-ca.crt');
 end;
-
-{$endif}
 
 {$ifdef LINUX}
 
@@ -2323,7 +2319,7 @@ end;
 // TWSClient against local peers that misbehave on purpose: one that hangs
 // up and resets while the client sends (with SIGPIPE back at its default
 // action, so a missing MSG_NOSIGNAL / SO_NOSIGPIPE kills the battery), a
-// listener whose accept backlog is full (connect timeout), one that
+// socket held pending for the connect timeout, one that
 // accepts and stays silent (handshake timeout), one that never echoes
 // the close (Close timeout), a plaintext peer behind wss:// (Connect
 // raises EWSClient), a signal landing in a blocking read (EINTR), and
@@ -2339,23 +2335,20 @@ const
   RobustSlackMs = 2500;
   RobustPeerMessage: RawByteString = 'from the first peer';
   RobustDelayMs = 300;
-  // Clients that may be needed to fill a listener's accept queue: Linux
-  // holds backlog + 1 there, macOS about one and a half times it.
-  RobustBacklogFillers = 16;
   RobustSendAttempts = 64;
   RobustPeerEndMs = 2000;
   RobustPeerReadMs = 5000;
 
 type
   // A one-shot raw peer. It accepts one connection and, except in
-  // rpmHangUpAtOnce, answers the upgrade; then rpmHangUp closes,
+  // rpmHangUpAtOnce and the TLS stalls, answers the upgrade. rpmHangUp closes,
   // rpmSilent says nothing more, rpmMessage sends one text message after
   // DelayMs (and, with Gate set, once Gate^ > 0), rpmAnswerClose sends
   // one when the client's close frame arrives instead of echoing it.
   // Every mode but the hang-ups then reads until the client goes away,
   // so Finished says the client released its socket.
   TRobustPeerMode = (rpmHangUpAtOnce, rpmHangUp, rpmSilent, rpmMessage,
-    rpmAnswerClose);
+    rpmAnswerClose, rpmSilentTls, rpmPartialTls);
 
   TRobustPeer = class(TThread)
   public
@@ -2404,6 +2397,22 @@ begin
   RawSetTimeout(Fd, SO_RCVTIMEO, RobustPeerReadMs);
   try
     if Mode = rpmHangUpAtOnce then Exit;
+    if Mode in [rpmSilentTls, rpmPartialTls] then
+    begin
+      // Observe an actual ClientHello before stalling. Even when the
+      // socket becomes readable it may lack the rest of the TLS record.
+      Got := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
+      if (Got <= 0) or (Buf[0] <> $16) then
+        Failure := 'expected a TLS ClientHello'
+      else if Mode = rpmPartialTls then
+      begin
+        Raw := #$16#$03;
+        if fpSend(Fd, @Raw[1], Length(Raw), 0) <> Length(Raw) then
+          Failure := 'could not send the partial TLS record';
+      end;
+      RawReadToEof(Fd, Eof);
+      Exit;
+    end;
     Raw := '';
     repeat
       Got := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
@@ -2476,7 +2485,7 @@ begin
   Result.Start;
 end;
 
-// True when APeer ended within ABoundMs. Either way it is waited for and
+// True when APeer succeeded within ABoundMs. Either way it is waited for and
 // freed with its listener: a client that never reached it leaves it in
 // accept, and a throwaway connection releases it.
 function FinishRobustPeer(APeer: TRobustPeer; AListener: Tsocket;
@@ -2491,7 +2500,10 @@ begin
   end;
   APeer.WaitFor;
   if APeer.Failure <> '' then
+  begin
     WriteLn('       peer: ', APeer.Failure);
+    Result := False;
+  end;
   APeer.Free;
   CloseSocket(AListener);
 end;
@@ -2504,13 +2516,13 @@ var
   Start: QWord;
 begin
   AError := '';
-  Start := GetTickCount64;
+  Start := WSMonotonicMs;
   try
     AClient.Connect(AUrl);
   except
     on E: Exception do AError := E.ClassName + ': ' + E.Message;
   end;
-  Result := Integer(GetTickCount64 - Start);
+  Result := Integer(WSMonotonicMs - Start);
 end;
 
 function WithinTimeout(AElapsedMs, ATimeoutMs: Integer): Boolean;
@@ -2573,142 +2585,169 @@ begin
   FinishRobustPeer(Peer, Listener, PeerPort, 0);
 end;
 
-// A listener that never accepts: once its accept queue is full the
-// kernel drops further SYNs (Linux and macOS alike), so a connect hangs
-// until the client gives up. Clients that time out in the handshake
-// instead are the fillers: their connections stay queued.
+// Connect completion means writable or failed. A listening loopback
+// socket with no peers stays neither, independent of whether the local
+// kernel drops a SYN, resets a client or accepts past the backlog limit.
+// Verify that precondition before handing each descriptor to the real
+// poll/select loop. The last endpoint dials the live listener normally.
+type
+  TPendingRace = class(TWSConnectRace)
+  public
+    PendingCount, Started: Integer;
+    FailFirst: Boolean;
+    FirstLaunch, LastLaunch: QWord;
+  protected
+    function StartAttempt(AIndex, AFamily: Integer; AAddress: PWSConnectAddress;
+      ALength: Integer; out ASock: TWSPlatformSocket;
+      out AErr: string): TWSConnectAttempt; override;
+  end;
+
+function TPendingRace.StartAttempt(AIndex, AFamily: Integer;
+  AAddress: PWSConnectAddress; ALength: Integer; out ASock: TWSPlatformSocket;
+  out AErr: string): TWSConnectAttempt;
+var
+  Pending: Tsocket;
+  UnusedPort: Word;
+begin
+  Inc(Started);
+  LastLaunch := WSMonotonicMs;
+  if AIndex = 0 then FirstLaunch := LastLaunch;
+  if AIndex >= PendingCount then
+    Exit(inherited StartAttempt(AIndex, AFamily, AAddress, ALength, ASock, AErr));
+  ASock := WSSocketInvalid;
+  if FailFirst then
+  begin
+    AErr := 'immediate failure';
+    Exit(wcaFailed);
+  end;
+  Pending := OpenLoopbackListener(UnusedPort);
+  if Pending < 0 then raise Exception.Create('no pending socket');
+  if WaitSocket(Pending, True, 0) <> 0 then
+  begin
+    CloseSocket(Pending);
+    raise Exception.Create('pending socket already writable or failed');
+  end;
+  ASock := Pending;
+  Result := wcaPending;
+end;
+
 procedure RunClientConnectTimeoutCase;
 var
-  Listener, LiveListener, RaceSock: Tsocket;
-  ListenPort, LivePort: Word;
-  Filler, Client: TWSClient;
-  Url, Error: string;
-  I, Elapsed, RaceMs, ShortRaceMs: Integer;
-  T0: QWord;
-  Full, RaceOk, ShortRaceOk, MultiSlotRaceOk: Boolean;
+  Race: TPendingRace;
+  Winner: TWSPlatformSocket;
+  Error: string;
+  Started: QWord;
+  Elapsed: Integer;
 begin
-  Listener := OpenLoopbackListener(ListenPort);
-  if Listener < 0 then
-  begin
-    Check(False, 'client: connect timeout (no loopback listener)');
-    Exit;
-  end;
-  Url := Format('ws://127.0.0.1:%d/', [ListenPort]);
-  Full := False;
-  for I := 1 to RobustBacklogFillers do
-  begin
-    Filler := TWSClient.Create;
-    try
-      Filler.ConnectTimeoutMs := RobustTimeoutMs;
-      Filler.HandshakeTimeoutMs := 1;
-      TimedConnect(Filler, Url, Error);
-    finally
-      Filler.Free;
-    end;
-    Full := Pos('connect to', Error) > 0;
-    if Full then Break;
-  end;
-  Client := TWSClient.Create;
+  Race := TPendingRace.Create;
   try
-    Client.ConnectTimeoutMs := RobustTimeoutMs;
-    Elapsed := TimedConnect(Client, Url, Error);
-  finally
-    Client.Free;
-  end;
-
-  // Happy Eyeballs v2 socket-level racer check (#103): race the pending
-  // full-backlog listener ahead of a live accepting listener. Serial
-  // dialing hangs on the first endpoint until timeout; the racer starts
-  // the second endpoint after the 250 ms stagger (or a shortened share
-  // when ConnectTimeoutMs < 250 ms) and connects while the first stays
-  // pending.
-  RaceOk := False;
-  ShortRaceOk := False;
-  MultiSlotRaceOk := False;
-  RaceMs := -1;
-  ShortRaceMs := -1;
-  LiveListener := OpenLoopbackListener(LivePort);
-  if LiveListener >= 0 then
-  begin
+    Race.PendingCount := 1;
+    Error := '';
+    Started := WSMonotonicMs;
     try
-      if Full then
-      begin
-        T0 := WSMonotonicMs;
-        try
-          RaceSock := WSClientConnectEndpoints(['127.0.0.1', '127.0.0.1'],
-            [ListenPort, LivePort], 1200);
-          RaceMs := Integer(WSMonotonicMs - T0);
-          // Second listener must have an incoming connection queued.
-          RaceOk := (RaceSock <> WSSocketInvalid) and (RaceMs >= 180) and
-            (RaceMs < 900) and (WaitSocket(LiveListener, False, 200) > 0);
-          CloseSocketHandle(RaceSock);
-        except
-          on E: Exception do
-            WriteLn('       happy-eyeballs race: ', E.Message);
-        end;
-        // Drain the accepted peer from LiveListener before the short-budget check.
-        CloseSocket(LiveListener);
-        LiveListener := OpenLoopbackListener(LivePort);
-        if LiveListener >= 0 then
-        begin
-          T0 := WSMonotonicMs;
-          try
-            RaceSock := WSClientConnectEndpoints(['127.0.0.1', '127.0.0.1'],
-              [ListenPort, LivePort], 180);
-            ShortRaceMs := Integer(WSMonotonicMs - T0);
-            ShortRaceOk := (RaceSock <> WSSocketInvalid) and
-              (ShortRaceMs < 180) and (WaitSocket(LiveListener, False, 200) > 0);
-            CloseSocketHandle(RaceSock);
-          except
-            on E: Exception do
-              WriteLn('       happy-eyeballs short-budget race: ', E.Message);
-          end;
-        end;
-        // >8 concurrent pending slots (MaxRaceSlots = 64): 9 pending
-        // endpoints ahead of a 10th live endpoint must still launch and win.
-        CloseSocket(LiveListener);
-        LiveListener := OpenLoopbackListener(LivePort);
-        if LiveListener >= 0 then
-        begin
-          try
-            RaceSock := WSClientConnectEndpoints(
-              ['127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1',
-               '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1', '127.0.0.1'],
-              [ListenPort, ListenPort, ListenPort, ListenPort, ListenPort,
-               ListenPort, ListenPort, ListenPort, ListenPort, LivePort], 3500);
-            MultiSlotRaceOk := (RaceSock <> WSSocketInvalid) and
-              (WaitSocket(LiveListener, False, 200) > 0);
-            CloseSocketHandle(RaceSock);
-          except
-            on E: Exception do
-              WriteLn('       happy-eyeballs 10-slot race: ', E.Message);
-          end;
-        end;
-      end;
-    finally
-      if LiveListener >= 0 then CloseSocket(LiveListener);
+      Winner := Race.ConnectEndpoints(['127.0.0.1'], [1], RobustTimeoutMs);
+      CloseSocketHandle(Winner);
+    except
+      on E: EWSClientConnect do Error := E.Message;
     end;
-  end;
-
-  CloseSocket(Listener);
-  WriteLn('       connect: ', Error, ' (', Elapsed, ' ms)');
-  Check(Full and (Pos('EWSClient', Error) = 1) and
-    (Pos('timed out', Error) > 0) and (Pos('connect to', Error) > 0) and
-    WithinTimeout(Elapsed, RobustTimeoutMs),
-    Format('client: ConnectTimeoutMs %d bounds a connect to a listener ' +
-    'whose backlog is full', [RobustTimeoutMs]));
-  if Full then
-  begin
-    WriteLn('       happy-eyeballs: standard=', RaceMs, ' ms, short=',
-      ShortRaceMs, ' ms');
-    Check(RaceOk,
-      'client: Happy Eyeballs v2 connects fallback while first address stays pending');
-    Check(ShortRaceOk,
-      'client: Happy Eyeballs v2 shortens stagger when ConnectTimeoutMs < 250 ms');
-    Check(MultiSlotRaceOk,
-      'client: Happy Eyeballs v2 launches 10th endpoint past 9 pending slots (MaxRaceSlots = 64)');
+    Elapsed := Integer(WSMonotonicMs - Started);
+    Check((Race.Started = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs),
+      Format('client: pending socket times out after %d ms (observed %d ms)',
+        [RobustTimeoutMs, Elapsed]));
+  finally
+    Race.Free;
   end;
 end;
+
+procedure RunFallbackCase(APending, ABudget, AMinimum, AMaximum: Integer;
+  AFailFirst: Boolean; const ALabel: string);
+var
+  Race: TPendingRace;
+  Listener: Tsocket;
+  LivePort: Word;
+  Winner: TWSPlatformSocket;
+  Hosts: array of string;
+  Ports: array of Word;
+  I, Elapsed: Integer;
+  Ok: Boolean;
+begin
+  Listener := OpenLoopbackListener(LivePort);
+  if Listener < 0 then
+  begin
+    Check(False, ALabel + ' (no listener)');
+    Exit;
+  end;
+  Race := TPendingRace.Create;
+  try
+    Race.PendingCount := APending;
+    Race.FailFirst := AFailFirst;
+    SetLength(Hosts, APending + 1);
+    SetLength(Ports, APending + 1);
+    for I := 0 to APending do
+    begin
+      Hosts[I] := '127.0.0.1';
+      Ports[I] := LivePort;
+    end;
+    Ok := False;
+    try
+      Winner := Race.ConnectEndpoints(Hosts, Ports, ABudget);
+      try
+        Elapsed := Integer(Race.LastLaunch - Race.FirstLaunch);
+        Ok := (Race.Started = APending + 1) and
+          (Elapsed >= AMinimum) and (Elapsed < AMaximum) and
+          (WaitSocket(Listener, False, 200) > 0);
+        WriteLn('       fallback after ', Elapsed, ' ms, launches ', Race.Started);
+      finally
+        CloseSocketHandle(Winner);
+      end;
+    except
+      on E: Exception do WriteLn('       ', E.Message);
+    end;
+    Check(Ok, ALabel);
+  finally
+    Race.Free;
+    CloseSocket(Listener);
+  end;
+end;
+
+{$ifdef LINUX}
+// Linux also drops new SYNs when the accept queue is full. Keep both
+// completed sockets open and check the real client against that stall.
+procedure RunBacklogTimeoutCase;
+var
+  Listener: Tsocket;
+  Port: Word;
+  Fillers: array[0..1] of TWSPlatformSocket;
+  I, Elapsed: Integer;
+  Client: TWSClient;
+  Error: string;
+begin
+  Listener := OpenLoopbackListener(Port);
+  if Listener < 0 then
+  begin
+    Check(False, 'client: no backlog listener');
+    Exit;
+  end;
+  for I := 0 to High(Fillers) do Fillers[I] := WSSocketInvalid;
+  Client := TWSClient.Create;
+  try
+    for I := 0 to High(Fillers) do
+      Fillers[I] := WSClientConnectEndpoints(['127.0.0.1'], [Port], RobustTimeoutMs);
+    Client.ConnectTimeoutMs := RobustTimeoutMs;
+    Client.HandshakeTimeoutMs := 1;
+    Elapsed := TimedConnect(Client, Format('ws://127.0.0.1:%d/', [Port]), Error);
+    Check((Pos('EWSClient: connect to', Error) = 1) and
+      (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
+      'client: ConnectTimeoutMs bounds a Linux backlog stall');
+  finally
+    Client.Free;
+    for I := 0 to High(Fillers) do
+      if Fillers[I] <> WSSocketInvalid then CloseSocketHandle(Fillers[I]);
+    CloseSocket(Listener);
+  end;
+end;
+{$endif}
 
 // TCP completes from the listener's backlog; nobody ever answers.
 procedure RunClientHandshakeTimeoutCase;
@@ -2739,6 +2778,32 @@ begin
     WithinTimeout(Elapsed, RobustTimeoutMs),
     Format('client: HandshakeTimeoutMs %d bounds the wait for a 101 from a ' +
     'silent listener', [RobustTimeoutMs]));
+end;
+
+procedure RunTlsHandshakeStall(AMode: TRobustPeerMode; const ALabel: string);
+var
+  Peer: TRobustPeer;
+  Listener: Tsocket;
+  PeerPort: Word;
+  Client: TWSClient;
+  Error: string;
+  Elapsed: Integer;
+  Released: Boolean;
+begin
+  Peer := StartRobustPeer(AMode, Listener, PeerPort);
+  Client := TWSClient.Create;
+  try
+    Client.HandshakeTimeoutMs := RobustTimeoutMs;
+    Elapsed := TimedConnect(Client, Format('wss://127.0.0.1:%d/', [PeerPort]), Error);
+    // The failed Connect must release its socket before the client is freed.
+    Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
+    WriteLn('       connect: ', Error, ' (', Elapsed, ' ms)');
+    Check(Released and (not Client.Open) and
+      (Pos('EWSClient', Error) = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs), ALabel);
+  finally
+    Client.Free;
+  end;
 end;
 
 // lwpt's TLS handshake fails against a peer that hangs up instead of
@@ -3011,6 +3076,17 @@ begin
   AStressPhase := 'client robustness';
   RunClientResetSendCase;
   RunClientConnectTimeoutCase;
+  {$ifdef LINUX}
+  RunBacklogTimeoutCase;
+  {$endif}
+  RunFallbackCase(1, 1200, 180, 900, False,
+    'client: Happy Eyeballs v2 races a pending address');
+  RunFallbackCase(1, 180, 60, 180, False,
+    'client: Happy Eyeballs v2 shortens the stagger within a 180 ms budget');
+  RunFallbackCase(9, 3500, 1800, 3500, False,
+    'client: Happy Eyeballs v2 connects past nine pending slots');
+  RunFallbackCase(1, 1000, 10, 250, True,
+    'client: immediate failure still leaves 10 ms between launches');
   RunClientHandshakeTimeoutCase;
   RunClientTlsHandshakeFailureCase;
   RunClientCloseTimeoutCase;
@@ -4698,8 +4774,108 @@ begin
   if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
 end;
 
+procedure CheckTlsAfterDeadline(AClient: TWSClient; const AUrl: string);
+const
+  BudgetMs = 1500;
+var
+  Data: TBytes;
+  IsText: Boolean;
+begin
+  AClient.HandshakeTimeoutMs := BudgetMs;
+  AClient.Connect(AUrl);
+  Sleep(BudgetMs + 50);
+  AClient.SendText('still-open');
+  Check((AClient.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
+    (AsRaw(Data) = 'still-open'), 'tls: the session outlives its handshake budget');
+end;
+
+type
+  TSlowTlsUpgradeHook = class
+  public
+    DelayMs: Integer;
+    function Accept(var AContext: TWSUpgradeContext): Boolean;
+  end;
+
+function TSlowTlsUpgradeHook.Accept(var AContext: TWSUpgradeContext): Boolean;
+begin
+  Sleep(DelayMs);
+  Result := True;
+end;
+
+procedure CheckTlsUpgradeStall(const ATls: TWSClientTls;
+  const ATlsCfg: TWSTransportTls);
+var
+  Hook: TSlowTlsUpgradeHook;
+  SrvT: TServerThread;
+  Cli: TWSClient;
+  Error: string;
+  Elapsed: Integer;
+begin
+  Hook := TSlowTlsUpgradeHook.Create;
+  Hook.DelayMs := RobustTimeoutMs + 400;
+  SrvT := nil;
+  Cli := nil;
+  try
+    SrvT := TServerThread.Create(True);
+    SrvT.Srv := TWSServer.Create(0, ATlsCfg, True);
+    SrvT.Srv.OnUpgradeRequest := Hook.Accept;
+    SrvT.Srv.OnMessage := Echo.OnMsg;
+    SrvT.Srv.Start;
+    SrvT.Start;
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := RobustTimeoutMs;
+    Elapsed := TimedConnect(Cli,
+      Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]), Error);
+    WriteLn('       tls upgrade stall: ', Error, ' (', Elapsed, ' ms)');
+    Check((not Cli.Open) and (Pos('EWSClient', Error) = 1) and
+      (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
+      'tls: HandshakeTimeoutMs bounds an encrypted 101 stall after TLS negotiation');
+  finally
+    FreeAndNil(Cli);
+    if SrvT <> nil then
+    begin
+      SrvT.Terminate;
+      if SrvT.Srv <> nil then
+      begin
+        SrvT.Srv.Stop;
+        SrvT.WaitFor;
+        SrvT.Srv.Free;
+      end;
+      SrvT.Free;
+    end;
+    Hook.Free;
+  end;
+end;
+
+procedure CheckTlsUnboundedOptOut(const ATls: TWSClientTls; const AUrl: string);
+var
+  Cli: TWSClient;
+  Data: TBytes;
+  IsText, Ok: Boolean;
+begin
+  Ok := False;
+  Cli := TWSClient.Create;
+  try
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := 0;
+    try
+      Cli.Connect(AUrl);
+      Cli.SendText('unbounded-ok');
+      Ok := (Cli.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
+        (AsRaw(Data) = 'unbounded-ok');
+      Cli.Close(1000, '');
+    except
+      on E: Exception do
+        WriteLn('       tls unbounded opt-out probe: ', E.Message);
+    end;
+  finally
+    Cli.Free;
+  end;
+  Check(Ok, 'tls: HandshakeTimeoutMs <= 0 opts out of bounded TLS startup');
+end;
+
 procedure RunServerTlsSection;
-{$ifdef UNIX}
 var
   TlsDir, TlsUrl: string;
   TlsCfg: TWSTransportTls;
@@ -4724,64 +4900,24 @@ var
   TlsHadPriorCert: Boolean;
   TlsPriorCertVal: AnsiString;
   {$endif}
-{$endif}
 begin
-  // --- server TLS terminated by the transport (duetto#22) -----------------
-  // Linux only, and the reason is the CLIENT half of the battery on the
-  // other two platforms — both fd-owning transports now terminate wss://
-  // themselves. lwpt's blocking client rides SecureTransport on macOS and
-  // SChannel on Windows; neither reads SSL_CERT_FILE, so a throwaway CA
-  // can only be trusted by writing it into the machine's own trust store
-  // (keychain surgery / `certutil -addstore Root`), which a test binary
-  // has no business doing to the machine it runs on. Since lwpt 0.6.0
-  // the server half is no blocker anywhere: Windows accept rides
-  // SChannel natively, x64 and win32 alike, with no OpenSSL DLLs.
-  //
-  // Say the consequence plainly: WINDOWS HAS NO RUNTIME TLS COVERAGE
-  // IN THIS BATTERY. The win64 CI leg proves the IOCP TLS code
-  // COMPILES, the WS.Transport.TlsServer suite covers what is
-  // platform-neutral — policy resolution and the carry buffer — and
-  // lwpt's own Windows suite drives the SChannel accept over an
-  // in-memory loopback, but duetto exercises no Windows server TLS
-  // against a real socket. Closing that gap is achievable follow-up
-  // work: only the client-trust half remains, and pushing the
-  // throwaway CA into the runner's store with `certutil -addstore
-  // Root` is safe on a disposable runner, which is exactly what a
-  // developer machine is not.
-  //
-  // A third server carries the section — the flow-control watermarks are
-  // deliberately squeezed to lwpt's floor here, which is not what a
-  // plaintext-adjacent listener wants.
-  {$ifdef LINUX}
   StressPhase := 'tls section';
-  TlsDir := IncludeTrailingPathDelimiter(GetTempDir) + 'duetto-interop-tls-' +
-    IntToStr(FpGetPid) + PathDelim;
-  // Gate on BOTH halves the section needs: the openssl CLI builds the
-  // throwaway identity, and lwpt's libssl backend (a different artifact —
-  // a box can have the CLI but not a loadable libssl) terminates the
-  // server side. A missing either is a skip, not an abort — unless
-  // WSINTEROP_REQUIRE_TLS says a runner that is meant to cover TLS must
-  // not let the section quietly vanish.
-  if not (TlsOpenSslPresent and TransportSecurityServerBackendAvailable) then
+  if (TlsOpenSsl = '') or not TransportSecurityServerBackendAvailable then
   begin
     if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but skipped — ' +
-        'openssl CLI or the libssl server backend is unavailable')
+      Check(False, 'tls: required but openssl CLI or server backend unavailable')
     else
-      WriteLn('skip - tls: openssl CLI or libssl server backend ' +
-        'unavailable; wss section skipped');
-  end
-  else if not TlsGenerateIdentity(TlsDir) then
+      WriteLn('skip - tls: openssl CLI or server backend unavailable');
+    Exit;
+  end;
+  if not TlsGenerateIdentity(TlsDir) then
   begin
-    if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but openssl ' +
-        'could not build a test identity (see ' + TlsDir + 'openssl.log)')
-    else
-      WriteLn('skip - tls: openssl could not build a test identity (see ',
-        TlsDir, 'openssl.log); wss section skipped');
-  end
-  else
-  begin
+    Check(False, 'tls: could not create the loopback identities');
+    Exit;
+  end;
+
+  try
+    {$ifdef LINUX}
     // Before the first client TLS use in this process: the client's
     // OpenSSL context loads its trust store once, at connect time.
     // Capture whatever SSL_CERT_FILE held so teardown can put it back
@@ -5212,7 +5348,7 @@ begin
             CliTls.TrustMode := wtmAnchorsOnly;
             TlsCli := TWSClient.Create;
             TlsCli.TlsOptions := CliTls;
-            TlsCli.Connect(TlsUrl);
+            CheckTlsAfterDeadline(TlsCli, TlsUrl);
             TlsCli.SendText('ca-file-ok');
             TlsOk := (Length(TlsCli.PeerCertificate) > 100) and
               TlsCli.ReadMessage(IsText, Data) and
@@ -5227,6 +5363,11 @@ begin
           end;
           FreeAndNil(TlsCli);
         end;
+        CliTls := WSClientDefaultTls;
+        CliTls.CaFile := TlsDir + 'ca.crt';
+        CliTls.TrustMode := wtmAnchorsOnly;
+        CheckTlsUnboundedOptOut(CliTls, TlsUrl);
+        CheckTlsUpgradeStall(CliTls, TlsCfg);
       finally
         C_setenv('SSL_CERT_FILE', PAnsiChar(AnsiString(TlsDir + 'ca.crt')), 1);
       end;
@@ -5295,39 +5436,10 @@ begin
         C_setenv('SSL_CERT_FILE', PAnsiChar(TlsPriorCertVal), 1)
       else
         C_unsetenv('SSL_CERT_FILE');
-      try
-        ExecuteProcess('/bin/sh', ['-c', 'rm -rf "' + TlsDir + '"']);
-      except
-        // A leftover temp directory is not a battery failure.
-      end;
     end;
-  end;
-  {$else}{$ifdef DARWIN}
-  // macOS wss:// interop via TlsOptions.CaFile + wtmAnchorsOnly (no system
-  // keychain modification required): verifies Network.framework native TLS,
-  // client CaFile anchor trust/rejection, and #82 live ReloadTls rotation to
-  // a different certificate.
-  StressPhase := 'tls section (macOS)';
-  TlsDir := IncludeTrailingPathDelimiter(GetTempDir) + 'duetto-interop-tls-' +
-    IntToStr(FpGetPid) + PathDelim;
-  if not TlsOpenSslPresent then
-  begin
-    if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but openssl CLI unavailable')
-    else
-      WriteLn('skip - tls: openssl CLI unavailable; macOS wss section skipped');
-  end
-  else if not TlsGenerateIdentity(TlsDir) then
-  begin
-    if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but openssl ' +
-        'could not build a test identity (see ' + TlsDir + 'openssl.log)')
-    else
-      WriteLn('skip - tls: openssl could not build a test identity (see ',
-        TlsDir, 'openssl.log); macOS wss section skipped');
-  end
-  else
-  begin
+    {$else}
+    // Network.framework and SChannel use the same two scoped trust
+    // configurations and the same live rotation check.
     TlsSrvT := nil;
     try
       TlsCfg := WSTransportNoTls;
@@ -5359,7 +5471,7 @@ begin
       finally
         FreeAndNil(TlsCli);
       end;
-      Check(TlsOk, 'tls: macOS wss rejects unrelated CA under wtmAnchorsOnly');
+      Check(TlsOk, 'tls: native wss rejects unrelated CA under wtmAnchorsOnly');
 
       // Matching CA succeeds and returns PeerCertificate.
       CliTls := WSClientDefaultTls;
@@ -5373,7 +5485,7 @@ begin
       except
         on EWSTlsServer do TlsOk := True;
       end;
-      Check(TlsOk, 'tls: macOS ReloadTls with bad passphrase raises EWSTlsServer');
+      Check(TlsOk, 'tls: native ReloadTls with bad passphrase raises EWSTlsServer');
 
       TlsOk := False;
       try
@@ -5381,7 +5493,7 @@ begin
       except
         on EWSTlsServer do TlsOk := True;
       end;
-      Check(TlsOk, 'tls: macOS ReloadTls with missing file raises EWSTlsServer');
+      Check(TlsOk, 'tls: native ReloadTls with missing file raises EWSTlsServer');
 
       TlsOk := False;
       try
@@ -5389,7 +5501,7 @@ begin
       except
         on EWSTlsServer do TlsOk := True;
       end;
-      Check(TlsOk, 'tls: macOS ReloadTls on plaintext server raises EWSTlsServer');
+      Check(TlsOk, 'tls: native ReloadTls on plaintext server raises EWSTlsServer');
 
       // Valid reload to identity2.p12 keeps open session echoing and serves
       // the new certificate DER on fresh handshakes.
@@ -5401,37 +5513,39 @@ begin
       try
         TlsCli := TWSClient.Create;
         TlsCli.TlsOptions := CliTls;
-        TlsCli.Connect(TlsUrl);
+        CheckTlsAfterDeadline(TlsCli, TlsUrl);
         CertBefore := Copy(TlsCli.PeerCertificate);
-        TlsCli.SendText('mac-before-reload');
+        TlsCli.SendText('before-reload');
         TlsOk := (Length(CertBefore) > 100) and
           TlsCli.ReadMessage(IsText, Data) and
-          (AsRaw(Data) = 'mac-before-reload');
+          (AsRaw(Data) = 'before-reload');
         TlsSrvT.Srv.ReloadTls(TlsDir + 'identity2.p12', TlsPassphrase);
-        TlsCli.SendText('mac-after-reload');
+        TlsCli.SendText('after-reload');
         TlsOk := TlsOk and TlsCli.ReadMessage(IsText, Data) and
-          (AsRaw(Data) = 'mac-after-reload');
+          (AsRaw(Data) = 'after-reload');
         TlsCli2 := TWSClient.Create;
         TlsCli2.TlsOptions := CliTls;
         TlsCli2.Connect(TlsUrl);
         CertAfter := Copy(TlsCli2.PeerCertificate);
-        TlsCli2.SendText('mac-new-cert');
+        TlsCli2.SendText('new-cert');
         TlsOk := TlsOk and (Length(CertAfter) > 100) and
           (not BytesEqual(CertBefore, CertAfter)) and
           TlsCli2.ReadMessage(IsText, Data) and
-          (AsRaw(Data) = 'mac-new-cert');
+          (AsRaw(Data) = 'new-cert');
         TlsCli2.Close(1000, '');
         TlsCli.Close(1000, '');
       except
         on E: Exception do
         begin
           TlsOk := False;
-          WriteLn('       macOS tls/reload probe: ', E.Message);
+          WriteLn('       native tls/reload probe: ', E.Message);
         end;
       end;
       FreeAndNil(TlsCli2);
       FreeAndNil(TlsCli);
-      Check(TlsOk, 'tls: macOS wss + ReloadTls rotates to a different cert while keeping open session (#82)');
+      Check(TlsOk, 'tls: native wss + ReloadTls rotates to a different cert while keeping open session (#82)');
+      CheckTlsUnboundedOptOut(CliTls, TlsUrl);
+      CheckTlsUpgradeStall(CliTls, TlsCfg);
     finally
       if TlsSrvT <> nil then
       begin
@@ -5444,21 +5558,14 @@ begin
         end;
         TlsSrvT.Free;
       end;
-      try
-        ExecuteProcess('/bin/sh', ['-c', 'rm -rf "' + TlsDir + '"']);
-      except
-      end;
     end;
+    {$endif}
+    StressPhase := 'tls section: handshake stall';
+    RunTlsHandshakeStall(rpmSilentTls, 'tls: a silent peer times out during Connect');
+    RunTlsHandshakeStall(rpmPartialTls, 'tls: an incomplete record times out during Connect');
+  finally
+    RemoveTlsIdentity(TlsDir);
   end;
-  {$else}
-  // Windows still skips the runtime wss section because openssl CLI is not
-  // guaranteed on Windows runners; Linux and macOS both run live wss tests.
-  if TlsRequired then
-    Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but the wss ' +
-      'section is skipped on Windows')
-  else
-    WriteLn('skip - tls: Windows wss section skipped (no openssl CLI)');
-  {$endif}{$endif}
 end;
 
 procedure RunStressSection;

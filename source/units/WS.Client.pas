@@ -23,9 +23,7 @@ unit WS.Client;
 // reading.
 //
 // EINTR (a signal landing in a blocking call) is retried on plaintext
-// sockets and, inside OpenSSL, on Linux wss://. lwpt's SecureTransport
-// (macOS) and Schannel (Windows) paths do not retry it, so a signal can
-// still end a wss:// connection there.
+// sockets and on Unix wss:// waits inside lwpt's TransportSecurity.
 //
 // SIGPIPE: plaintext sends carry MSG_NOSIGNAL on Linux, and Darwin
 // sockets set SO_NOSIGPIPE, which also covers lwpt's SecureTransport
@@ -116,6 +114,7 @@ type
     FBufferTrimIdleMs: Integer;
     FLastActivityMs: QWord;
     FTlsError: string; // the last TLS failure, for Connect's message
+    FTlsTimedOut: Boolean; // True when the last TLS failure was a timeout
     FOrigin: string;
     FExtraHeaders: string;
     FProtocols: string;
@@ -144,8 +143,8 @@ type
     procedure ReleaseTransport;
     procedure ResetConnection;
     function BuildTlsOptions: TTransportSecurityClientOptions;
-    procedure StartTls(const AHost: string;
-      const AOpts: TTransportSecurityClientOptions);
+    procedure StartTls(const AHost, APeer: string;
+      const AOpts: TTransportSecurityClientOptions; ADeadline: QWord);
     function ReadUpgradeResponse(ADeadline: QWord; out AHeaderEnd: Integer;
       const APeer: string): RawByteString;
     procedure AwaitCloseEcho;
@@ -273,18 +272,15 @@ type
     // against a host that drops SYNs).
     //
     // HandshakeTimeoutMs (default 10 s) starts once TCP is connected and
-    // bounds the wait for the 101 (the upgrade request itself is a plain
-    // blocking send). <= 0 waits indefinitely. Over wss:// it is weaker.
-    // The TLS handshake counts against the budget but is not cut short by
-    // it: lwpt's TransportSecurity keeps a handshake deadline armed for
-    // the life of the session, so a long-lived connection would fail once
-    // it had passed, and the deadline only fires on a non-blocking socket
-    // anyway. Bounding the TLS handshake needs both: the socket kept
-    // non-blocking through it, and an lwpt call that disarms the deadline
-    // afterwards. Until then it runs without one. The wait for the 101 is
-    // bounded only until the first TLS bytes arrive, as in the bounded
-    // ReadMessage: from then on the read blocks until a whole application
-    // record completes. A server that stalls inside TLS is not bounded.
+    // bounds the opening handshake: over ws:// the wait for the 101 (the
+    // plaintext upgrade send is blocking), and over wss:// TLS negotiation,
+    // the encrypted upgrade send and the 101 wait under one shared
+    // monotonic budget via lwpt's StartBoundedTransportSecurity (including
+    // silent peers and incomplete TLS records). Once the 101 is parsed,
+    // TransportSecurityClearDeadline disarms the deadline and restores
+    // blocking mode so established connections outlive the handshake
+    // budget. <= 0 waits indefinitely (unbounded opt-out). Local
+    // certificate operations cannot be interrupted by a socket deadline.
     //
     // CloseTimeoutMs (default 5 s) bounds Close's wait for the peer's
     // close echo; TCP is dropped when it runs out. <= 0 skips the wait:
@@ -513,6 +509,7 @@ begin
   FDeflate := Default(TWSDeflateParams);
   FSelectedProtocol := '';
   FTlsError := '';
+  FTlsTimedOut := False;
   FLastActivityMs := 0;
   FOpen := False;
 end;
@@ -528,6 +525,8 @@ var
   SigGuard: TSigPipeGuard;
 {$endif}
 begin
+  FTlsError := '';
+  FTlsTimedOut := False;
   {$ifdef LINUX}
   EnterSigPipeGuard(SigGuard);
   {$endif}
@@ -535,6 +534,12 @@ begin
     try
       Result := TransportSecurityRead(FTls, PWSByteSpan(P)^, ALen);
     except
+      on E: ETransportSecurityTimeout do
+      begin
+        FTlsTimedOut := True;
+        FTlsError := E.Message;
+        Result := -1;
+      end;
       on E: ETransportSecurityError do
       begin
         FTlsError := E.Message;
@@ -554,6 +559,8 @@ var
   SigGuard: TSigPipeGuard;
 {$endif}
 begin
+  FTlsError := '';
+  FTlsTimedOut := False;
   {$ifdef LINUX}
   EnterSigPipeGuard(SigGuard);
   {$endif}
@@ -561,6 +568,12 @@ begin
     try
       Result := TransportSecurityWrite(FTls, P, ALen);
     except
+      on E: ETransportSecurityTimeout do
+      begin
+        FTlsTimedOut := True;
+        FTlsError := E.Message;
+        Result := -1;
+      end;
       on E: ETransportSecurityError do
       begin
         FTlsError := E.Message;
@@ -710,31 +723,41 @@ begin
   Result.InsecureSkipVerify := FTlsOptions.InsecureSkipVerify;
 end;
 
-// No deadline for the TLS handshake itself, deliberately: lwpt keeps the
-// deadline it is given armed on the session for good, and every later
-// read or write that has to wait re-checks it — on macOS that is any
-// record split across TCP segments — so a long-lived connection would
-// fail once the handshake budget had passed. The deadline also fires
-// only when a call would block, and this socket blocks, so a bounded TLS
-// handshake needs the socket non-blocking through it as well as a way to
-// disarm the deadline afterwards. See HandshakeTimeoutMs.
-procedure TWSClient.StartTls(const AHost: string;
-  const AOpts: TTransportSecurityClientOptions);
-{$ifdef LINUX}
+// Over wss:// with a positive HandshakeTimeoutMs, one monotonic deadline
+// covers TLS negotiation and the encrypted HTTP 101 upgrade; Connect
+// disarms it via TransportSecurityClearDeadline before ordinary traffic
+// starts so long-lived connections outlive the handshake budget. When
+// ADeadline = WSNoDeadline (HandshakeTimeoutMs <= 0), the unbounded
+// StartTransportSecurity overloads preserve the caller's socket mode.
+procedure TWSClient.StartTls(const AHost, APeer: string;
+  const AOpts: TTransportSecurityClientOptions; ADeadline: QWord);
 var
+  Remaining: Integer;
+  {$ifdef LINUX}
   SigGuard: TSigPipeGuard;
-{$endif}
+  {$endif}
 begin
   {$ifdef LINUX}
   EnterSigPipeGuard(SigGuard);
   {$endif}
   try
     try
-      if TransportSecurityClientOptionsAreDefault(AOpts) then
+      if ADeadline <> WSNoDeadline then
+      begin
+        Remaining := RemainingMs(ADeadline);
+        if Remaining <= 0 then
+          raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+            [APeer, FHandshakeTimeoutMs]);
+        StartBoundedTransportSecurity(FTls, FSock, AHost, AOpts, Remaining);
+      end
+      else if TransportSecurityClientOptionsAreDefault(AOpts) then
         StartTransportSecurity(FTls, FSock, AHost)
       else
         StartTransportSecurity(FTls, FSock, AHost, AOpts);
     except
+      on E: ETransportSecurityTimeout do
+        raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+          [APeer, FHandshakeTimeoutMs]);
       on E: ETransportSecurityError do
         raise EWSClient.Create('TLS handshake failed: ' + E.Message);
     end;
@@ -749,8 +772,9 @@ end;
 
 // Read the upgrade response up to its header terminator; bytes after it
 // (AHeaderEnd onwards) are frame data the server pipelined behind the
-// 101. Every blocking read waits on a readiness poll sized by what is
-// left of ADeadline first.
+// 101. Plaintext waits on a readiness poll sized by what is left of
+// ADeadline; bounded TLS relies on StartBoundedTransportSecurity's
+// socket deadline across partial records and buffered plaintext.
 function TWSClient.ReadUpgradeResponse(ADeadline: QWord;
   out AHeaderEnd: Integer; const APeer: string): RawByteString;
 var
@@ -760,10 +784,7 @@ begin
   Result := '';
   AHeaderEnd := 0;
   repeat
-    // Over TLS only the first read waits on the raw socket: a 101 spread
-    // over several records can already sit decrypted or buffered inside
-    // the TLS layer, where a readiness poll cannot see it.
-    if (ADeadline <> WSNoDeadline) and not (FUseTls and (Result <> '')) then
+    if (ADeadline <> WSNoDeadline) and not FUseTls then
     begin
       Ready := RemainingMs(ADeadline);
       if Ready > 0 then Ready := WaitSocket(FSock, False, Ready);
@@ -781,6 +802,9 @@ begin
     Got := RawRead(@Buf[0], SizeOf(Buf));
     if Got <= 0 then
     begin
+      if FTlsTimedOut then
+        raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+          [APeer, FHandshakeTimeoutMs]);
       if FTlsError <> '' then
         raise EWSClient.Create('connection lost in handshake: ' + FTlsError);
       raise EWSClient.Create('connection lost in handshake');
@@ -799,7 +823,7 @@ var
   Url: TWSUrl;
   Key, Req, Err: string;
   Raw: RawByteString;
-  HdrEnd: Integer;
+  HdrEnd, Sent, Written: Integer;
   Deadline: QWord;
   TlsOpts: TTransportSecurityClientOptions;
 begin
@@ -833,18 +857,38 @@ begin
         raise EWSClient.Create(E.Message);
     end;
     Deadline := DeadlineAfter(FHandshakeTimeoutMs);
-    if FUseTls then StartTls(Url.Host, TlsOpts);
+    if FUseTls then StartTls(Url.Host, Url.Authority, TlsOpts, Deadline);
 
     Key := ClientGenerateKey;
     Req := ClientBuildRequest(Url.HostHeader, Url.Resource, Key,
       AOfferDeflate, FOrigin, FProtocols, FExtraHeaders);
-    if RawWrite(@Req[1], Length(Req)) <> Length(Req) then
-      raise EWSClient.Create('handshake send failed');
+    Sent := 0;
+    while Sent < Length(Req) do
+    begin
+      Written := RawWrite(@Req[Sent + 1], Length(Req) - Sent);
+      if Written <= 0 then
+      begin
+        if FTlsTimedOut then
+          raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+            [Url.Authority, FHandshakeTimeoutMs]);
+        if FTlsError <> '' then
+          raise EWSClient.Create('handshake send failed: ' + FTlsError);
+        raise EWSClient.Create('handshake send failed');
+      end;
+      Inc(Sent, Written);
+    end;
 
     Raw := ReadUpgradeResponse(Deadline, HdrEnd, Url.Authority);
     if not ClientParseResponse(Copy(Raw, 1, HdrEnd), Key, AOfferDeflate,
         FProtocols, FDeflate, FSelectedProtocol, Err) then
       raise EWSClient.Create('handshake rejected: ' + Err);
+    if FUseTls and (Deadline <> WSNoDeadline) then
+      try
+        TransportSecurityClearDeadline(FTls);
+      except
+        on E: ETransportSecurityError do
+          raise EWSClient.Create('TLS handshake failed: ' + E.Message);
+      end;
 
     FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
     FProto.OnMessage := ProtoMessage;
