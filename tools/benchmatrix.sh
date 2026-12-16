@@ -10,7 +10,10 @@
 #
 #   LOAD_TEST   uWebSockets benchmarks/load_test  (default: load_test on PATH)
 #   DUETTO      duetto echo server                (default: build/wsecho)
+#   TOKIO_WS_ECHO
+#               tokio-websockets echo (tools/tokio-ws-echo)
 #   RUST_ECHO   tungstenite echo (tools/rust-echo) (default: its release build)
+#   UWS_ECHO    optional uWebSockets EchoServer binary
 #   PYTHON      interpreter with `websockets`     (default: python3; the
 #               deflate pass needs websockets >= 14)
 #   DUR         seconds per plain-echo run         (default: 14). load_test
@@ -35,7 +38,9 @@ export LC_ALL=C # sort -n and printf %f must not follow a decimal-comma locale
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOAD_TEST=${LOAD_TEST:-load_test}
 DUETTO=${DUETTO:-$ROOT/build/wsecho}
+TOKIO_WS_ECHO=${TOKIO_WS_ECHO:-$ROOT/tools/tokio-ws-echo/target/release/tokio-ws-echo}
 RUST_ECHO=${RUST_ECHO:-$ROOT/tools/rust-echo/target/release/rust-echo}
+UWS_ECHO=${UWS_ECHO:-}
 PYTHON=${PYTHON:-python3}
 DUR=${DUR:-14}
 SIZES=${SIZES:-20 1024 16384 262144}
@@ -160,6 +165,8 @@ echo "== plain echo, 100 connections, ${DUR}s each," \
   "server cpu ${SERVER_CPU:-any}, generator cpu ${CLIENT_CPU:-any} =="
 [ -x "$DUETTO" ] ||
   echo "duetto         skipped ($DUETTO missing — lwpt build --mode release)"
+[ -x "$TOKIO_WS_ECHO" ] ||
+  echo "tokio-ws       skipped ($TOKIO_WS_ECHO missing — cargo build --release --locked in tools/tokio-ws-echo)"
 [ -x "$RUST_ECHO" ] ||
   echo "tungstenite    skipped ($RUST_ECHO missing — cargo build --release --locked in tools/rust-echo)"
 [ -n "$PY_MAJOR" ] ||
@@ -169,6 +176,10 @@ for size in $SIZES; do
     next_port
     run_one duetto "$size" "$DUETTO" --quiet --no-deflate --port="$PORT"
   fi
+  if [ -x "$TOKIO_WS_ECHO" ]; then
+    next_port
+    run_one tokio-ws "$size" "$TOKIO_WS_ECHO" "$PORT"
+  fi
   if [ -x "$RUST_ECHO" ]; then
     next_port
     run_one tungstenite "$size" "$RUST_ECHO" "$PORT"
@@ -176,6 +187,10 @@ for size in $SIZES; do
   if [ -n "$PY_MAJOR" ]; then
     next_port
     run_one py-websockets "$size" "$PYTHON" "$ROOT/tools/pyecho.py" "$PORT"
+  fi
+  if [ -n "$UWS_ECHO" ] && [ -x "$UWS_ECHO" ]; then
+    next_port
+    run_one uWebSockets "$size" "$UWS_ECHO" "$PORT"
   fi
   echo
 done

@@ -117,11 +117,74 @@ one is running.
   SERVER_CPU=2 CLIENT_CPU=4 python3 tools/codecbench.py --connections 32 --burst --pairs 3
   ```
 
+- `tools/seambench.py`: controlled alternating throughput harness over
+  uWebSockets `load_test` (and `load_test_ssl` with `--ssl`). Uses pure
+  Python 3 stdlib, runs a pre-flight byte-exact RFC 6455 binary and text
+  echo check on every server before timing, pins server and generator
+  with `--server-cpu`/`--client-cpu` (or `--auto-quiet-cores N` to scan
+  `/proc/stat` and pick the two quietest physical cores sharing an L3
+  cache), supports time-symmetric counterbalanced ABBA/BAAB blocks
+  (`--order-mode abba --size-outer`), records per-trial SMT sibling
+  utilization, CPU frequency, load average, and `%steal`, and computes
+  same-binary controls plus Student-t and bootstrap 95% confidence
+  intervals on paired block differences (`--control-pair`,
+  `--compare-groups`).
+
+  ```bash
+  python3 tools/seambench.py \
+    --load-test ~/src/uWebSockets/benchmarks/load_test \
+    --auto-quiet-cores 10 --order-mode abba --size-outer --groups 8 \
+    --sizes 20 1024 \
+    --variant 0.1.0=/path/to/wsecho-0.1.0 \
+    --variant 0.3.0=/path/to/wsecho-0.3.0 \
+    --variant 0.1.0-ctrl=/path/to/wsecho-0.1.0 \
+    --variant 0.3.0-ctrl=/path/to/wsecho-0.3.0 \
+    --control-pair 0.1.0 0.1.0-ctrl --control-pair 0.3.0 0.3.0-ctrl \
+    --compare-groups 0.1.0,0.1.0-ctrl 0.3.0,0.3.0-ctrl \
+    --out-json results.json --out-csv results.csv
+  ```
+
+- `tools/latbench`: single-threaded Tokio concurrent latency client
+  (`ws://` and CA-verified `wss://` via `--ca-cert=PEM`, `TCP_NODELAY`
+  on every socket). Build with `cargo build --release --locked`
+  (`Cargo.lock` is committed; requires `rustc` 1.89+). Supports
+  closed-loop (`--rate=0`, 1 in-flight message per connection) and paced
+  aggregate rates (`--rate=N`), verifies every echoed payload byte for
+  byte, and prints one JSON record with exact `p50`/`p90`/`p95`/`p99`/
+  `p99.9` round-trip latency and throughput.
+
+  ```bash
+  taskset -c 8 tools/latbench/target/release/latbench \
+    --url=ws://127.0.0.1:9001/ --conns=100 --size=1024 \
+    --warmup=2 --duration=8 --rate=0
+  ```
+
+- `tools/iocpbench.py`: pure Python 3 stdlib `asyncio` memory harness
+  for 10,000 idle connections on Windows (`ProactorEventLoop`/IOCP) and
+  Linux (`epoll`). Verifies every HTTP 101 `Sec-WebSocket-Accept`
+  header, records idle memory via Win32 `K32GetProcessMemoryInfo`
+  (`WorkingSetSize`, `PrivateUsage`, `QuotaNonPagedPoolUsage`) and
+  `GetProcessHandleCount` on Windows or `/proc/<pid>/smaps_rollup` and
+  `/proc/<pid>/fd` on Linux, runs a byte-verified active echo sweep
+  across all connections, and uses distinct `127.0.0.x` client addresses
+  plus `SO_LINGER(1, 0)` to avoid ephemeral-port exhaustion across
+  alternating trials.
+
+  ```bash
+  python3 tools/iocpbench.py \
+    --variant no-pool=wsecho-nopool.exe \
+    --variant slab-pool=wsecho-pool.exe \
+    --variant head=build/wsecho.exe \
+    --connections 10000 --pairs 3 --out-json iocp-results.json
+  ```
+
 - `tools/benchmatrix.sh` — uWebSockets `load_test` (100 connections)
-  against duetto's `wsecho`, the tungstenite echo in `tools/rust-echo`,
-  and the Python `websockets` echo in `tools/pyecho.py`, then a
-  permessage-deflate pass driven by `tools/deflbench.py`. Every path is
-  an environment override (`LOAD_TEST`, `DUETTO`, `RUST_ECHO`,
+  against duetto's `wsecho`, the reactor-shaped `tokio-websockets` echo
+  in `tools/tokio-ws-echo`, the tungstenite echo in `tools/rust-echo`,
+  an optional uWebSockets `EchoServer`, and the Python `websockets` echo
+  in `tools/pyecho.py`, then a permessage-deflate pass driven by
+  `tools/deflbench.py`. Every path is an environment override
+  (`LOAD_TEST`, `DUETTO`, `TOKIO_WS_ECHO`, `RUST_ECHO`, `UWS_ECHO`,
   `PYTHON`); missing contenders are reported as skipped, and a run that
   produced no samples says so instead of scoring 0. Each score is the
   best full 4-second `load_test` window after the ramp-up (two per run
@@ -157,6 +220,14 @@ LOAD_TEST=~/src/uWebSockets/benchmarks/load_test \
   Autobahn container needs Docker, which GitHub's macOS runners lack),
   giving the Network.framework transport the same Autobahn net as
   epoll; the client direction stays on the Linux job.
+- **`.github/workflows/bench-windows-iocp.yml`**: manual
+  `workflow_dispatch`-only measurement workflow on `windows-latest`
+  (`x86_64-win64`). Builds release `wsecho.exe` (and optionally the
+  pre-slab-pool `6a1251e` and slab-pool `dcb5af8` revisions for direct
+  comparison), runs `tools/iocpbench.py` at 10,000 connections, and
+  uploads the raw JSON and host environment report as a workflow
+  artifact. Never triggered by pushes or pull requests and never asserts
+  performance thresholds.
 - **`.github/workflows/release.yml`** — version tag push: runs
   `tools/release_gate.py` to verify the main-push `ci.yml` run and check
   the tag against `version` in `lwpt.toml`, then publishes the GitHub
@@ -175,10 +246,10 @@ CA. Tests set client trust for the connection on Windows and macOS and
 exercise certificate rotation. They leave the system trust store alone.
 The macOS transport uses Network.framework and Windows uses SChannel.
 
-The test and Autobahn jobs use [setup-lwpt](https://github.com/frostney/setup-lwpt)
+The test, Autobahn, and manual Windows memory jobs use [setup-lwpt](https://github.com/frostney/setup-lwpt)
 to verify and install the release named by `LWPT_VERSION`. The action
 revision is pinned separately by commit. When updating it, change all
-four calls in `pr.yml` and `ci.yml` together. The workflows install FPC
+five calls in `pr.yml`, `ci.yml`, and `bench-windows-iocp.yml` together. The workflows install FPC
 first. On Windows the action selects the compiler and units for the
 CI job's `target` or the PR job's `fpc-win-target` from that installation.
 Each job still verifies the committed modules and lockfile with
