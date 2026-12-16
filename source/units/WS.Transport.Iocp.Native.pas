@@ -88,9 +88,11 @@ function WSIocpCreateListenSocket(APort: Word; const ABind: TWSBindAddress;
 // Dequeue up to IocpBatchSize completion entries using
 // GetQueuedCompletionStatusEx (falling back to GetQueuedCompletionStatus).
 // Sets APortBroken on a non-timeout error with no dequeued completion.
+// After such an error shutdown can still drain cancellations one by one.
 function WSIocpDequeueBatch(ACompletionPort: THandle; ATimeout: DWORD;
   out AEntries: TWSIocpEntryArray; out ASingleSucceeded: Boolean;
-  out AUsedBatchApi: Boolean; out APortBroken: Boolean): ULONG;
+  out AUsedBatchApi: Boolean; out APortBroken: Boolean;
+  AAllowBatch: Boolean = True): ULONG;
 
 // Post a completion packet with one retry on transient quota exhaustion.
 function WSIocpPostRetry(ACompletionPort: THandle; AKey: PtrUInt;
@@ -245,7 +247,8 @@ end;
 
 function WSIocpDequeueBatch(ACompletionPort: THandle; ATimeout: DWORD;
   out AEntries: TWSIocpEntryArray; out ASingleSucceeded: Boolean;
-  out AUsedBatchApi: Boolean; out APortBroken: Boolean): ULONG;
+  out AUsedBatchApi: Boolean; out APortBroken: Boolean;
+  AAllowBatch: Boolean): ULONG;
 var
   Bytes: DWORD;
   Key: PtrUInt;
@@ -255,7 +258,7 @@ begin
   Result := 0;
   ASingleSucceeded := True;
   APortBroken := False;
-  if Assigned(C_GetQueuedCompletionStatusEx) then
+  if AAllowBatch and Assigned(C_GetQueuedCompletionStatusEx) then
   begin
     AUsedBatchApi := True;
     if not C_GetQueuedCompletionStatusEx(ACompletionPort, @AEntries[0],

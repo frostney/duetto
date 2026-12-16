@@ -30,7 +30,7 @@ cli = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/cli/
 [build]
 wsecho    = { source = "source/apps/wsecho.pas",    output = "build/wsecho" }
 wsbench   = { source = "source/apps/wsbench.pas",   output = "build/wsbench" }
-wsinterop = { source = "source/apps/wsinterop.pas", output = "build/wsinterop" }
+wsinterop = { source = "source/apps/wsinterop.pas", output = "build/wsinterop", flags = ["-dDUETTO_TRANSPORT_TEST"] }
 wsprobe   = { source = "source/apps/wsprobe.pas",   output = "build/wsprobe" }
 wsautobahn = { source = "source/apps/wsautobahn.pas", output = "build/wsautobahn" }
 

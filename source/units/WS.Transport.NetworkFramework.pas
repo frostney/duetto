@@ -123,8 +123,6 @@ type
     FReloading: Boolean;
     FActive: LongInt;          // live nw connections (finalize pending)
     FPostsPending: LongInt;    // SubmitPost deliveries not yet completed
-    FNextId: NativeUInt;       // listener-queue confined
-    FStopping: LongInt;        // atomic 0/1
     FOpen: Boolean;            // accepts refused until the session wires up
     FShutdownDone: Boolean;
     FLive: array of TWSNwConn; // for Shutdown's cancel sweep
@@ -141,7 +139,7 @@ type
     procedure StartListener(APort: Word);
     procedure CancelListener;
     function FindLiveById(AConnId: NativeUInt): TWSNwConn;
-    procedure LiveTrack(AConn: TWSNwConn);
+    procedure StartAndTrack(AConn: TWSNwConn);
     procedure LiveUntrack(AConn: TWSNwConn);
     procedure ConnFinalized(AConn: TWSNwConn);
     procedure PostDone;
@@ -155,7 +153,7 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
-    function IsStopped: Boolean; override;
+    function PostTargetReady(AConnId: NativeUInt): Boolean; override;
     procedure Open; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
@@ -563,7 +561,7 @@ begin
   end;
   if AError <> nil then
     C.RemoteClosed
-  else if C.FSendBlocked and
+  else if (C.FSendBlocked or C.ObserveDrain) and
     ((C.FInFlightCount = 0) or
      ((C.FInFlightCount < NwSendSlots) and
       (C.FInFlightBytes < NwMaxInFlightBytes))) then
@@ -621,6 +619,7 @@ var
   Ep: Pointer;
   AddrCStr: PAnsiChar;
   AddrStr: string;
+  Id: NativeUInt;
 begin
   EnsureThreadInit;
   T := TWSNetworkFrameworkTransport(ABlock^.Ctx);
@@ -634,6 +633,12 @@ begin
   // FOpen seen True: the handler writes published before it (see Open)
   // are visible to everything this connection runs.
   ReadBarrier;
+  Id := T.AllocateId;
+  if Id = 0 then
+  begin
+    Nw_connection_cancel(ANwConn);
+    Exit;
+  end;
   Nw_retain(ANwConn);
   C := TWSNwConn.Create;
   C.FLiveIndex := -1;
@@ -655,8 +660,7 @@ begin
     C.PeerPort := Nw_endpoint_get_port(Ep);
     Nw_release(Ep);
   end;
-  Inc(T.FNextId);
-  C.Id := T.FNextId;
+  C.Id := Id;
   InterLockedIncrement(T.FActive);
   // Contained (see the trampolines' header): an accept the session
   // could not take is refused like one over the connection cap. Only
@@ -677,9 +681,11 @@ begin
     Exit;
   end;
   Nw_connection_set_queue(ANwConn, C.FQueue);
+  Nw_connection_set_state_changed_handler(ANwConn,
+    MakeBlock(C.FStateBlock, @ConnStateInvoke, C));
   // Publishing to the live table is what makes the connection reachable
   // from SubmitPost, so it happens LAST — after OnAccept has returned
-  // and after set_queue has landed. Both halves matter:
+  // and after set_queue has landed. The order matters:
   //   - OnAccept runs here, on the LISTENER queue. A post that found
   //     the connection while OnAccept was still running would dispatch
   //     onto FQueue and execute beside it, breaking the per-connection
@@ -687,16 +693,19 @@ begin
   //   - Before set_queue, FQueue is not yet the connection's execution
   //     context at all — dispatching there would serialize against
   //     nothing.
+  //   - A clock post can cancel immediately. Install the cancellation
+  //     handler first and keep the table locked through start. Without
+  //     the cancelled state, Shutdown cannot retire this connection.
   // Posts issued before this point are therefore silently dropped. The
   // SubmitPost contract permits that ("connection already gone"), and
   // no session-API caller can reach the window: user code first sees a
   // connection reference in OnOpen, which runs from OnData on this
   // connection's own queue, strictly after everything here.
   //
-  T.LiveTrack(C);
-  Nw_connection_set_state_changed_handler(ANwConn,
-    MakeBlock(C.FStateBlock, @ConnStateInvoke, C));
-  Nw_connection_start(ANwConn);
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  if Assigned(T.BeforePublish) then T.BeforePublish;
+  {$endif}
+  T.StartAndTrack(C);
 end;
 
 // ---------------------------------------------------------------------------
@@ -1088,6 +1097,19 @@ begin
   Dispatch_release(Sem);
 end;
 
+function TWSNetworkFrameworkTransport.PostTargetReady(AConnId: NativeUInt): Boolean;
+begin
+  FLiveLock.Acquire;
+  try
+    Result := FindLiveById(AConnId) <> nil;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    if not Result and Assigned(UnpublishedClock) then UnpublishedClock;
+    {$endif}
+  finally
+    FLiveLock.Release;
+  end;
+end;
+
 procedure TWSNetworkFrameworkTransport.SubmitPost(AConnId: NativeUInt;
   AData: Pointer);
 var
@@ -1167,7 +1189,7 @@ begin
     Result := nil;
 end;
 
-procedure TWSNetworkFrameworkTransport.LiveTrack(AConn: TWSNwConn);
+procedure TWSNetworkFrameworkTransport.StartAndTrack(AConn: TWSNwConn);
 begin
   FLiveLock.Acquire;
   try
@@ -1177,6 +1199,7 @@ begin
     AConn.FLiveIndex := FLiveCount;
     Inc(FLiveCount);
     FById.Put(AConn.Id, AConn);
+    Nw_connection_start(AConn.FNw);
   finally
     FLiveLock.Release;
   end;
@@ -1419,17 +1442,15 @@ begin
   // Check FStopping before FListenerFailed: fatal listener callbacks publish
   // FListenerFailed before FStopping, so observing FStopping guarantees
   // FListenerFailed is visible and never returns silently on a fatal stop.
-  if InterLockedExchangeAdd(FStopping, 0) <> 0 then
+  if RunAllowed then
   begin
-    if InterLockedExchangeAdd(FListenerFailed, 0) <> 0 then
-      raise EWSTransport.Create('Network.framework listener failed');
-    Exit;
+    if ATimeoutMs < 0 then
+      Dispatch_semaphore_wait(FStopSem, DISPATCH_TIME_FOREVER)
+    else
+      Dispatch_semaphore_wait(FStopSem,
+        Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
   end;
-  if ATimeoutMs < 0 then
-    Dispatch_semaphore_wait(FStopSem, DISPATCH_TIME_FOREVER)
-  else
-    Dispatch_semaphore_wait(FStopSem,
-      Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
+  CheckIdLimit;
   if InterLockedExchangeAdd(FListenerFailed, 0) <> 0 then
     raise EWSTransport.Create('Network.framework listener failed');
 end;
@@ -1438,11 +1459,6 @@ procedure TWSNetworkFrameworkTransport.Stop;
 begin
   InterLockedExchange(FStopping, 1);
   Dispatch_semaphore_signal(FStopSem);
-end;
-
-function TWSNetworkFrameworkTransport.IsStopped: Boolean;
-begin
-  Result := InterLockedExchangeAdd(FStopping, 0) <> 0;
 end;
 
 initialization

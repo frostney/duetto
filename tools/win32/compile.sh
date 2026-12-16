@@ -11,11 +11,13 @@ repo=${2:-/workspace}
 out=${3:-/out}
 prefix=/opt/fpc-cross/lib/fpc/3.2.2
 units=${prefix}/units/i386-win32
-mkdir -p "${out}/units"
+mkdir -p "${out}/units/${program}"
 cd "${repo}"
+flags=()
+if [ "${program}" = wsinterop ]; then flags+=(-dDUETTO_TRANSPORT_TEST); fi
 "${prefix}/ppcross386" -Twin32 -Mdelphi -Sh -O2 -dFPC_SOFT_FPUX80 -XPi686-w64-mingw32- -Xm \
   -Fu"${units}/rtl" -Fu"${units}/rtl-objpas" -Fu"${units}/rtl-generics" -Fu"${units}/rtl-extra" \
   -Fu"${units}/fcl-process" -Fu"${units}/paszlib" -Fu"${units}/hash" \
   -Fu/opt/fpc-source/packages/fcl-base/src -Fu/opt/fpc-source/packages/fcl-net/src \
-  @lwpt.cfg \
-  -FU"${out}/units" -FE"${out}" "source/apps/${program}.pas"
+  @lwpt.cfg "${flags[@]}" \
+  -FU"${out}/units/${program}" -FE"${out}" "source/apps/${program}.pas"

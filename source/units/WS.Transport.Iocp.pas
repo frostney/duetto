@@ -164,15 +164,15 @@ type
     // thread and leave the listener unarmed for good.
     FAcceptBackoffUntil: QWord;
     FOpen: Boolean;
-    FRunning: Boolean;
-    FStopping: Boolean;
     FPortBroken: Boolean;
     FShutdownDone: Boolean;
     FInWaitAndDispatch: Boolean;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    FDeferSendTail: Boolean;
+    {$endif}
     FHadPostWake: Boolean;
     FWakeRetryNeeded: LongInt;
     FWinSockStarted: Boolean;
-    FNextId: NativeUInt;
     FFamily: Integer;          // AF_INET or AF_INET6, from the bind literal
     FLive: array of TWSIocpConn;
     FLiveCount: Integer;
@@ -195,8 +195,10 @@ type
     procedure Untrack(AConn: TWSIocpConn);
     procedure RemoteClosed(AConn: TWSIocpConn);
     procedure HandleAcceptCompletion(ASucceeded: Boolean);
-    procedure HandleConnectionCompletion(AConn: TWSIocpConn;
-      AOverlapped: POverlapped; ABytes: DWORD; ASucceeded: Boolean);
+    procedure HandleReceiveCompletion(AConn: TWSIocpConn;
+      ABytes: DWORD; ASucceeded: Boolean);
+    procedure HandleSendCompletion(AConn: TWSIocpConn;
+      ABytes: DWORD; ASucceeded: Boolean);
     procedure HandleReceivedTls(AConn: TWSIocpConn; ABytes: DWORD);
     procedure HandleSendCompletionTls(AConn: TWSIocpConn);
     function PostSendReady(AConn: TWSIocpConn): Boolean;
@@ -206,7 +208,7 @@ type
     function DeadlineBoundedWait(ATimeout: DWORD): DWORD;
     procedure DispatchEntry(ACompletionKey: PtrUInt; AOverlapped: POverlapped;
       ABytes: DWORD; ASucceeded: Boolean);
-    function WaitAndDispatch(ATimeout: DWORD): ULONG;
+    function WaitAndDispatch(ATimeout: DWORD): Boolean;
     procedure DrainReadyCompletions;
     procedure DeliverPosts(AChain: PWSPostNode; ADropped: Boolean);
     procedure SweepPosts;
@@ -219,11 +221,14 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
-    function IsStopped: Boolean; override;
     procedure Open; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    property LiveForTest: Integer read FLiveCount;
+    property AcceptPendingForTest: Boolean read FAcceptPending;
+    {$endif}
   end;
 
 {$endif}
@@ -334,23 +339,29 @@ end;
 
 // Re-post the unsent tail of the current send buffer. True = the
 // overlapped operation is armed again (the completed op's pin carries
-// over); False = the connection died trying.
+// over). On failure the completion handler still owns the pin, the
+// buffer and the close notification.
 function TWSIocpConn.ResumeSend: Boolean;
 var
   Buffer: TWSIocpBuffer;
+  S: TSocket;
 begin
   Result := True;
   FillChar(FSendOverlapped, SizeOf(FSendOverlapped), 0);
   Buffer.Len := FSendPosted - FSendOffset;
   Buffer.Buf := PAnsiChar(FSendBuffer + FSendOffset);
-  if C_WSASend(FSocket, @Buffer, 1, nil, 0,
+  S := FSocket;
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  if FTransport.FailShortSend then
+  begin
+    FTransport.FailShortSend := False;
+    S := INVALID_SOCKET;
+  end;
+  {$endif}
+  if C_WSASend(S, @Buffer, 1, nil, 0,
       @FSendOverlapped, nil) = SOCKET_ERROR then
     if WSAGetLastError <> WinErrorIoPending then
-    begin
-      FDead := True;
-      CloseConnectionSocket;
       Result := False;
-    end;
 end;
 
 // Post FSendBuffer[0..AAccepted-1] as one overlapped WSASend. Caller
@@ -361,6 +372,13 @@ var
 begin
   FillChar(FSendOverlapped, SizeOf(FSendOverlapped), 0);
   Buffer.Len := DWORD(AAccepted);
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  // The OS really completes a short prefix. ResumeSend then takes
+  // the regular immediate WSASend failure path.
+  if FTransport.FailShortSend and (AAccepted > 1) then Buffer.Len := 1;
+  if FTransport.SplitDrainSend and ObserveDrain and (AAccepted > 1) then
+    Buffer.Len := 1;
+  {$endif}
   Buffer.Buf := PAnsiChar(FSendBuffer);
   FSendPosted := DWORD(AAccepted);
   FSendOffset := 0;
@@ -432,7 +450,7 @@ begin
   if FSendInFlight and (FSendPosted > FSendOffset) then
     Result := NativeInt(FSendPosted - FSendOffset);
   if FTls <> nil then
-    Inc(Result, FTls.PendingCiphertext);
+    Inc(Result, FTls.PendingOutput);
 end;
 
 procedure TWSIocpConn.PollInbound;
@@ -882,7 +900,7 @@ end;
 
 procedure TWSIocpTransport.ArmAccept;
 begin
-  if FStopping or FAcceptPending then Exit;
+  if IsStopped or FAcceptPending then Exit;
   if not WSIocpArmAccept(FListenSocket, FFamily, @FAcceptBuffer[0],
       @FAcceptOverlapped, FAcceptSocket) then
   begin
@@ -898,6 +916,7 @@ end;
 procedure TWSIocpTransport.HandleAcceptCompletion(ASucceeded: Boolean);
 var
   AcceptedSocket: TSocket;
+  Id: NativeUInt;
   Conn: TWSIocpConn;
   TlsFailed: Boolean;
   PeerAddr: string;
@@ -912,11 +931,17 @@ begin
   // re-enters Run would otherwise serve nothing while the kernel
   // backlog keeps completing handshakes nobody reads.
   try
-  if ASucceeded and (not FStopping) then
+  if ASucceeded and not IsStopped then
   begin
     if WSIocpFinishAccept(AcceptedSocket, FListenSocket,
         PeerAddr, PeerPort) then
     begin
+      Id := AllocateId;
+      if Id = 0 then
+      begin
+        WinSock2.closesocket(AcceptedSocket);
+        Exit;
+      end;
       Conn := TWSIocpConn.Create;
       Conn.FLiveIndex := -1;
       Conn.FTransport := Self;
@@ -926,17 +951,7 @@ begin
       if C_CreateIoCompletionPort(THandle(AcceptedSocket), FCompletionPort,
           PtrUInt(Pointer(Conn)), 0) <> 0 then
       begin
-        // NativeUInt is 32-bit on win32, so the 2^32-th accept would trap
-        // under {$Q+} and unwind the completion thread — killing the
-        // listener for good. Ids only need to be unique among LIVE
-        // connections, so a wrap is harmless; disable the overflow check
-        // for this one increment rather than widening Id through the whole
-        // transport seam (it flows through the base class and epoll's
-        // generation tag).
-        {$push}{$Q-}
-        Inc(FNextId);
-        {$pop}
-        Conn.Id := FNextId;
+        Conn.Id := Id;
         TlsFailed := False;
         if FTlsContext <> nil then
           try
@@ -988,104 +1003,112 @@ begin
   else if AcceptedSocket <> INVALID_SOCKET then
     WinSock2.closesocket(AcceptedSocket);
   finally
-    if not FStopping then ArmAccept;
+    if not IsStopped then ArmAccept;
   end;
 end;
 
-procedure TWSIocpTransport.HandleConnectionCompletion(AConn: TWSIocpConn;
-  AOverlapped: POverlapped; ABytes: DWORD; ASucceeded: Boolean);
+procedure TWSIocpTransport.HandleReceiveCompletion(AConn: TWSIocpConn;
+  ABytes: DWORD; ASucceeded: Boolean);
 begin
-  // A real I/O completion is the only thing that clears the carrier
-  // token: it is the round in which something outside this process
-  // could have changed, so a debt still unpaid after it deserves a
-  // fresh carrier. Clearing it in the carrier's own delivery instead
-  // would let a permanently stuck session re-post forever.
-  AConn.FSendReadyPosted := False;
-  if AOverlapped = @AConn.FReceiveOverlapped then
-  begin
-    // The completed WSARecv's pin is ours to release. In a finally: a
-    // raising OnData (or OnClosed, underneath RemoteClosed) must not
-    // strand it — TryFinalize would never fire and Shutdown's drain
-    // would spin forever.
-    try
-      if not AConn.FDead then
-      begin
-        if (not ASucceeded) or (ABytes = 0) then
-          // A connection draining a close is reaped silently here —
-          // RemoteClosed owns that distinction.
-          RemoteClosed(AConn)
-        // The one TLS fork on the receive path: a plaintext listener
-        // pays a single never-taken branch per completion.
-        else if AConn.FTls <> nil then
-          HandleReceivedTls(AConn, ABytes)
-        // Draining a close: the session has let go, so the bytes are
-        // dropped; the re-arm below stays so the EOF behind them reaps.
-        else if (not AConn.FClosing) and Assigned(OnData) then
-          OnData(AConn, AConn.FReceiveBuffer, ABytes);
-      end;
-    finally
-      Dec(AConn.FOutstanding);
-      if AConn.FDead then
-        AConn.TryFinalize
-      else if AConn.FTls <> nil then
-      begin
-        // Carrier bookkeeping FIRST: an arm that fails synchronously
-        // reaps the connection through RemoteClosed, and nothing may
-        // touch the object after that.
-        AConn.EnsureSendReadyCarrier;
-        AConn.ArmTlsReceive;
-      end
-      else
-        AConn.ArmReceive;
-    end;
-  end
-  else if AOverlapped = @AConn.FSendOverlapped then
-  begin
-    if ASucceeded and (not AConn.FDead) then
+  // The completed WSARecv's pin is ours to release. In a finally: a
+  // raising OnData (or OnClosed, underneath RemoteClosed) must not
+  // strand it — TryFinalize would never fire and Shutdown's drain
+  // would spin forever.
+  try
+    if not AConn.FDead then
     begin
-      AConn.FSentAny := True; // this peer has earned a graceful FIN
-      // A stream WSASend may complete short under memory pressure; the
-      // caller was told the full accepted count, so the tail must go
-      // out before anything else touches the send buffer.
-      Inc(AConn.FSendOffset, ABytes);
-      if AConn.FSendOffset < AConn.FSendPosted then
-      begin
-        if AConn.ResumeSend then Exit;
-        // resume failed: fall through to the dead path below
-      end;
+      if (not ASucceeded) or (ABytes = 0) then
+        // A connection draining a close is reaped silently here —
+        // RemoteClosed owns that distinction.
+        RemoteClosed(AConn)
+      // The one TLS fork on the receive path: a plaintext listener
+      // pays a single never-taken branch per completion.
+      else if AConn.FTls <> nil then
+        HandleReceivedTls(AConn, ABytes)
+      // Draining a close: the session has let go, so the bytes are
+      // dropped; the re-arm below stays so the EOF behind them reaps.
+      else if (not AConn.FClosing) and Assigned(OnData) then
+        OnData(AConn, AConn.FReceiveBuffer, ABytes);
     end;
-    AConn.FSendInFlight := False;
-    AConn.ReleaseSendBuffer;
-    // Only from here is the completed WSASend's pin ours to release —
-    // the ResumeSend path above exits with it deliberately carried over
-    // to the re-armed operation, so the guarded region starts below it.
-    // Everything from here on can reach user code, and a raising
-    // handler must not strand the pin: TryFinalize would never fire and
-    // Shutdown's drain would spin forever.
-    try
-      if not AConn.FDead then
+  finally
+    Dec(AConn.FOutstanding);
+    if AConn.FDead then
+      AConn.TryFinalize
+    else if AConn.FTls <> nil then
+    begin
+      // Carrier bookkeeping FIRST: an arm that fails synchronously
+      // reaps the connection through RemoteClosed, and nothing may
+      // touch the object after that.
+      AConn.EnsureSendReadyCarrier;
+      AConn.ArmTlsReceive;
+    end
+    else
+      AConn.ArmReceive;
+  end;
+end;
+
+procedure TWSIocpTransport.HandleSendCompletion(AConn: TWSIocpConn;
+  ABytes: DWORD; ASucceeded: Boolean);
+begin
+  if ASucceeded and (not AConn.FDead) then
+  begin
+    AConn.FSentAny := True; // this peer has earned a graceful FIN
+    // A stream WSASend may complete short under memory pressure; the
+    // caller was told the full accepted count, so the tail must go
+    // out before anything else touches the send buffer.
+    Inc(AConn.FSendOffset, ABytes);
+    if AConn.FSendOffset < AConn.FSendPosted then
+    begin
+      if AConn.ResumeSend then
       begin
-        if not ASucceeded then
-          RemoteClosed(AConn)
-        // The one TLS fork on the send path: a plaintext listener pays
-        // a single never-taken branch per completion.
-        else if AConn.FTls <> nil then
-          HandleSendCompletionTls(AConn)
-        else if AConn.FCloseRequested then
-          // The deferred close's final bytes just went out; FIN, don't
-          // reset (see BeginGracefulClose). The armed receive drains to
-          // the peer's EOF, whose completion tears the connection down;
-          // the drain deadline SubmitClose started keeps running.
-          AConn.BeginGracefulClose
-        else if Assigned(OnSendReady) then
+        {$ifdef DUETTO_TRANSPORT_TEST}
+        if SplitDrainSend and AConn.ObserveDrain then
+        begin
+          SplitDrainSend := False;
+          FDeferSendTail := True;
+        end;
+        {$endif}
+        // This prefix can cross the low-water mark even if the tail
+        // stalls. Its new operation owns the pin and the send buffer.
+        if AConn.ObserveDrain and not AConn.FClosing and
+          not AConn.FCloseRequested and Assigned(OnSendReady) then
           OnSendReady(AConn);
-      end
-      else if AConn.FCloseRequested then
-        AConn.HardClose;
-    finally
-      Dec(AConn.FOutstanding);
-      if AConn.FDead then AConn.TryFinalize;
+        Exit;
+      end;
+      ASucceeded := False; // same ownership as a failed completion
     end;
+  end;
+  AConn.FSendInFlight := False;
+  AConn.ReleaseSendBuffer;
+  // Only from here is the completed WSASend's pin ours to release —
+  // the ResumeSend path above exits with it deliberately carried over
+  // to the re-armed operation, so the guarded region starts below it.
+  // Everything from here on can reach user code, and a raising
+  // handler must not strand the pin: TryFinalize would never fire and
+  // Shutdown's drain would spin forever.
+  try
+    if not AConn.FDead then
+    begin
+      if not ASucceeded then
+        RemoteClosed(AConn)
+      // The one TLS fork on the send path: a plaintext listener pays
+      // a single never-taken branch per completion.
+      else if AConn.FTls <> nil then
+        HandleSendCompletionTls(AConn)
+      else if AConn.FCloseRequested then
+        // The deferred close's final bytes just went out; FIN, don't
+        // reset (see BeginGracefulClose). The armed receive drains to
+        // the peer's EOF, whose completion tears the connection down;
+        // the drain deadline SubmitClose started keeps running.
+        AConn.BeginGracefulClose
+      else if Assigned(OnSendReady) then
+        OnSendReady(AConn);
+    end
+    else if AConn.FCloseRequested then
+      AConn.HardClose;
+  finally
+    Dec(AConn.FOutstanding);
+    if AConn.FDead then AConn.TryFinalize;
   end;
 end;
 
@@ -1178,7 +1201,8 @@ begin
   // and a completion that skipped the callback there would strand the
   // connection with nothing left to restart it (the epoll reactor hit
   // exactly this, as a wedged 512 KiB echo).
-  if AConn.FSendReadyOwed or (not AConn.FTls.NeedsWritable) then
+  if AConn.FSendReadyOwed or AConn.ObserveDrain or
+     (not AConn.FTls.NeedsWritable) then
   begin
     // Pay the debt before the callback, so a send inside it that goes
     // short can record a fresh one.
@@ -1200,10 +1224,8 @@ end;
 // Put the OnSendReady carrier in the port (see EnsureSendReadyCarrier).
 // The Id rides the overlapped slot rather than a pointer to the
 // connection: the packet can outlive the object it names, and the
-// dispatch resolves it by lookup instead of dereference. Ids are unique
-// among live connections (the counter only wraps after 2^32 accepts, by
-// which point any colliding original is long gone), so the lookup cannot
-// land on a different live connection.
+// dispatch resolves it by lookup instead of dereference. The listener
+// never reuses an ID, including after the connection has closed.
 function TWSIocpTransport.PostSendReady(AConn: TWSIocpConn): Boolean;
 begin
   Result := WSIocpPostRetry(FCompletionPort, SendReadyCompletionKey,
@@ -1336,37 +1358,54 @@ begin
   end;
   // Stop's wake is a WakeCompletionKey with a nil overlapped and is
   // consumed right here, together with a timeout's empty return —
-  // there is nothing to dispatch either way, and Run re-tests FRunning.
+  // there is nothing to dispatch either way, and Run re-tests IsStopped.
   if AOverlapped = nil then Exit;
-  if (ACompletionKey = ListenerCompletionKey) and
-      (AOverlapped = @FAcceptOverlapped) then
+  if ACompletionKey = ListenerCompletionKey then
   begin
-    HandleAcceptCompletion(ASucceeded);
+    if AOverlapped = @FAcceptOverlapped then
+      HandleAcceptCompletion(ASucceeded);
     Exit;
   end;
-  if ACompletionKey = ListenerCompletionKey then Exit;
   Conn := TWSIocpConn(Pointer(ACompletionKey));
-  HandleConnectionCompletion(Conn, AOverlapped, ABytes, ASucceeded);
+  // A real I/O completion is the only thing that clears the carrier
+  // token: it is the round in which something outside this process
+  // could have changed, so a debt still unpaid after it deserves a
+  // fresh carrier. Clearing it in the carrier's own delivery instead
+  // would let a permanently stuck session re-post forever.
+  Conn.FSendReadyPosted := False;
+  if AOverlapped = @Conn.FReceiveOverlapped then
+    HandleReceiveCompletion(Conn, ABytes, ASucceeded)
+  else if AOverlapped = @Conn.FSendOverlapped then
+    HandleSendCompletion(Conn, ABytes, ASucceeded);
 end;
 
-function TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD): ULONG;
+function TWSIocpTransport.WaitAndDispatch(ATimeout: DWORD): Boolean;
 var
   Entries: TWSIocpEntryArray;
+  PortHandle: THandle;
   Removed: ULONG;
   I: Integer;
   CompletionKey: PtrUInt;
   Overlapped: POverlapped;
   SingleSucceeded, UsedBatch, Broken, Succeeded: Boolean;
 begin
-  Removed := WSIocpDequeueBatch(FCompletionPort, ATimeout, Entries,
-    SingleSucceeded, UsedBatch, Broken);
+  PortHandle := FCompletionPort;
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  if FailWaitNumber > 0 then
+  begin
+    Dec(FailWaitNumber);
+    if FailWaitNumber = 0 then PortHandle := 0;
+  end;
+  {$endif}
+  Removed := WSIocpDequeueBatch(PortHandle, ATimeout, Entries,
+    SingleSucceeded, UsedBatch, Broken, not FPortBroken);
   if Broken then
   begin
-    FRunning := False;
     FPortBroken := True;
-    Exit(0);
+    InterLockedExchange(FStopping, 1);
+    Exit(False);
   end;
-  Result := Removed;
+  Result := True;
   FInWaitAndDispatch := True;
   try
     for I := 0 to Integer(Removed) - 1 do
@@ -1392,7 +1431,16 @@ end;
 // without delivering posts, this cannot reorder posts.
 procedure TWSIocpTransport.DrainReadyCompletions;
 begin
-  if FInWaitAndDispatch or (not FRunning) then Exit;
+  if FInWaitAndDispatch or IsStopped then Exit;
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  // Leave the real rearmed tail in the port until the next wait. This
+  // models a stalled remainder even on a fast loopback connection.
+  if FDeferSendTail then
+  begin
+    FDeferSendTail := False;
+    Exit;
+  end;
+  {$endif}
   WaitAndDispatch(0);
 end;
 
@@ -1410,7 +1458,7 @@ begin
     while Node <> nil do
     begin
       Conn := nil;
-      if not ADropped then
+      if not ADropped and not FPortBroken then
       begin
         Conn := TWSIocpConn(FById.Find(Node^.ConnId));
         if (Conn <> nil) and (Conn.FDead or Conn.FClosing) then Conn := nil;
@@ -1489,7 +1537,7 @@ begin
   FHadPostWake := False;
   if not FPosts.HasPending then Exit;
   DrainReadyCompletions;
-  DeliverPosts(FPosts.Drain, False);
+  DeliverPosts(FPosts.Drain, FPortBroken);
 end;
 
 // A parked GetQueuedCompletionStatus cannot notice a deadline pass.
@@ -1508,7 +1556,7 @@ end;
 // its tick has passed; ArmAccept itself decides whether it can.
 procedure TWSIocpTransport.MaybeRearmAccept;
 begin
-  if (FAcceptBackoffUntil = 0) or FStopping or FAcceptPending then Exit;
+  if (FAcceptBackoffUntil = 0) or IsStopped or FAcceptPending then Exit;
   if WSMonotonicMs < FAcceptBackoffUntil then Exit;
   ArmAccept;
 end;
@@ -1517,34 +1565,28 @@ procedure TWSIocpTransport.Run(ATimeoutMs: Integer);
 var
   Timeout: DWORD;
 begin
-  if FPortBroken then
-    raise EWSTransport.Create('IOCP completion port failed');
-  if FStopping then Exit;
-  FRunning := True;
   if ATimeoutMs < 0 then Timeout := InfiniteWait else Timeout := DWORD(ATimeoutMs);
-  repeat
+  while RunAllowed do
+  begin
     WaitAndDispatch(DeadlineBoundedWait(Timeout));
-    if FPortBroken then
-    begin
-      FStopping := True;
-      raise EWSTransport.Create('IOCP completion port failed');
-    end;
+    if FPortBroken then Break;
     MaybeRearmAccept;
     SweepPosts;
+    if FPortBroken then Break;
     MaybeSweepDeadlines;
-  until (not FRunning) or (ATimeoutMs >= 0);
+    if ATimeoutMs >= 0 then Break;
+  end;
+  // This includes failure in the non-blocking pre-post drain and
+  // PollInbound. The current dispatch has released all of its pins.
+  if FPortBroken then
+    raise EWSTransport.Create('IOCP completion port failed');
+  if IsStopped then CheckIdLimit;
 end;
 
 procedure TWSIocpTransport.Stop;
 begin
-  FStopping := True;
-  FRunning := False;
+  InterLockedExchange(FStopping, 1);
   WSIocpPostRetry(FCompletionPort, WakeCompletionKey, nil);
-end;
-
-function TWSIocpTransport.IsStopped: Boolean;
-begin
-  Result := FStopping;
 end;
 
 procedure TWSIocpTransport.ReloadTls(const APkcs12Path, APassphrase: string);
@@ -1558,11 +1600,11 @@ procedure TWSIocpTransport.Shutdown;
 var
   Conn: TWSIocpConn;
   I: Integer;
+  SingleWait: Boolean;
 begin
   if FShutdownDone then Exit;
   FShutdownDone := True;
-  FStopping := True;
-  FRunning := False;
+  InterLockedExchange(FStopping, 1);
 
   // Stop the post queue first: pending posts are delivered once as
   // dropped (AConn = nil) so the session reclaims their envelopes, and
@@ -1599,8 +1641,15 @@ begin
     if (I < FLiveCount) and (FLive[I] = Conn) then Inc(I);
   end;
 
-  while (not FPortBroken) and (FAcceptPending or (FLiveCount > 0)) do
-    WaitAndDispatch(InfiniteWait);
+  // A failed dequeue ends Run, but doesn't cancel or unpin the reads,
+  // writes and accept above. Drain their completions on the owned port
+  // with the single-entry API after a failure. If even that wait fails,
+  // never spin or recycle a slab that may still belong to the OS.
+  while FAcceptPending or (FLiveCount > 0) do
+  begin
+    SingleWait := FPortBroken;
+    if not WaitAndDispatch(InfiniteWait) and SingleWait then Break;
+  end;
   // The port handle is deliberately NOT closed here. SubmitPost reads
   // FCompletionPort without synchronization, and closing it in a
   // quiesce that any thread may call would put a straggler
