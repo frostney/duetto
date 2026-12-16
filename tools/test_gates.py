@@ -96,20 +96,22 @@ class Reports(unittest.TestCase):
                 self.judge(direction, valid, success=direction != "client")
 
     def test_split(self):
-        valid = fixture("server")
         subgroups = ("base", "12.1", "12.2", "12.3", "12.4", "12.5",
                      "13.1", "13.2", "13.3", "13.4", "13.5", "13.6", "13.7")
-        parts = []
-        for group in subgroups:
-            parts.append({name: {case: value for case, value in cases.items()
-                                 if (".".join(case.split(".")[:2])
-                                     if case.startswith(("12.", "13."))
-                                     else "base") == group}
-                          for name, cases in valid.items()})
-        self.assertEqual([len(p["duetto"]) for p in parts], [301] + [18] * 12)
-        self.judge("server", *parts, success=True)
-        self.judge("server", *parts[:-1])
-        self.judge("server", *parts, parts[0])
+        for direction in ("server", "client"):
+            with self.subTest(direction=direction):
+                valid = fixture(direction)
+                parts = []
+                for group in subgroups:
+                    parts.append({name: {case: value for case, value in cases.items()
+                                         if (".".join(case.split(".")[:2])
+                                             if case.startswith(("12.", "13."))
+                                             else "base") == group}
+                                  for name, cases in valid.items()})
+                self.assertEqual([len(p["duetto"]) for p in parts], [301] + [18] * 12)
+                self.judge(direction, *parts, success=True)
+                self.judge(direction, *parts[:-1])
+                self.judge(direction, *parts, parts[0])
 
     def test_runner_split_and_optional_telemetry(self):
         repo = Path(__file__).resolve().parent.parent
@@ -218,6 +220,169 @@ class Reports(unittest.TestCase):
             self.assertEqual(len(full_calls), 1)
             self.assertEqual(full_calls[0]["cases"], ["*"])
             self.assertEqual(full_calls[0]["exclude"], [])
+
+    def test_runner_client_split_and_failure_diagnostics(self):
+        repo = Path(__file__).resolve().parent.parent
+        valid = fixture("client")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("tools/autobahn.sh", "tools/autobahn-check.py",
+                        "tests/autobahn/fuzzingserver.json"):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo / rel, dst)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            bins = root / "bin"
+            bins.mkdir()
+            fixture_path = root / "fixture.json"
+            fixture_path.write_text(json.dumps(valid))
+            active_vol = root / "active-vol.txt"
+            docker_log = root / "docker-events.jsonl"
+            driver_log = root / "driver-calls.jsonl"
+
+            wsautobahn = build_dir / "wsautobahn"
+            wsautobahn.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"fixture = json.loads(Path({str(fixture_path)!r}).read_text())\n"
+                f"vol = Path(Path({str(active_vol)!r}).read_text().strip())\n"
+                f"dlog = Path({str(driver_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "agent = next(a.split('=', 1)[1] for a in args if a.startswith('--agent='))\n"
+                "deflate = '--deflate' in args\n"
+                "with dlog.open('a') as h:\n"
+                "    h.write(json.dumps({'agent': agent, 'deflate': deflate}) + '\\n')\n"
+                "if os.environ.get('STUB_FAIL_AGENT') == agent:\n"
+                "    sys.exit(7)\n"
+                "spec = json.loads((vol / 'spec.json').read_text())\n"
+                "cases_sel = spec.get('cases', ['*'])\n"
+                "excl = spec.get('exclude-cases', [])\n"
+                "kept = {}\n"
+                "for cid, val in fixture[agent].items():\n"
+                "    if cases_sel == ['*']:\n"
+                "        if any(cid.startswith(e[:-1]) for e in excl if e.endswith('*')):\n"
+                "            continue\n"
+                "        kept[cid] = val\n"
+                "    elif any(cid.startswith(c[:-1]) for c in cases_sel if c.endswith('*')):\n"
+                "        kept[cid] = val\n"
+                "client_dir = vol / 'client'\n"
+                "client_dir.mkdir(parents=True, exist_ok=True)\n"
+                "idx = client_dir / 'index.json'\n"
+                "data = json.loads(idx.read_text()) if idx.exists() else {}\n"
+                "data[agent] = kept\n"
+                "idx.write_text(json.dumps(data))\n")
+            wsautobahn.chmod(0o755)
+
+            docker_stub = bins / "docker"
+            docker_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"active = Path({str(active_vol)!r})\n"
+                f"log = Path({str(docker_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "cmd = args[0] if args else ''\n"
+                "if cmd == 'run':\n"
+                "    name = args[args.index('--name') + 1]\n"
+                "    vol = args[args.index('-v') + 1].split(':')[0]\n"
+                "    active.write_text(vol)\n"
+                "    spec = json.loads((Path(vol) / 'spec.json').read_text())\n"
+                "    with log.open('a') as h:\n"
+                "        h.write(json.dumps({'cmd': 'run', 'name': name, 'cases': spec.get('cases'),\n"
+                "                            'exclude': spec.get('exclude-cases')}) + '\\n')\n"
+                "elif cmd == 'inspect':\n"
+                "    print('ExitCode=137 OOMKilled=true Error= FinishedAt=now')\n"
+                "    with log.open('a') as h:\n"
+                "        h.write(json.dumps({'cmd': 'inspect', 'name': args[1]}) + '\\n')\n"
+                "elif cmd == 'logs':\n"
+                "    print('stub container failure log')\n"
+                "    with log.open('a') as h:\n"
+                "        h.write(json.dumps({'cmd': 'logs', 'name': args[-1]}) + '\\n')\n"
+                "elif cmd in ('stop', 'rm'):\n"
+                "    with log.open('a') as h:\n"
+                "        h.write(json.dumps({'cmd': cmd, 'name': args[-1]}) + '\\n')\n")
+            docker_stub.chmod(0o755)
+
+            nc_stub = bins / "nc"
+            nc_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "[ \"${STUB_NC_FAIL:-0}\" = 1 ] && exit 1\n"
+                "exit 0\n")
+            nc_stub.chmod(0o755)
+
+            sleep_stub = bins / "sleep"
+            sleep_stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+            sleep_stub.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bins}:{env['PATH']}"
+            env.pop("AUTOBAHN_SPLIT", None)
+
+            # Default split run: 13 disjoint subgroup containers, both agents per container.
+            res = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "client"],
+                                 cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            events = [json.loads(line) for line in docker_log.read_text().splitlines()]
+            runs = [e for e in events if e["cmd"] == "run"]
+            stops = [e for e in events if e["cmd"] == "stop"]
+            rms = [e for e in events if e["cmd"] == "rm"]
+            drivers = [json.loads(line) for line in driver_log.read_text().splitlines()]
+            self.assertEqual(len(runs), 13)
+            self.assertEqual(len(stops), 13)
+            self.assertEqual(len(rms), 13)
+            self.assertEqual(runs[0]["exclude"], ["12.*", "13.*"])
+            self.assertEqual([c["cases"] for c in runs[1:]],
+                             [[f"{g}.*"] for g in ("12.1", "12.2", "12.3", "12.4", "12.5",
+                                                   "13.1", "13.2", "13.3", "13.4", "13.5", "13.6", "13.7")])
+            self.assertTrue(all("." not in c["name"] for c in runs))
+            self.assertEqual(drivers,
+                             [{"agent": "duetto", "deflate": False},
+                              {"agent": "duetto-deflate", "deflate": True}] * 13)
+
+            # Explicit AUTOBAHN_SPLIT=0 runs one full container for both agents.
+            docker_log.unlink()
+            driver_log.unlink()
+            res_full = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "client"],
+                                      cwd=root, env=dict(env, AUTOBAHN_SPLIT="0"),
+                                      capture_output=True, text=True)
+            self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
+            full_runs = [e for e in (json.loads(line) for line in docker_log.read_text().splitlines())
+                         if e["cmd"] == "run"]
+            full_drivers = [json.loads(line) for line in driver_log.read_text().splitlines()]
+            self.assertEqual(len(full_runs), 1)
+            self.assertEqual(full_runs[0]["cases"], ["*"])
+            self.assertEqual(full_runs[0]["exclude"], [])
+            self.assertEqual(full_drivers,
+                             [{"agent": "duetto", "deflate": False},
+                              {"agent": "duetto-deflate", "deflate": True}])
+
+            # Driver failure prints container diagnostics and removes the container.
+            docker_log.unlink()
+            driver_log.unlink()
+            res_fail = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "client"],
+                                      cwd=root, env=dict(env, STUB_FAIL_AGENT="duetto-deflate"),
+                                      capture_output=True, text=True)
+            self.assertEqual(res_fail.returncode, 7)
+            self.assertIn("OOMKilled=true", res_fail.stderr)
+            self.assertIn("stub container failure log", res_fail.stderr)
+            fail_events = [json.loads(line) for line in docker_log.read_text().splitlines()]
+            self.assertEqual([e["cmd"] for e in fail_events], ["run", "inspect", "logs", "rm"])
+
+            # Startup readiness failure skips drivers, prints diagnostics, and removes container.
+            docker_log.unlink()
+            driver_log.unlink()
+            res_wait = subprocess.run(["bash", str(root / "tools/autobahn.sh"), "client"],
+                                      cwd=root, env=dict(env, STUB_NC_FAIL="1"),
+                                      capture_output=True, text=True)
+            self.assertEqual(res_wait.returncode, 1)
+            self.assertFalse(driver_log.exists())
+            self.assertIn("nothing listening on port 9001", res_wait.stderr)
+            self.assertIn("OOMKilled=true", res_wait.stderr)
+            self.assertIn("stub container failure log", res_wait.stderr)
+            wait_events = [json.loads(line) for line in docker_log.read_text().splitlines()]
+            self.assertEqual([e["cmd"] for e in wait_events], ["run", "inspect", "logs", "rm"])
 
 
 class Release(unittest.TestCase):

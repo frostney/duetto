@@ -62,9 +62,11 @@ run_client_part() {
     -v "$dir:/reports" \
     -p 9001:9001 "$IMAGE" \
     wstest -m fuzzingserver -s /reports/spec.json >/dev/null
-  wait_for_port 9001
+  wait_for_port 9001 || rc=$?
 
-  "$ROOT/build/wsautobahn" --agent=duetto || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    "$ROOT/build/wsautobahn" --agent=duetto || rc=$?
+  fi
   if [ "$rc" -eq 0 ]; then
     "$ROOT/build/wsautobahn" --agent=duetto-deflate --deflate || rc=$?
   fi
