@@ -25,6 +25,34 @@ type
   EWSClientConnect = class(Exception);
   TWSPlatformSocket = Tsocket;
 
+  // All times are monotonic milliseconds. Zero is a valid launch time.
+  TWSConnectSchedule = record
+  private
+    FDeadline, FNext, FEarliest: QWord;
+  public
+    procedure Init(ADeadline: QWord);
+    function Expired(ANow: QWord): Boolean;
+    function WaitMs(ANow: QWord; ACanStart: Boolean): Integer;
+    procedure Launched(ANow: QWord; ARemaining: Integer);
+    procedure Failed;
+  end;
+
+  PWSConnectAddress = PSockAddr;
+  TWSConnectAttempt = (wcaFailed, wcaPending, wcaConnected);
+
+  // The address source and timer are independent of how one socket is
+  // opened. A pending or connected attempt transfers the socket to the
+  // racer. A failed attempt retains no socket and supplies the error.
+  TWSConnectRace = class
+  protected
+    function StartAttempt(AIndex, AFamily: Integer; AAddress: PWSConnectAddress;
+      ALength: Integer; out ASock: TWSPlatformSocket;
+      out AErr: string): TWSConnectAttempt; virtual;
+  public
+    function ConnectEndpoints(const AHosts: array of string;
+      const APorts: array of Word; ATimeoutMs: Integer): TWSPlatformSocket;
+  end;
+
 const
   {$ifdef WINDOWS}
   WSSocketInvalid = INVALID_SOCKET;
@@ -326,24 +354,21 @@ begin
     AFailed := AFailed + '; ' + AErr;
 end;
 
-// Start one non-blocking connect. Returns:
-//   1 = connected immediately (ASock is connected and ready)
-//   0 = pending in background (ASock added to active race set)
-//  -1 = failed immediately (ASock = WSSocketInvalid, AErr set)
-function StartAttempt(AAddr: PWSAddrInfo; out ASock: TWSPlatformSocket;
-  out AErr: string): Integer;
+function TWSConnectRace.StartAttempt(AIndex, AFamily: Integer;
+  AAddress: PWSConnectAddress; ALength: Integer; out ASock: TWSPlatformSocket;
+  out AErr: string): TWSConnectAttempt;
 var
   Code: Integer;
   Pending: Boolean;
 begin
-  Result := -1;
+  Result := wcaFailed;
   ASock := WSSocketInvalid;
   AErr := '';
   {$ifdef UNIX}
-  ASock := fpSocket(AAddr^.ai_family, SOCK_STREAM, 0);
+  ASock := fpSocket(AFamily, SOCK_STREAM, 0);
   if ASock < 0 then
   {$else}
-  ASock := WinSock2.socket(AAddr^.ai_family, SOCK_STREAM, IPPROTO_TCP);
+  ASock := WinSock2.socket(AFamily, SOCK_STREAM, IPPROTO_TCP);
   if ASock = WSSocketInvalid then
   {$endif}
   begin
@@ -359,12 +384,11 @@ begin
     Exit;
   end;
   {$ifdef UNIX}
-  Pending := fpConnect(ASock, AAddr^.ai_addr, Integer(AAddr^.ai_addrlen)) <> 0;
+  Pending := fpConnect(ASock, AAddress, ALength) <> 0;
   if Pending then Code := fpGetErrno else Code := 0;
   if Pending and (Code <> ESysEINPROGRESS) and (Code <> ESysEINTR) then
   {$else}
-  Pending := WinSock2.connect(ASock, AAddr^.ai_addr,
-    Integer(AAddr^.ai_addrlen)) = SOCKET_ERROR;
+  Pending := WinSock2.connect(ASock, AAddress, ALength) = SOCKET_ERROR;
   if Pending then Code := WSAGetLastError else Code := 0;
   if Pending and (Code <> WSAEWOULDBLOCK) then
   {$endif}
@@ -374,7 +398,7 @@ begin
     AErr := Format('%s (%d)', [SysErrorMessage(Code), Code]);
     Exit;
   end;
-  if Pending then Result := 0 else Result := 1;
+  if Pending then Result := wcaPending else Result := wcaConnected;
 end;
 
 // Wait for any active connect slot to become writable/failed. Returns
@@ -455,76 +479,67 @@ begin
   {$endif}
 end;
 
-// Single-clock-read wait calculation so the wait cannot overshoot ADeadline
-// by the gap between two monotonic clock reads.
-function ComputeRaceWaitMs(ADeadline, ANextStartAt: QWord;
-  AHasMore: Boolean): Integer;
-var
-  Now, Left, UntilNext: Int64;
-  Rem: Integer;
+procedure TWSConnectSchedule.Init(ADeadline: QWord);
 begin
-  Now := Int64(WSMonotonicMs);
-  if ADeadline = WSNoDeadline then
-    Rem := -1
-  else
+  FDeadline := ADeadline;
+  FNext := 0;
+  FEarliest := 0;
+end;
+
+function TWSConnectSchedule.Expired(ANow: QWord): Boolean;
+begin
+  Result := (FDeadline <> WSNoDeadline) and (ANow >= FDeadline);
+end;
+
+// Wait for the first of the deadline and the next launch. When all
+// slots are occupied, only a completion or the deadline can unblock us.
+function TWSConnectSchedule.WaitMs(ANow: QWord; ACanStart: Boolean): Integer;
+var
+  Target: QWord;
+begin
+  Target := FDeadline;
+  if ACanStart and ((Target = WSNoDeadline) or (FNext < Target)) then
+    Target := FNext
+  else if Target = WSNoDeadline then
+    Exit(-1);
+  if Target <= ANow then Exit(0);
+  if Target - ANow > QWord(High(Integer)) then Exit(High(Integer));
+  Result := Integer(Target - ANow);
+end;
+
+// Record every launch, including socket setup and immediate failures.
+// A short budget can shorten the normal stagger but never the RFC floor.
+procedure TWSConnectSchedule.Launched(ANow: QWord; ARemaining: Integer);
+var
+  Delay: QWord;
+begin
+  Delay := HappyEyeballsDelayMs;
+  if (FDeadline <> WSNoDeadline) and (FDeadline > ANow) then
   begin
-    Left := Int64(ADeadline) - Now;
-    if Left <= 0 then Rem := 0
-    else if Left > High(Integer) then Rem := High(Integer)
-    else Rem := Integer(Left);
+    Delay := (FDeadline - ANow) div (QWord(ARemaining) + 1);
+    if Delay > HappyEyeballsDelayMs then Delay := HappyEyeballsDelayMs;
+    if Delay < HappyEyeballsMinDelayMs then Delay := HappyEyeballsMinDelayMs;
   end;
-  if not AHasMore then Exit(Rem);
-  if ANextStartAt = 0 then Exit(0);
-  UntilNext := Int64(ANextStartAt) - Now;
-  if UntilNext < 0 then UntilNext := 0;
-  if UntilNext > High(Integer) then UntilNext := High(Integer);
-  if (Rem < 0) or (UntilNext < Rem) then
-    Result := Integer(UntilNext)
-  else
-    Result := Rem;
+  FEarliest := ANow + HappyEyeballsMinDelayMs;
+  FNext := ANow + Delay;
 end;
 
-// Default 250 ms RFC 8305 stagger, shortened to an equal-share slice when
-// the remaining ConnectTimeoutMs budget would otherwise prevent untried
-// fallback addresses from launching before the deadline.
-function StaggerForBudget(ANow, ADeadline: QWord;
-  ARemainingAddrs: Integer): QWord;
-var
-  Left, Share: Int64;
+procedure TWSConnectSchedule.Failed;
 begin
-  Result := HappyEyeballsDelayMs;
-  if (ADeadline = WSNoDeadline) or (ARemainingAddrs <= 0) then Exit;
-  Left := Int64(ADeadline) - Int64(ANow);
-  if Left <= 0 then Exit(0);
-  Share := Left div Int64(ARemainingAddrs + 1);
-  if Share < HappyEyeballsDelayMs then
-  begin
-    if Share < 1 then Share := 1;
-    Result := QWord(Share);
-  end;
+  FNext := FEarliest;
 end;
 
-// Advance NextStartAt after a failed attempt while still respecting the
-// RFC 8305 §5 minimum launch spacing (10 ms) from the last launch.
-function MinNextLaunch(ALastLaunchAt, ACurrentNext: QWord): QWord;
-var
-  MinAt: QWord;
-begin
-  if ALastLaunchAt = 0 then Exit(0);
-  MinAt := ALastLaunchAt + HappyEyeballsMinDelayMs;
-  if (ACurrentNext = 0) or (MinAt < ACurrentNext) then
-    Result := MinAt
-  else
-    Result := ACurrentNext;
-end;
-
-function RaceAddresses(const AAddrs: TWSAddrArray; ADeadline: QWord;
+function RaceAddresses(ARace: TWSConnectRace; const AAddrs: TWSAddrArray;
+  ADeadline: QWord;
   out AFailed: string): TWSPlatformSocket;
 var
   Slots: array[0..MaxRaceSlots - 1] of TRaceSlot;
   Ready: array[0..MaxRaceSlots - 1] of Boolean;
-  Active, NextIdx, St, WaitMs, I, Code, WaitErr: Integer;
-  Now, LastLaunchAt, NextStartAt: QWord;
+  Active, NextIdx, WaitMs, I, Code, WaitErr: Integer;
+  Schedule: TWSConnectSchedule;
+  Addr: PWSAddrInfo;
+  Now: QWord;
+  Attempt: TWSConnectAttempt;
   Sock: TWSPlatformSocket;
   Err: string;
   CanStart: Boolean;
@@ -533,59 +548,53 @@ begin
   AFailed := '';
   Active := 0;
   NextIdx := 0;
-  LastLaunchAt := 0;
-  NextStartAt := 0;
+  Schedule.Init(ADeadline);
   try
     while (NextIdx < Length(AAddrs)) or (Active > 0) do
     begin
-      if (ADeadline <> WSNoDeadline) and (RemainingMs(ADeadline) = 0) then
+      Now := WSMonotonicMs;
+      if Schedule.Expired(Now) then
       begin
         AppendErr(AFailed, 'timed out');
         Break;
       end;
 
-      // Launch the first attempt immediately, and subsequent attempts once
-      // NextStartAt has elapsed (250 ms stagger normally, shortened when
-      // budget is tight or a previous attempt failed, with >= 10 ms spacing
-      // from LastLaunchAt per RFC 8305 §5).
-      while (NextIdx < Length(AAddrs)) and (Active < MaxRaceSlots) and
-            ((ADeadline = WSNoDeadline) or (RemainingMs(ADeadline) > 0)) and
-            ((LastLaunchAt = 0) or (WSMonotonicMs >= NextStartAt)) do
+      CanStart := (NextIdx < Length(AAddrs)) and (Active < MaxRaceSlots);
+      WaitMs := Schedule.WaitMs(Now, CanStart);
+      if CanStart and (WaitMs = 0) then
       begin
-        St := StartAttempt(AAddrs[NextIdx], Sock, Err);
+        Addr := AAddrs[NextIdx];
+        Schedule.Launched(Now, Length(AAddrs) - NextIdx - 1);
+        Attempt := ARace.StartAttempt(NextIdx, Addr^.ai_family, Addr^.ai_addr,
+          Integer(Addr^.ai_addrlen), Sock, Err);
         Inc(NextIdx);
-        Now := WSMonotonicMs;
-        if St = 1 then
-        begin
-          Result := Sock;
-          Exit;
-        end
-        else if St = 0 then
-        begin
-          Slots[Active].Sock := Sock;
-          Inc(Active);
-          LastLaunchAt := Now;
-          NextStartAt := Now + StaggerForBudget(Now, ADeadline,
-            Length(AAddrs) - NextIdx);
-        end
-        else
-        begin
-          AppendErr(AFailed, Err);
-          if LastLaunchAt <> 0 then
-            NextStartAt := MinNextLaunch(LastLaunchAt, NextStartAt);
+        case Attempt of
+          wcaConnected:
+            begin
+              if not Schedule.Expired(WSMonotonicMs) then Exit(Sock);
+              CloseSocketHandle(Sock);
+              AppendErr(AFailed, 'timed out');
+              Break;
+            end;
+          wcaPending:
+            begin
+              Slots[Active].Sock := Sock;
+              Inc(Active);
+            end;
+          wcaFailed:
+            begin
+              AppendErr(AFailed, Err);
+              Schedule.Failed;
+            end;
         end;
+        Continue;
       end;
 
       if Active = 0 then
       begin
-        if NextIdx >= Length(AAddrs) then Break;
-        WaitMs := ComputeRaceWaitMs(ADeadline, NextStartAt, True);
-        if WaitMs > 0 then Sleep(WaitMs);
+        Sleep(WaitMs);
         Continue;
       end;
-
-      CanStart := (NextIdx < Length(AAddrs)) and (Active < MaxRaceSlots);
-      WaitMs := ComputeRaceWaitMs(ADeadline, NextStartAt, CanStart);
       if not WaitConnectSlots(Slots, Active, WaitMs, Ready, WaitErr) then
       begin
         if IsTransientWaitError(WaitErr) then
@@ -605,6 +614,9 @@ begin
         Break;
       end;
 
+      // A socket becoming ready and the timeout can race. A late
+      // completion cannot revive the expired connect budget.
+      if Schedule.Expired(WSMonotonicMs) then Continue;
       I := 0;
       while I < Active do
       begin
@@ -630,7 +642,7 @@ begin
         end;
         // Shorten the stagger to the RFC 8305 §5 minimum spacing even if
         // another socket is still pending so untried fallbacks start soon.
-        NextStartAt := MinNextLaunch(LastLaunchAt, NextStartAt);
+        Schedule.Failed;
       end;
     end;
   finally
@@ -663,6 +675,7 @@ end;
 function WSClientResolveAndConnect(const AUrl: TWSUrl;
   ATimeoutMs: Integer): TWSPlatformSocket;
 var
+  Race: TWSConnectRace;
   Hints: TWSAddrInfo;
   Info: PWSAddrInfo;
   Addrs: TWSAddrArray;
@@ -694,14 +707,21 @@ begin
   try
     Addrs := InterleaveAddresses(Info);
     if Length(Addrs) > 0 then
-      Result := RaceAddresses(Addrs, DeadlineAfter(ATimeoutMs), Failed);
+    begin
+      Race := TWSConnectRace.Create;
+      try
+        Result := RaceAddresses(Race, Addrs, DeadlineAfter(ATimeoutMs), Failed);
+      finally
+        Race.Free;
+      end;
+    end;
   finally
     C_freeaddrinfo(Info);
   end;
   Result := FinalizeWinner(Result, AUrl.Authority, Failed);
 end;
 
-function WSClientConnectEndpoints(const AHosts: array of string;
+function TWSConnectRace.ConnectEndpoints(const AHosts: array of string;
   const APorts: array of Word; ATimeoutMs: Integer): TWSPlatformSocket;
 var
   Hints: TWSAddrInfo;
@@ -747,12 +767,25 @@ begin
       end;
     end;
     if AddrCount > 0 then
-      Result := RaceAddresses(Addrs, DeadlineAfter(ATimeoutMs), Failed);
+      Result := RaceAddresses(Self, Addrs, DeadlineAfter(ATimeoutMs), Failed);
   finally
     for I := 0 to Count - 1 do
       if Infos[I] <> nil then C_freeaddrinfo(Infos[I]);
   end;
   Result := FinalizeWinner(Result, 'endpoints', Failed);
+end;
+
+function WSClientConnectEndpoints(const AHosts: array of string;
+  const APorts: array of Word; ATimeoutMs: Integer): TWSPlatformSocket;
+var
+  Race: TWSConnectRace;
+begin
+  Race := TWSConnectRace.Create;
+  try
+    Result := Race.ConnectEndpoints(AHosts, APorts, ATimeoutMs);
+  finally
+    Race.Free;
+  end;
 end;
 
 end.

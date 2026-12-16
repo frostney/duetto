@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-- FPC **3.2.2** (Delphi mode) is the pinned compiler; the [lwpt](https://github.com/frostney/lwpt) **0.10.0 release binary** is the single toolchain entry point for install / build / test / format.
+- FPC **3.2.2** (Delphi mode) is the pinned compiler; the [lwpt](https://github.com/frostney/lwpt) **0.11.0 release binary** is the single toolchain entry point for install / build / test / format.
 - The Autobahn testsuite runs via Docker (`crossbario/autobahn-testsuite`) through `tools/autobahn.sh`, judged by `tools/autobahn-check.py`.
 - Lefthook runs `lwpt format` pre-commit; markdownlint and the PR workflow are the blocking gates.
 - CI: `pr.yml` is the pre-merge gate (native Linux, macOS and win64), `ci.yml` (push to main) adds the per-arch platform matrix and the Autobahn suite, and `release.yml` publishes the GitHub Release when a version tag is pushed.
@@ -12,8 +12,8 @@
 
 | Tool | Version / source | Role |
 | --- | --- | --- |
-| FPC | 3.2.2 (apt / brew) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
-| lwpt | 0.10.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
+| FPC | 3.2.2 (apt, pinned Homebrew bottles or Windows installer) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
+| lwpt | 0.11.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
 | Lefthook | ≥ 1.5 | pre-commit formatter hook (`lefthook install`) |
 | Docker | any recent | Autobahn testsuite container |
 | git-cliff | latest | changelog generation from Conventional Commits |
@@ -124,6 +124,17 @@ LOAD_TEST=~/src/uWebSockets/benchmarks/load_test \
   that version's `CHANGELOG.md` section as its notes. It builds nothing
   and attaches no assets, because consumers resolve duetto from the tag
   (see [deployment.md](deployment.md)).
+
+The macOS jobs use `tools/install-macos-fpc.sh` to install FPC 3.2.2 from
+a [pinned Homebrew formula](https://github.com/Homebrew/homebrew-core/blob/94c30bd1ad2d70aee21702e42d84ec7519a277c8/Formula/f/fpc.rb).
+The installer verifies the archive digest and checks the compiler version,
+CPU and OS before adding it to the job path.
+
+All native test jobs set `WSINTEROP_REQUIRE_TLS=1`. The OpenSSL command on
+PATH creates two temporary server identities, a signing CA and an unrelated
+CA. Tests set client trust for the connection on Windows and macOS and
+exercise certificate rotation. They leave the system trust store alone.
+The macOS transport uses Network.framework and Windows uses SChannel.
 
 The test workflows install the lwpt release binary from a checksum-verified
 tarball (no sibling checkout, no bootstrap). Every leg — Windows
