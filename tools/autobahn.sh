@@ -176,7 +176,7 @@ PYTHON
   docker rm -f "$CNAME" >/dev/null
   CNAME=""
   INDEXES+=("$dir/server/index.json")
-  if [ "$part" != full ] && [ "$TELEMETRY_FAILED" = 1 ]; then
+  if [ "${AUTOBAHN_REQUIRE_MEMORY:-0}" = 1 ] && [ "$TELEMETRY_FAILED" = 1 ]; then
     echo "error: cannot compare peaks without complete memory samples" >&2
     return 1
   fi

@@ -83,7 +83,9 @@ tools/autobahn.sh client   # suite's fuzzingserver fuzzes build/wsautobahn
   well below the runner's 15 GiB limit (observed ~4.7 GiB per subgroup vs
   14.3 GiB for all of `12.*` and 15.7 GiB OOM in `13.4.17`). Pass
   `AUTOBAHN_SPLIT=0` (or `split_server=false` on a manual CI run) to run
-  a single-process comparison. The whole direction still has 20 minutes.
+  a single-process comparison, and `AUTOBAHN_REQUIRE_MEMORY=1` when
+  complete cgroup memory samples must be mandatory. The whole direction
+  still has 20 minutes.
 
 ## Benchmarks
 
