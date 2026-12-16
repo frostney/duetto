@@ -43,6 +43,7 @@ once on protocol failure, after queueing the appropriate close frame
 | `WS.Transport.Epoll` | Linux transport: `accept4(O_NONBLOCK\|O_CLOEXEC)`, `FD_CLOEXEC`, bind `''` is IPv4-only and `::` sets `IPV6_V6ONLY=1` (IPv6-only on Linux), one shared 256 KB read buffer, bounded reads per readiness event, socket events processed ahead of cross-thread posts and per-socket `PollInbound` before idle closes (#101), zero-`epoll_ctl` steady-state backpressure, gather send via `sendmsg` on plaintext connections; native `wss://` + live `ReloadTls` through `WS.Transport.TlsServer`; reserve descriptor and accept backoff for descriptor exhaustion |
 | `WS.Transport.NetworkFramework` | macOS transport (ADR-0002): `nw_listener`/`nw_connection` C API, bind `''` is dual-stack (does not set `IPV6_V6ONLY`), one serial dispatch queue per connection, gather send (`dispatch_data` free destructor), 8-slot pipelined sends (256 KiB budget), 256 KiB recv cap, cancellable `dispatch_source` close-drain timer (#108), native TLS via PKCS#12 `SecIdentity` with random keychain passphrase, dead-PID stale keychain sweep, and pre-validated listener rotation for live `ReloadTls` |
 | `WS.Transport.Iocp` / `WS.Transport.Iocp.Native` | Windows transport: one completion-port thread with batched `GetQueuedCompletionStatusEx` (64 entries), bind `''` is IPv4-only and `::` is IPv6-only, `AcceptEx`/`WSARecv`/`WSASend` gather sends backed by `WS.Transport.BufferPool` slabs, deferred post delivery with non-blocking completion drain (`PollInbound` / pre-post drain, #101), bounded TLS and plaintext close drains (#99), native `wss://` (x64 and win32 via SChannel) + live `ReloadTls` through `WS.Transport.TlsServer`, sticky `Stop` with `PQCS` retry, and accept backoff |
+| `WS.Server.Upgrade` | validates response headers for the upgrade hook. Applications can keep using `WS.Server.TWSUpgradeContext`. |
 | `WS.Server` | platform-neutral session layer: handshake accumulation, protocol wiring, write-corking during `IngestAndFlush` (small non-gather sends coalesce until 32 KiB, `MaxPendingOutput`, or handler return — a handler blocking between sends delays the first reply until it returns), flush/backpressure policy over the transport seam; `SendText`/`SendBinary`/`BeginMessage`/`SendFragment`/`EndMessage`/`Ping` (raising `EWSProtocol` on mid-fragment whole-message sends, negative lengths on `SendText`/`SendBinary`/`Ping`, or >125 B pings instead of dropping silently) plus opt-in `OnFragment`; `PeerAddress`/`PeerPort`, `Handshake`/`Path`/`Host`/`Origin`/`Subprotocol`, `PendingOutput`, `Stopped`; locked `SetProtocols` and mutable `TWSUpgradeContext` (`SelectedProtocol`, `AddHeader`/`ResponseHeaders`, `UserData`); any-thread procedures `TWSServer.Post(AConnId, AProc)`, single-proc coalesced `Wake(AConnId, AProc)`, `PostAll(AProc)`, `ReloadTls(APkcs12Path, APassphrase)`, and legacy `Conn.Post`; handler fault containment (1011 + `OnError`); and six resource-bound properties checked by one zero-wakeup-when-idle sweeper thread (see [Server resource bounds](#server-resource-bounds)) |
 
 Units higher in the table never depend on units lower down. The programs in
@@ -119,6 +120,30 @@ and every other connection carry on. A raising `OnClientClose` has nothing
 left to close and is only reported. `OnUpgradeRequest` and `OnPlainRequest`
 are outside this policy: an exception there is a refusal.
 
+### Connection IDs and transport failures
+
+Post and wake calls use nonzero IDs scoped to one server. Each ID is
+issued at most once. If a new connection would wrap the counter, the
+listener stops and `Run` raises `EWSTransport`. This applies to bounded
+and blocking runs, including a later call after the failure. A 32-bit
+process has 4,294,967,295 IDs per listener. See
+[ADR 0008](adr/0008-connection-identity-and-publication.md).
+
+A single `Stop` persists across wait boundaries. A fatal wait failure
+also sets `Stopped` and raises from the current `Run`, even in the IOCP
+drain before pending posts. Failure to resume a short Windows send closes
+the affected session and returns its admission slot.
+
+### Output drain notifications
+
+`TWSConnection.NotifyWhenDrained` installs one callback for a producer
+waiting for `PendingOutput` to fall to a low-water mark. While armed, the
+transport also reports progress on fully accepted sends. The server
+checks the count after flushing and again when its posted callback runs.
+A refill above the threshold keeps the request armed. See
+[ADR 0009](adr/0009-output-drain-notifications.md) and the
+[producer example](deployment.md#resume-a-paused-producer).
+
 ### Session clocks and the sweeper
 
 `HandshakeTimeoutMs`, `CloseTimeoutMs`, `IdleTimeoutMs`, `PingIntervalMs`
@@ -129,9 +154,11 @@ them only on its own execution context. Each `TWSServer` owns one sweeper
 thread, started by the constructor and joined first by `Destroy`. Every
 100 ms (`SweepIntervalMs`) it takes the registry lock, walks the live
 connections and compares each one's earliest due time with the clock. For
-a connection that is due and has no check queued, it posts `CheckClock`
+a connection that is due, can receive posts and has no check queued, it posts `CheckClock`
 onto that connection's execution context through the transport's
-`SubmitPost`, the cross-thread hand-off behind `TWSConnection.Post`. The
+`SubmitPost`, the cross-thread hand-off behind `TWSConnection.Post`.
+An overdue clock awaiting publication keeps its original deadline and
+remains eligible on the next sweep. The
 sweeper reads the due time without synchronizing with the connection and
 may see a stale value: a stale earlier value costs a spare check, and a
 stale later one defers the check to a following sweep. `CheckClock`

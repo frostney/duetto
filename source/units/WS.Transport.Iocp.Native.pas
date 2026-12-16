@@ -44,6 +44,14 @@ type
 
   TWSIocpEntryArray = array[0..IocpBatchSize - 1] of TOverlappedEntry;
 
+  // Heap-allocated AcceptEx overlapped and address storage so Destroy can
+  // retain it if a persistent dequeue failure leaves cancellation unconfirmed.
+  PWSIocpAcceptOp = ^TWSIocpAcceptOp;
+  TWSIocpAcceptOp = record
+    Overlapped: TOverlapped;
+    Buffer: array[0..(2 * AcceptAddressLength) - 1] of Byte;
+  end;
+
 // FPC 3.2.2's Windows headers are incomplete across Win32/Win64. Keep
 // the small overlapped surface local and bind every export explicitly.
 function C_WSASocketW(AFamily, ASocketType, AProtocol: Integer;
@@ -88,9 +96,11 @@ function WSIocpCreateListenSocket(APort: Word; const ABind: TWSBindAddress;
 // Dequeue up to IocpBatchSize completion entries using
 // GetQueuedCompletionStatusEx (falling back to GetQueuedCompletionStatus).
 // Sets APortBroken on a non-timeout error with no dequeued completion.
+// After such an error shutdown can still drain cancellations one by one.
 function WSIocpDequeueBatch(ACompletionPort: THandle; ATimeout: DWORD;
   out AEntries: TWSIocpEntryArray; out ASingleSucceeded: Boolean;
-  out AUsedBatchApi: Boolean; out APortBroken: Boolean): ULONG;
+  out AUsedBatchApi: Boolean; out APortBroken: Boolean;
+  AAllowBatch: Boolean = True): ULONG;
 
 // Post a completion packet with one retry on transient quota exhaustion.
 function WSIocpPostRetry(ACompletionPort: THandle; AKey: PtrUInt;
@@ -125,6 +135,16 @@ function WSIocpBoundWait(ATimeout: DWORD; AHadPostWake,
 function WSIocpEntrySucceeded(AUsedBatch, ASingleSucceeded: Boolean;
   ACompletionKey, APostKey, ASendReadyKey: PtrUInt;
   AOverlapped: POverlapped): Boolean;
+
+// Allocate independent AcceptEx storage and release it only once no accept
+// remains pending on the completion port.
+function WSIocpAllocAcceptOp: PWSIocpAcceptOp;
+procedure WSIocpReleaseAcceptOp(var AOp: PWSIocpAcceptOp; APending: Boolean);
+
+{$ifdef DUETTO_TRANSPORT_TEST}
+var
+  WSIocpLastAcceptOpFreed: Boolean;
+{$endif}
 
 {$endif}
 
@@ -245,7 +265,8 @@ end;
 
 function WSIocpDequeueBatch(ACompletionPort: THandle; ATimeout: DWORD;
   out AEntries: TWSIocpEntryArray; out ASingleSucceeded: Boolean;
-  out AUsedBatchApi: Boolean; out APortBroken: Boolean): ULONG;
+  out AUsedBatchApi: Boolean; out APortBroken: Boolean;
+  AAllowBatch: Boolean): ULONG;
 var
   Bytes: DWORD;
   Key: PtrUInt;
@@ -255,7 +276,7 @@ begin
   Result := 0;
   ASingleSucceeded := True;
   APortBroken := False;
-  if Assigned(C_GetQueuedCompletionStatusEx) then
+  if AAllowBatch and Assigned(C_GetQueuedCompletionStatusEx) then
   begin
     AUsedBatchApi := True;
     if not C_GetQueuedCompletionStatusEx(ACompletionPort, @AEntries[0],
@@ -384,6 +405,23 @@ begin
      (AOverlapped = nil) then
     Exit(True);
   Result := (AOverlapped^.Internal and $80000000) = 0;
+end;
+
+function WSIocpAllocAcceptOp: PWSIocpAcceptOp;
+begin
+  New(Result);
+  FillChar(Result^, SizeOf(Result^), 0);
+end;
+
+procedure WSIocpReleaseAcceptOp(var AOp: PWSIocpAcceptOp; APending: Boolean);
+begin
+  if AOp = nil then Exit;
+  if not APending then
+    Dispose(AOp);
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  WSIocpLastAcceptOpFreed := not APending;
+  {$endif}
+  AOp := nil;
 end;
 
 {$endif}

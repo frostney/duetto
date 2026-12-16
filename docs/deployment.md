@@ -119,6 +119,49 @@ The 16 KiB request header cap is fixed. A client whose upgrade request
 carries a larger header block, for example through large cookies a proxy
 forwards, gets `431 Request Header Fields Too Large`.
 
+## Resume a paused producer
+
+Within a connection callback, `PendingOutput` includes the protocol queue
+and bytes still held by the transport. A producer can stop at a high
+watermark and request one callback at a lower threshold. In this example
+the producer pauses at 1 MiB and resumes at or below 256 KiB. Each
+callback sends at most 32 frames before yielding the connection.
+
+```pascal
+procedure TFeed.Pump(AConn: TWSConnection);
+var
+  Frame: TBytes;
+  I: Integer;
+begin
+  for I := 1 to 32 do
+  begin
+    if AConn.Proto.CloseSent or not HasFrame then Exit;
+    if (AConn.PendingOutput >= 1024 * 1024) and
+      AConn.NotifyWhenDrained(256 * 1024, Pump) then Exit;
+    Frame := NextFrame;
+    if not AConn.SendBinary(PByte(Frame), Length(Frame)) then Exit;
+  end;
+  if HasFrame then AConn.Post(Pump);
+end;
+```
+
+Start an idle producer from another thread with `Server.Wake(Id, Feed.Pump)`.
+The host owns the frames and decides when to coalesce or drop them. Keep
+the handler alive while a post or drain request is pending.
+
+`NotifyWhenDrained` returns True when it arms a callback. It returns False
+if output is already low, the connection is closing or the request was
+cancelled. A new request replaces the previous one. Pass `nil` with a
+nonnegative threshold to cancel. A negative threshold raises
+`EArgumentOutOfRangeException` and leaves the earlier request in place.
+Delivery runs on the connection's callback context and may arm a new
+request. Closing cancels delivery. A raised exception has the same
+containment as a `Post` callback.
+
+Leave enough headroom for one more frame before `MaxPendingOutput`.
+That limit applies to the protocol queue alone. A drain notification
+describes local buffering and makes no claim about delivery to the peer.
+
 ## Runtime dependencies
 
 Plain `ws://` deployments have none beyond the C runtime — the epoll,
