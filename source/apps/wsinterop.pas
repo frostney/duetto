@@ -4802,7 +4802,7 @@ type
 
 function TSlowTlsUpgradeHook.Accept(var AContext: TWSUpgradeContext): Boolean;
 begin
-  InterlockedExchange(Entered, 1);
+  InterlockedIncrement(Entered);
   Sleep(DelayMs);
   Result := True;
 end;
@@ -4814,8 +4814,10 @@ var
   SrvT: TServerThread;
   Cli: TWSClient;
   Error: string;
-  Elapsed: Integer;
-  ReachedUpgrade: Boolean;
+  Elapsed, OptOutElapsed: Integer;
+  ReachedUpgrade, OptOutOk, IsText: Boolean;
+  Data: TBytes;
+  StartMs: QWord;
 begin
   Hook := TSlowTlsUpgradeHook.Create;
   Hook.DelayMs := RobustTimeoutMs + 400;
@@ -4834,12 +4836,41 @@ begin
     Cli.HandshakeTimeoutMs := RobustTimeoutMs;
     Elapsed := TimedConnect(Cli,
       Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]), Error);
-    ReachedUpgrade := InterlockedCompareExchange(Hook.Entered, 0, 0) = 1;
+    ReachedUpgrade := InterlockedCompareExchange(Hook.Entered, 0, 0) >= 1;
     WriteLn('       tls upgrade stall: ', Error, ' (', Elapsed, ' ms, entered=',
       ReachedUpgrade, ')');
     Check(ReachedUpgrade and (not Cli.Open) and (Pos('EWSClient', Error) = 1) and
       (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
       'tls: HandshakeTimeoutMs bounds an encrypted 101 stall after TLS negotiation');
+
+    // Same delayed upgrade peer with HandshakeTimeoutMs = 0: must wait past
+    // RobustTimeoutMs, complete the delayed 101 upgrade, and echo cleanly.
+    FreeAndNil(Cli);
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := 0;
+    OptOutOk := False;
+    StartMs := WSMonotonicMs;
+    try
+      Cli.Connect(Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]));
+      OptOutElapsed := Integer(WSMonotonicMs - StartMs);
+      Cli.SendText('unbounded-ok');
+      OptOutOk := (InterlockedCompareExchange(Hook.Entered, 0, 0) >= 2) and
+        (OptOutElapsed >= RobustTimeoutMs) and
+        (Cli.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
+        (AsRaw(Data) = 'unbounded-ok');
+      Cli.Close(1000, '');
+    except
+      on E: Exception do
+      begin
+        OptOutElapsed := Integer(WSMonotonicMs - StartMs);
+        WriteLn('       tls unbounded opt-out probe: ', E.Message);
+      end;
+    end;
+    WriteLn('       tls unbounded opt-out: ok=', OptOutOk, ' (', OptOutElapsed,
+      ' ms, entered=', InterlockedCompareExchange(Hook.Entered, 0, 0), ')');
+    Check(OptOutOk,
+      'tls: HandshakeTimeoutMs <= 0 opts out of bounded TLS startup on a delayed upgrade');
   finally
     FreeAndNil(Cli);
     if SrvT <> nil then
@@ -5044,33 +5075,6 @@ begin
       SrvT.Free;
     end;
   end;
-end;
-
-procedure CheckTlsUnboundedOptOut(const ATls: TWSClientTls; const AUrl: string);
-var
-  Cli: TWSClient;
-  Data: TBytes;
-  IsText, Ok: Boolean;
-begin
-  Ok := False;
-  Cli := TWSClient.Create;
-  try
-    Cli.TlsOptions := ATls;
-    Cli.HandshakeTimeoutMs := 0;
-    try
-      Cli.Connect(AUrl);
-      Cli.SendText('unbounded-ok');
-      Ok := (Cli.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
-        (AsRaw(Data) = 'unbounded-ok');
-      Cli.Close(1000, '');
-    except
-      on E: Exception do
-        WriteLn('       tls unbounded opt-out probe: ', E.Message);
-    end;
-  finally
-    Cli.Free;
-  end;
-  Check(Ok, 'tls: HandshakeTimeoutMs <= 0 opts out of bounded TLS startup');
 end;
 
 procedure RunServerTlsSection;
@@ -5564,7 +5568,6 @@ begin
         CliTls := WSClientDefaultTls;
         CliTls.CaFile := TlsDir + 'ca.crt';
         CliTls.TrustMode := wtmAnchorsOnly;
-        CheckTlsUnboundedOptOut(CliTls, TlsUrl);
         CheckTlsUpgradeStall(CliTls, TlsCfg);
         CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
       finally
@@ -5743,7 +5746,6 @@ begin
       FreeAndNil(TlsCli2);
       FreeAndNil(TlsCli);
       Check(TlsOk, 'tls: native wss + ReloadTls rotates to a different cert while keeping open session (#82)');
-      CheckTlsUnboundedOptOut(CliTls, TlsUrl);
       CheckTlsUpgradeStall(CliTls, TlsCfg);
       CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
     finally

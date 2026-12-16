@@ -279,8 +279,9 @@ type
     // silent peers and incomplete TLS records). Once the 101 is parsed,
     // TransportSecurityClearDeadline disarms the deadline and restores
     // blocking mode so established connections outlive the handshake
-    // budget. <= 0 waits indefinitely (unbounded opt-out). Local
-    // certificate operations cannot be interrupted by a socket deadline.
+    // budget. <= 0 waits indefinitely (unbounded opt-out). Platform trust
+    // evaluation (including network fetches of missing intermediates under
+    // wtmSystemAndAnchors) is not interrupted by a socket deadline.
     //
     // CloseTimeoutMs (default 5 s) bounds Close's wait for the peer's
     // close echo; TCP is dropped when it runs out. <= 0 skips the wait:
