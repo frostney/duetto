@@ -137,12 +137,15 @@ type
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
     procedure Deliver(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
     function TlsRead(P: PByte; ALen: Integer): Integer;
+    function TlsReadBounded(P: PByte; ALen, ATimeoutMs: Integer;
+      out ATimedOut: Boolean): Integer;
     function TlsWrite(P: PByte; ALen: Integer): Integer;
     procedure FlushOut;
     procedure NoteOversizeActivity; inline;
     procedure MaybeTrimIdleBuffers;
     procedure Ingest(P: PByte; ALen: NativeInt);
     procedure PumpOnce;
+    function PumpOnceBounded(ATimeoutMs: Integer): Boolean;
     function WaitReadable(ATimeoutMs: Integer): Boolean;
     procedure PopMessage(out AText: Boolean; out AData: TBytes); inline;
     procedure RefuseReadInHandler; inline;
@@ -214,23 +217,24 @@ type
     // Bounded variant. Waits at most ATimeoutMs milliseconds for a
     // complete message. A message already queued returns immediately,
     // without a clock read or a poll. ATimeoutMs <= 0 means a single
-    // non-blocking round: take whatever the socket already holds, never
-    // block. wrrClosed covers clean close and failure alike — inspect
-    // CloseCode afterwards, exactly like the unbounded form's False.
+    // non-blocking round: take whatever the transport already holds,
+    // never block. wrrClosed covers clean close and failure alike —
+    // inspect CloseCode afterwards, exactly like the unbounded form's
+    // False.
     //
     // What the bound is worth:
     //
-    // Over ws:// the deadline bounds total wall clock — every blocking
-    // step is a readiness poll sized by the remainder, so a peer
-    // trickling a partial frame cannot stretch the wait.
+    // Over ws:// every blocking step is a readiness poll sized by the
+    // remainder, so a peer trickling a partial frame cannot stretch the
+    // wait.
     //
-    // Over wss:// the deadline bounds waiting for ciphertext to arrive.
-    // Once a TLS record has begun arriving the read blocks until that
-    // record completes, and plaintext the TLS layer has decrypted but
-    // not yet handed over is invisible to a readiness poll on the raw
-    // socket: a complete message can sit inside the TLS layer while
-    // this call reports wrrTimeout. lwpt's TransportSecurity exposes no
-    // pending-plaintext query to close that gap yet.
+    // Over wss:// each read step runs through lwpt's
+    // TransportSecurityReadBounded, which drains already-buffered TLS
+    // plaintext and complete buffered TLS records before waiting on the
+    // socket, bounds partial TLS records without losing session state
+    // when a read times out, and restores blocking socket mode before
+    // returning so subsequent reads, sends and control replies are
+    // unaffected.
     //
     // The deadline comes from WSMonotonicMs, so a wall-clock step
     // during the wait neither shortens nor extends it.
@@ -308,10 +312,11 @@ type
     //
     // CloseTimeoutMs (default 5 s) bounds Close's wait for the peer's
     // close echo; TCP is dropped when it runs out. <= 0 skips the wait:
-    // the close frame is sent and the connection dropped at once. The
-    // wait covers arriving bytes only, with the same wss:// caveat as the
-    // bounded ReadMessage, and a close frame queued behind a peer that
-    // has stopped reading is sent on a blocking socket.
+    // the close frame is sent and the connection dropped at once. Over
+    // wss:// the wait uses TransportSecurityReadBounded, so buffered
+    // TLS records drain immediately and partial records still respect
+    // the budget; a close frame queued behind a peer that has stopped
+    // reading is still sent on a blocking socket.
     property ConnectTimeoutMs: Integer read FConnectTimeoutMs
       write FConnectTimeoutMs;
     property HandshakeTimeoutMs: Integer read FHandshakeTimeoutMs
@@ -576,6 +581,39 @@ begin
       on E: ETransportSecurityError do
       begin
         FTlsError := E.Message;
+        Result := -1;
+      end;
+    end;
+  finally
+    {$ifdef LINUX}
+    LeaveSigPipeGuard(SigGuard);
+    {$endif}
+  end;
+end;
+
+function TWSClient.TlsReadBounded(P: PByte; ALen, ATimeoutMs: Integer;
+  out ATimedOut: Boolean): Integer;
+{$ifdef LINUX}
+var
+  SigGuard: TSigPipeGuard;
+{$endif}
+begin
+  FTlsError := '';
+  FTlsTimedOut := False;
+  ATimedOut := False;
+  {$ifdef LINUX}
+  EnterSigPipeGuard(SigGuard);
+  {$endif}
+  try
+    try
+      Result := TransportSecurityReadBounded(FTls, PWSByteSpan(P)^, ALen,
+        ATimeoutMs, ATimedOut);
+      FTlsTimedOut := ATimedOut;
+    except
+      on E: ETransportSecurityError do
+      begin
+        FTlsError := E.Message;
+        ATimedOut := False;
         Result := -1;
       end;
     end;
@@ -994,13 +1032,33 @@ begin
   else Ingest(@FRecvBuf[0], Got);
 end;
 
-// True when the socket has bytes to read within ATimeoutMs milliseconds
-// (0 = one non-blocking check). An unrecoverable readiness failure is
-// recorded the way every other death here is — FOpen goes False — so the
-// caller ends the connection instead of spinning on a permanent error; a
-// signal only cuts the wait short, and the caller re-derives the rest.
-// The bounded ReadMessage overload documents what this cannot see over
-// wss://.
+// Bounded wss:// pump step: returns False only when the read timed out
+// without closing the connection, preserving any partial TLS record.
+// Clean EOF and TLS errors clear FOpen and return True so the caller
+// exits with wrrClosed.
+function TWSClient.PumpOnceBounded(ATimeoutMs: Integer): Boolean;
+var
+  Got: Integer;
+  TimedOut: Boolean;
+begin
+  if ATimeoutMs < 0 then ATimeoutMs := 0;
+  Got := TlsReadBounded(@FRecvBuf[0], Length(FRecvBuf), ATimeoutMs, TimedOut);
+  if TimedOut then Exit(False);
+  if Got <= 0 then
+  begin
+    FOpen := False;
+    Exit(True);
+  end;
+  Ingest(@FRecvBuf[0], Got);
+  Result := True;
+end;
+
+// Plaintext (ws://) readiness wait: True when the socket has bytes to
+// read within ATimeoutMs milliseconds (0 = one non-blocking check). An
+// unrecoverable readiness failure is recorded the way every other death
+// here is — FOpen goes False — so the caller ends the connection instead
+// of spinning on a permanent error; a signal only cuts the wait short,
+// and the caller re-derives the rest. wss:// uses PumpOnceBounded.
 function TWSClient.WaitReadable(ATimeoutMs: Integer): Boolean;
 var
   Ready: Integer;
@@ -1062,10 +1120,8 @@ begin
   begin
     // Exactly one non-blocking round. A peer that keeps the socket
     // readable must not be able to hold this call for another pass.
-    // (Over wss even this round can block: the pump reads through the
-    // TLS layer, which waits for a whole record — see the overload
-    // comment.)
-    if WaitReadable(0) then PumpOnce;
+    if FUseTls then PumpOnceBounded(0)
+    else if WaitReadable(0) then PumpOnce;
     if FQHead <> FQTail then
     begin
       PopMessage(AText, AData);
@@ -1079,11 +1135,16 @@ begin
   Deadline := WSMonotonicMs + QWord(ATimeoutMs);
   Remaining := ATimeoutMs;
   // Remaining is re-derived at the foot of the loop, so a wait cut short
-  // (EINTR, a partial frame) resumes with what is left and a wait that
-  // ran its full length falls straight out instead of polling again.
+  // (EINTR, a partial frame, a control frame) resumes with what is left
+  // and a wait that ran its full length falls straight out instead of
+  // polling again.
   while Remaining > 0 do
   begin
-    if WaitReadable(Integer(Remaining)) then
+    if FUseTls then
+    begin
+      if not PumpOnceBounded(Integer(Remaining)) then Break;
+    end
+    else if WaitReadable(Integer(Remaining)) then
       PumpOnce; // a partial frame is fine; the loop re-derives the rest
     if FQHead <> FQTail then
     begin
@@ -1164,7 +1225,12 @@ begin
   Remaining := RemainingMs(Deadline);
   while FOpen and not FProto.CloseDone and (Remaining > 0) do
   begin
-    if WaitReadable(Remaining) then PumpOnce;
+    if FUseTls then
+    begin
+      if not PumpOnceBounded(Remaining) then Break;
+    end
+    else if WaitReadable(Remaining) then
+      PumpOnce;
     Remaining := RemainingMs(Deadline);
   end;
 end;
