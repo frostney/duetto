@@ -32,6 +32,12 @@ while Cli.ReadMessage(IsText, Data) do
 Cli.Close(1000);
 ```
 
+For synchronous delivery, assign `OnMessage` or `OnFragment` before
+`Connect` and keep calling `ReadMessage` to drive the connection.
+Copy any fragment bytes you need after the callback returns. Commit a
+message only when `AFinal` arrives. See
+[client delivery and close results](docs/architecture.md#client-delivery-and-close-results).
+
 Echo server (Linux, macOS, Windows) and probe, from the shipped programs:
 
 ```bash
