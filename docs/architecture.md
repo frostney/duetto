@@ -34,7 +34,7 @@ once on protocol failure, after queueing the appropriate close frame
 | `WS.Deflate` | RFC 7692 over paszlib: raw deflate, sync flush, 4-byte tail, context takeover control, `TWSDeflater.CompressTo` buffer reuse, inflate output cap, and 512 KiB `DeflateShrinkFloor` memory shrink |
 | `WS.Protocol` | the sans-I/O machine above, including fragmented/streamed sends (`BeginMessage`/`SendFragment`/`EndMessage` with interleaved control frames), opt-in `OnFragment` streaming receive, 512 KiB `BufferShrinkFloor` hysteresis (`FOut`/`FMsg`/`FCarry`, read via `OutCapacity`/`MsgCapacity`/`CarryCapacity`, shrink after 8 below-floor cycles or on idle via `TrimBuffers`, triggered automatically by `TWSServer.BufferTrimIdleMs` — default 5 s even with keepalive off — and by `TWSClient.ReadMessage` on timeout), and loud `EWSProtocol` rejection of whole-message sends mid-fragment, negative lengths, and >125 B control payloads instead of silent drops |
 | `WS.Client.Connect` | client TCP resolution (`getaddrinfo`, `AF_UNSPEC`) and RFC 8305 Happy Eyeballs v2 connection racer: IPv6/IPv4 interleaving, 250 ms stagger shortened to share a tight budget, 10 ms minimum spacing even after immediate failures, multi-socket `poll`/`select` readiness within one shared `ConnectTimeoutMs` deadline |
-| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` inside the read that completed them; a transport/peer failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` and caller API misuse (sending when disconnected, mid-fragment whole-message sends, negative lengths on `SendText`/`SendBinary`/`Ping`, or >125 B `Ping`) raise `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the opening handshake and the close echo — over `wss://`, a positive `HandshakeTimeoutMs` bounds TLS negotiation, the encrypted upgrade send and the 101 wait under one monotonic deadline via lwpt's `StartBoundedTransportSecurity` (disarmed by `TransportSecurityClearDeadline` before ordinary traffic so established sessions outlive the handshake budget, with `<= 0` opting out), while `CloseTimeoutMs` over `wss://` still bounds only the wait for the first ciphertext — and `BufferTrimIdleMs` (5 s by default) trims idle >512 KiB protocol buffers on bounded `ReadMessage` timeouts once the quiet window has elapsed (polls retain oversized buffers until the configured quiet window has elapsed, after which `ReadMessage(..., 0)` or short bounded reads can also trim them); plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Unix `wss://` waits inside lwpt's `TransportSecurity`, and reconnects release everything the previous connection held |
+| `WS.Client` | blocking client, `ws://` and `wss://` (TLS via lwpt's `TransportSecurity`); URLs go through `WS.Url` and connects race via `WS.Client.Connect`; supports `Origin`, `AddHeader`/`ClearHeaders` (rejecting reserved and duplicate names and ASCII control chars), `SetProtocols`/`SelectedProtocol`, `TlsOptions`/`PeerCertificate` (custom PEM anchors, `CaFile`, `wtmAnchorsOnly`, PKCS#12 client auth, `InsecureSkipVerify`), and fragmented sends (`BeginMessage`/`SendFragment`/`EndMessage`); messages queue for `ReadMessage`, or go to an optional synchronous `OnMessage` or pre-connect `OnFragment` inside the read that completed them; a transport/peer failure after `Connect` never raises (`Open` goes False, `ReadMessage` returns False / `wrrClosed`), while `Connect` and caller API misuse (sending when disconnected, mid-fragment whole-message sends, negative lengths on `SendText`/`SendBinary`/`Ping`, or >125 B `Ping`) raise `EWSClient`; `ConnectTimeoutMs`, `HandshakeTimeoutMs` and `CloseTimeoutMs` (10 s, 10 s, 5 s by default) bound TCP connect, the opening handshake and the close echo — over `wss://`, a positive `HandshakeTimeoutMs` bounds TLS negotiation, the encrypted upgrade send and the 101 wait under one monotonic deadline via lwpt's `StartBoundedTransportSecurity` (disarmed by `TransportSecurityClearDeadline` before ordinary traffic so established sessions outlive the handshake budget, with `<= 0` opting out), while `CloseTimeoutMs` over `wss://` still bounds only the wait for the first ciphertext — and `BufferTrimIdleMs` (5 s by default) trims idle >512 KiB protocol buffers on bounded `ReadMessage` timeouts once the quiet window has elapsed (polls retain oversized buffers until the configured quiet window has elapsed, after which `ReadMessage(..., 0)` or short bounded reads can also trim them); plaintext sends never raise `SIGPIPE` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin), and Linux `wss://` OpenSSL socket BIO calls run inside a per-thread `SIGPIPE` shield (`FpSigProcMask` + `sigtimedwait`, duetto#79); `EINTR` is retried on plaintext sockets and on Unix `wss://` waits inside lwpt's `TransportSecurity`, and reconnects release everything the previous connection held |
 | `WS.Transport` | the completion-shaped transport contract (ADR-0001, ADR-0007): submit sends/closes, receive data/lifecycle completions on the transport's execution context (ADR-0003), gather send (`SupportsGather` / `SubmitSendV`, ADR-0004), `PeerAddress`/`PeerPort` formatting (`WSFormatIPv4`/`WSFormatIPv6` normalizing `::ffff:a.b.c.d`), `PendingBytes`, `PollInbound` (non-blocking inbound drain before idle close, #101), `ReloadTls(APkcs12Path, APassphrase)`, `EWSTransport` error propagation out of `Run`, `IsStopped`, and `WSParseBindAddress` |
 | `WS.Transport.ConnMap` | O(1) open-addressed connection-ID lookup table used by all three transports and `TWSServer` |
 | `WS.Transport.BufferPool` | lock-free / single-thread slab pool for IOCP send (256 KiB) and receive (64 KiB) buffers |
@@ -47,6 +47,33 @@ once on protocol failure, after queueing the appropriate close frame
 
 Units higher in the table never depend on units lower down. The programs in
 `source/apps/` depend on the library, never the other way around.
+
+## Client delivery and close results
+
+`Connect` accepts at most 65,536 bytes through the blank line of the
+upgrade response. It feeds any trailing frames through the same path as
+`ReadMessage`. If a peer sends its greeting and Close together, the client
+flushes the echo and clears `Open`. Queued messages remain readable.
+
+Choose one delivery mode. With neither callback, `ReadMessage` returns
+whole messages. With `OnMessage`, the caller handles each message inside
+the read. To receive pieces, assign `OnFragment` before `Connect`. Both
+callbacks can run during `Connect` itself and allow sends. A nested read
+or reconnect raises `EWSClient`. Calling `Close` there sends the frame and
+leaves the wait to the pump. An escaping exception ends the connection.
+
+`OnFragment(Client, Text, First, Final, P, Len)` borrows the bytes for
+the call. A text character can span calls. Accumulate from `First` and
+commit only on `Final`, which can carry zero bytes. Discard any unfinished
+message if the connection ends. A compressed message arrives as one
+validated fragment.
+
+`CloseCode` and `CloseReason` retain a local close decision even if the
+peer replies differently. `CloseReceived`, `PeerCloseCode` and
+`PeerCloseReason` record the peer's first valid Close through cleanup,
+until the next `Connect`. An empty Close gives 1005. A connection that
+ends without a peer Close gives 1006 for the peer, including when the
+client timed out waiting for an echo. Both are local indicators.
 
 ## Server resource bounds
 

@@ -97,6 +97,7 @@ type
   public
     procedure SetupTests; override;
     procedure TestCleanClose;
+    procedure TestPeerCloseAtEveryCut;
     procedure TestOutboundReason;
     procedure TestPingAfterLocalClose;
     procedure TestCloseCodeMatrix;
@@ -778,15 +779,56 @@ begin
   S := Hook(TWSProtocol.Create(wsrServer, NoDeflate), SS);
   try
     C.SendClose(1000, 'bye');
+    Expect<Boolean>(C.CloseReceived).ToBe(False);
+    Expect<Integer>(C.PeerCloseCode).ToBe(1006);
     Pump(C, S);
     Expect<Boolean>(SS.CloseFired).ToBe(True);
     Expect<Integer>(Integer(SS.CloseCode)).ToBe(1000);
     Expect<string>(SS.CloseReason).ToBe('bye');
     Expect<Boolean>(S.CloseDone).ToBe(True);
     Expect<Boolean>(C.CloseDone).ToBe(True);
+    Expect<Boolean>(C.CloseReceived and S.CloseReceived).ToBe(True);
+    Expect<Integer>(C.PeerCloseCode).ToBe(1000);
+    Expect<string>(C.CloseReason).ToBe('bye');
+    Expect<string>(C.PeerCloseReason).ToBe('');
+    Expect<string>(S.PeerCloseReason).ToBe('bye');
     Expect<Boolean>(C.Failed or S.Failed).ToBe(False);
   finally
     C.Free; S.Free; CS.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoClose.TestPeerCloseAtEveryCut;
+var
+  C: TWSProtocol;
+  Sink: TSink;
+  Wire: TBytes;
+  Cut: Integer;
+begin
+  Wire := Concat(
+    BuildFrame(WS_OP_TEXT, True, False, False, False, Bytes('OK'), 0),
+    BuildFrame(WS_OP_CLOSE, True, False, False, False, Bytes(#$03#$E8'bye'), 0));
+  for Cut := 0 to Length(Wire) do
+  begin
+    Sink := TSink.Create;
+    C := Hook(TWSProtocol.Create(wsrClient, NoDeflate), Sink);
+    try
+      if Cut > 0 then Expect<Boolean>(C.Ingest(@Wire[0], Cut)).ToBe(True);
+      if Cut < Length(Wire) then
+      begin
+        Expect<Boolean>(C.CloseReceived).ToBe(False);
+        Expect<Boolean>(C.Ingest(@Wire[Cut], Length(Wire) - Cut)).ToBe(True);
+      end;
+      Expect<Integer>(Sink.MsgCount).ToBe(1);
+      Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('OK'))).ToBe(True);
+      Expect<Boolean>(C.CloseReceived and C.CloseDone).ToBe(True);
+      Expect<Integer>(C.PeerCloseCode).ToBe(1000);
+      Expect<string>(C.PeerCloseReason).ToBe('bye');
+      Expect<Integer>(WireCloseCode(C)).ToBe(1000);
+    finally
+      C.Free;
+      Sink.Free;
+    end;
   end;
 end;
 
@@ -1246,6 +1288,7 @@ begin
   Test('valid UTF-8 close prefix and rejected invalid input', TestOutboundReason);
   Test('automatic Pong until peer Close', TestPingAfterLocalClose);
   Test('clean close handshake completes',      TestCleanClose);
+  Test('a final message and peer Close survive every cut', TestPeerCloseAtEveryCut);
   Test('close-code wire matrix',               TestCloseCodeMatrix);
   Test('one-byte close payload -> 1002',       TestOneByteClosePayload);
   Test('bad UTF-8 close reason -> 1007',       TestBadUtf8CloseReason);

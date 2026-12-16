@@ -108,7 +108,7 @@ begin
       'ping tolerated mid-stream');
 
     Cli.Close(1000, 'probe done');
-    Check(Cli.CloseCode = 1000, 'close echoed 1000');
+    Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000), 'close echoed 1000');
   except
     on E: Exception do
     begin

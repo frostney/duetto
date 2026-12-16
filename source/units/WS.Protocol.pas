@@ -100,6 +100,8 @@ type
     FCloseSent, FCloseReceived, FFailed, FDrain: Boolean;
     FCloseCode: Word;
     FCloseReason: string;
+    FPeerCloseCode: Word;
+    FPeerCloseReason: string;
 
     // Negotiation determines wire behavior. In lazy mode either codec
     // can still be nil when the extension is active.
@@ -219,6 +221,10 @@ type
     property Failed: Boolean read FFailed;
     property CloseSent: Boolean read FCloseSent;
     property CloseReceived: Boolean read FCloseReceived;
+    // Only a valid Close received on the wire sets these. A local
+    // decision or protocol error can also set CloseCode and CloseReason.
+    property PeerCloseCode: Word read FPeerCloseCode;
+    property PeerCloseReason: string read FPeerCloseReason;
     property CloseCode: Word read FCloseCode;
     property CloseReason: string read FCloseReason;
 
@@ -304,6 +310,7 @@ begin
   if AMaxMessage < 0 then AMaxMessage := 0;
   FMaxMessage := AMaxMessage;
   FCloseCode := 1005; // "no status received" until told otherwise
+  FPeerCloseCode := 1006; // no Close frame received (RFC 6455 §7.1.5)
 
   FDeflate := ADeflate;
   if FDeflate.Enabled and (not ALazyDeflate) then
@@ -704,6 +711,8 @@ begin
           if N > 0 then Move(P[2], Reason[1], N);
         end;
         FCloseReceived := True;
+        FPeerCloseCode := Code;
+        FPeerCloseReason := Reason;
         FDrain := True;
         if not FCloseSent then
         begin
