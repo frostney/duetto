@@ -231,8 +231,11 @@ type
       ATimeoutMs: Integer): TWSReadResult; overload;
 
     // Initiate the closing handshake, wait at most CloseTimeoutMs for the
-    // echo, then drop TCP regardless. Never raises on a dead connection;
-    // an exception from OnMessage during the wait propagates, after the
+    // echo, then drop TCP regardless. AReason must be valid UTF-8 (trimmed
+    // to a complete UTF-8 prefix within 123 bytes on the wire); invalid
+    // UTF-8 raises EWSClient before touching the connection or transport,
+    // leaving it open and usable. Never raises on a dead connection; an
+    // exception from OnMessage during the wait propagates, after the
     // socket and TLS session have been released.
     procedure Close(ACode: Word = 1000; const AReason: string = '');
 
@@ -1117,17 +1120,27 @@ begin
     // echo to the reads that follow, or to a later Close.
     if FOpen then
     begin
-      FProto.SendClose(ACode, AReason);
+      try
+        FProto.SendClose(ACode, AReason);
+      except
+        on E: EWSProtocol do raise EWSClient.Create(E.Message);
+      end;
       FlushOut;
     end;
     Exit;
   end;
   // CloseDone, not CloseSent: a close sent from inside OnMessage still
   // gets its bounded wait for the echo here.
+  // A rejected caller-supplied reason leaves the connection usable.
+  if FOpen and not FProto.CloseDone then
+    try
+      FProto.SendClose(ACode, AReason);
+    except
+      on E: EWSProtocol do raise EWSClient.Create(E.Message);
+    end;
   try
     if FOpen and not FProto.CloseDone then
     begin
-      FProto.SendClose(ACode, AReason); // no-op once a close went out
       FlushOut;
       AwaitCloseEcho; // an OnMessage raise unwinds through here
     end;

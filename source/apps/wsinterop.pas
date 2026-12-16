@@ -6317,6 +6317,8 @@ type
     ForceInvalidProto: Boolean;
     MidFragRejected: Boolean;
     OversizePingRejected: Boolean;
+    BadCloseRejected: Boolean;
+    RepeatBadCloseRejected: Boolean;
     HeaderMode: Integer; // 0=normal, 1=multi Set-Cookie, 2=reserved, 3=dup
     function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
     procedure HandleOpen(AConn: TWSConnection);
@@ -6397,6 +6399,23 @@ begin
       AConn.SendText(@RawByteString('cork-a')[1], 6);
       Sleep(250);
       AConn.SendText(@RawByteString('cork-b')[1], 6);
+    end
+    else if FragBody = 'bad-close-probe' then
+    begin
+      try
+        AConn.Close(1000, #$C3#$28);
+      except
+        on EWSProtocol do BadCloseRejected := True;
+      end;
+      if AConn.SendText(@RawByteString('still-open')[1], 10) then
+      begin
+        AConn.Close(1000, 'closing-ok');
+        try
+          AConn.Close(1000, #$C3#$28);
+        except
+          on EWSProtocol do RepeatBadCloseRejected := True;
+        end;
+      end;
     end
     else
       AConn.SendText(@FragBody[1], Length(FragBody));
@@ -6572,7 +6591,13 @@ begin
         (AsRaw(Data2) = 'cork-b'),
         Format('server-api: write corking buffers replies when MaxPendingOutput = 0 (first reply %d ms)',
           [CorkFirstMs]));
-      Cli_.Close(1000, 'done');
+      Cli_.SendText('bad-close-probe');
+      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'still-open') and
+        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrClosed) and
+        Host.BadCloseRejected and Host.RepeatBadCloseRejected and
+        (Cli_.CloseCode = 1000) and (Cli_.CloseReason = 'closing-ok'),
+        'server-api: invalid UTF-8 Close raises EWSProtocol on open and closing connections without tearing down');
     finally
       Cli_.Free;
     end;
@@ -6643,6 +6668,40 @@ type
       Len: NativeInt);
   end;
 
+  TClientBadCloseHandler = class
+  public
+    RejectedInHandler: Boolean;
+    StillOpenAfterReject: Boolean;
+    EchoedAfterReject: Boolean;
+    procedure HandleMsg(AClient: TWSClient; AText: Boolean; P: PByte;
+      Len: NativeInt);
+  end;
+
+procedure TClientBadCloseHandler.HandleMsg(AClient: TWSClient; AText: Boolean;
+  P: PByte; Len: NativeInt);
+var
+  Msg: RawByteString;
+begin
+  SetLength(Msg, Len);
+  if Len > 0 then Move(P^, Msg[1], Len);
+  if Msg = 'in-handler-bad-close' then
+  begin
+    try
+      AClient.Close(1000, #$C3#$28);
+    except
+      on EWSClient do RejectedInHandler := True;
+    end;
+    StillOpenAfterReject := AClient.Open;
+    if StillOpenAfterReject then
+      AClient.SendText('after-handler-bad-close');
+  end
+  else if Msg = 'after-handler-bad-close' then
+  begin
+    EchoedAfterReject := True;
+    AClient.Close(1000, 'handler-done');
+  end;
+end;
+
 function TClientApiHost.HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
 begin
   SeenOrigin := AContext.Request.Origin;
@@ -6662,6 +6721,7 @@ var
   Host: TClientApiHost;
   ApiPort: Word;
   Cli_: TWSClient;
+  CloseHandler: TClientBadCloseHandler;
   IsText, Rejected: Boolean;
   Data: TBytes;
   BadTls: TWSClientTls;
@@ -6711,7 +6771,30 @@ begin
         on EWSClient do Rejected := True;
       end;
       Check(Rejected, 'client-api: >125 B Ping raises EWSClient');
-      Cli_.Close(1000, 'done');
+      Rejected := False;
+      try
+        Cli_.Close(1000, #$C3#$28);
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected and Cli_.Open,
+        'client-api: invalid UTF-8 Close raises EWSClient and keeps connection open');
+      Cli_.SendText('after-bad-close');
+      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'after-bad-close'),
+        'client-api: connection stays usable after invalid UTF-8 Close');
+      CloseHandler := TClientBadCloseHandler.Create;
+      try
+        Cli_.OnMessage := CloseHandler.HandleMsg;
+        Cli_.SendText('in-handler-bad-close');
+        Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrClosed) and
+          CloseHandler.RejectedInHandler and CloseHandler.StillOpenAfterReject and
+          CloseHandler.EchoedAfterReject and (Cli_.CloseCode = 1000),
+          'client-api: invalid UTF-8 Close inside OnMessage raises EWSClient without dropping connection');
+      finally
+        Cli_.OnMessage := nil;
+        CloseHandler.Free;
+      end;
     finally
       Cli_.Free;
     end;

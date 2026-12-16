@@ -60,14 +60,21 @@ async def client_vs_wsecho(port):
         check(await ws.recv() == big, "py->duetto deflate 400 KB echo")
 
 # --------------------------------------------------- raw violations, direction 1
-def raw_handshake(port):
-    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+def raw_upgrade(s, version):
     s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
               b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-              b"Sec-WebSocket-Version: 13\r\n\r\n")
+              b"Sec-WebSocket-Version: " + version + b"\r\n\r\n")
     buf = b""
     while b"\r\n\r\n" not in buf:
-        buf += s.recv(4096)
+        part = s.recv(4096)
+        if not part:
+            raise EOFError("connection closed before the upgrade headers")
+        buf += part
+    return buf.split(b"\r\n\r\n", 1)[0]
+
+def raw_handshake(port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    buf = raw_upgrade(s, b"13")
     assert b"101" in buf.split(b"\r\n")[0]
     return s
 
@@ -91,6 +98,13 @@ def read_close_code(s):
         return -1
 
 def violations(port):
+    for version in (b"8", b"12"):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
+            headers = raw_upgrade(peer, version).lower().split(b"\r\n")
+            check(headers[0].startswith(b"http/1.1 400 ") and
+                  headers.count(b"sec-websocket-version: 13") == 1,
+                  f"unsupported version {version.decode()} advertises version 13")
+
     s = raw_handshake(port)
     s.sendall(b"\x81\x05hello")                      # unmasked client text
     check(read_close_code(s) == 1002, "raw unmasked frame -> 1002"); s.close()
