@@ -126,6 +126,31 @@ async def wsprobe_vs_python_server():
             sys.stdout.write(out.decode())
             check(proc.returncode == 0, f"duetto client vs python server ({label})")
 
+async def lazy_deflate_wsecho():
+    import websockets
+    bad = subprocess.run([WSECHO, "--no-deflate", "--lazy-deflate"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True)
+    check(bad.returncode != 0, "wsecho rejects --no-deflate --lazy-deflate")
+
+    srv = subprocess.Popen([WSECHO, "--port=0", "--quiet", "--lazy-deflate"],
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        port = int(srv.stdout.readline().split()[-1])
+        uri = f"ws://127.0.0.1:{port}/"
+        async with websockets.connect(uri, compression=None) as ws:
+            await ws.send("plain lazy")
+            check(await ws.recv() == "plain lazy",
+                  "py->duetto --lazy-deflate plain echo")
+        async with websockets.connect(uri) as ws:
+            big = "lazy deflate payload! " * 20000
+            await ws.send(big)
+            check(await ws.recv() == big,
+                  "py->duetto --lazy-deflate 440 KB echo")
+    finally:
+        srv.terminate()
+        srv.wait(timeout=5)
+
 async def main():
     server = subprocess.Popen([WSECHO, "--port=0", "--quiet"],
                               stdout=subprocess.PIPE, text=True)
@@ -134,8 +159,10 @@ async def main():
         await client_vs_wsecho(port)
         violations(port)
         await wsprobe_vs_python_server()
+        await lazy_deflate_wsecho()
     finally:
         server.terminate()
+        server.wait(timeout=5)
     print()
     print("cross-check: ALL PASSED" if failures == 0
           else f"cross-check: {failures} FAILURE(S)")

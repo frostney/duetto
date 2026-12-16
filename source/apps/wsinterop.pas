@@ -6524,10 +6524,9 @@ type
   TTrimProbeHost = class
   public
     ConnId: NativeUInt;
-    GotEcho: Boolean;
+    Captured, Checked: TEvent;
     CapBefore, CapAfter: NativeInt;
-    OversizeAfter: Boolean;
-    CheckedBefore, CheckedAfter: Boolean;
+    OversizeBefore, OversizeAfter: Boolean;
     procedure OnOpen(AConn: TWSConnection);
     procedure OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte; ALen: NativeInt);
     procedure ReadCapAfter(AConn: TWSConnection);
@@ -6541,36 +6540,40 @@ end;
 procedure TTrimProbeHost.OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
   ALen: NativeInt);
 begin
-  AConn.SendBinary(P, ALen);
+  if not AConn.SendBinary(P, ALen) then Exit;
   // Capture pre-idle capacity inside the message callback before the idle
   // trim clock can elapse under host scheduling jitter.
   CapBefore := AConn.Proto.MsgCapacity;
-  CheckedBefore := True;
-  GotEcho := True;
+  OversizeBefore := AConn.Proto.HasOversizeBuffers;
+  Captured.SetEvent;
 end;
 
 procedure TTrimProbeHost.ReadCapAfter(AConn: TWSConnection);
 begin
   CapAfter := AConn.Proto.MsgCapacity;
   OversizeAfter := AConn.Proto.HasOversizeBuffers;
-  CheckedAfter := True;
+  Checked.SetEvent;
 end;
 
-procedure RunIdleBufferTrimSection;
+procedure RunIdleBufferTrimCase(ACompressed: Boolean);
 var
   TrimSrvT: TServerThread;
   Host: TTrimProbeHost;
   Cli_: TWSClient;
   Big, Reply: TBytes;
   IsText: Boolean;
-  Waited: Integer;
+  Ready: Boolean;
   EchoDoneMs, PollElapsedMs: QWord;
   PollRes: TWSReadResult;
 begin
-  StressPhase := 'idle-trim section';
+  if ACompressed then StressPhase := 'compressed idle trim'
+  else StressPhase := 'idle trim';
   Host := TTrimProbeHost.Create;
+  Host.Captured := TEvent.Create(nil, True, False, '');
+  Host.Checked := TEvent.Create(nil, True, False, '');
   TrimSrvT := TServerThread.Create(True);
-  TrimSrvT.Srv := TWSServer.Create(0, False);
+  TrimSrvT.Srv := TWSServer.Create(0, ACompressed);
+  TrimSrvT.Srv.LazyDeflate := ACompressed;
   // Default keepalive/idle clocks stay off (0); only shorten the idle trim
   // window so the test completes in under a second.
   TrimSrvT.Srv.BufferTrimIdleMs := 200;
@@ -6582,11 +6585,16 @@ begin
     Cli_ := TWSClient.Create;
     try
       Cli_.BufferTrimIdleMs := 200;
-      Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]));
+      Cli_.LazyDeflate := ACompressed;
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]), ACompressed);
+      Check(Cli_.Deflate.Enabled = ACompressed,
+        'idle-trim: negotiated compression ' + BoolToStr(ACompressed, True));
       SetLength(Big, 600 * 1024);
       FillChar(Big[0], Length(Big), $5A);
       Cli_.SendBinary(@Big[0], Length(Big));
-      Check(Cli_.ReadMessage(IsText, Reply) and (Length(Reply) = Length(Big)),
+      Check((Cli_.ReadMessage(IsText, Reply, 5000) = wrrMessage) and
+        (not IsText) and (Length(Reply) = Length(Big)) and
+        CompareMem(@Reply[0], @Big[0], Length(Big)),
         'idle-trim: 600 KiB echo round-trip succeeded');
       EchoDoneMs := WSMonotonicMs;
       // A zero-timeout poll before the quiet window elapses must keep client
@@ -6595,13 +6603,15 @@ begin
       PollElapsedMs := WSMonotonicMs - EchoDoneMs;
       Check((PollRes = wrrTimeout) and
         ((PollElapsedMs >= QWord(Cli_.BufferTrimIdleMs)) or
-         (Cli_.Proto.HasOversizeBuffers and
-          (Cli_.Proto.MsgCapacity > 512 * 1024) and
-          (Cli_.Proto.OutCapacity > 512 * 1024))),
+         (Cli_.Proto.HasOversizeBuffers and (ACompressed or
+          ((Cli_.Proto.MsgCapacity > 512 * 1024) and
+           (Cli_.Proto.OutCapacity > 512 * 1024))))),
         Format('idle-trim: client 0 ms poll keeps >512 KiB buffers warm within quiet window (elapsed=%d ms, msg=%d, out=%d)',
           [PollElapsedMs, Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity]));
       // Server's FMsg capacity captured in OnMsg before the quiet window.
-      Check(Host.CheckedBefore and (Host.CapBefore > 512 * 1024),
+      Ready := Host.Captured.WaitFor(2000) = wrSignaled;
+      Check(Ready and Host.OversizeBefore and
+        (ACompressed or (Host.CapBefore > 512 * 1024)),
         Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
           [Host.CapBefore]));
       // After >2x BufferTrimIdleMs of silence (and client ReadMessage timeout),
@@ -6610,20 +6620,24 @@ begin
       Check(Cli_.ReadMessage(IsText, Reply, 550) = wrrTimeout,
         'idle-trim: client ReadMessage timed out during quiet window');
       Check((not Cli_.Proto.HasOversizeBuffers) and
-        (Cli_.Proto.MsgCapacity = 0) and (Cli_.Proto.OutCapacity = 0),
+        (ACompressed or ((Cli_.Proto.MsgCapacity = 0) and
+         (Cli_.Proto.OutCapacity = 0))),
         Format('idle-trim: client released idle >512 KiB buffers after quiet window (msg=%d, out=%d, oversize=%s)',
           [Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity,
            BoolToStr(Cli_.Proto.HasOversizeBuffers, True)]));
-      TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapAfter);
-      Waited := 0;
-      while (not Host.CheckedAfter) and (Waited < 2000) do
-      begin
-        Sleep(10);
-        Inc(Waited, 10);
-      end;
-      Check(Host.CheckedAfter and (Host.CapAfter = 0) and (not Host.OversizeAfter),
+      if Ready then TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapAfter);
+      Ready := Ready and (Host.Checked.WaitFor(2000) = wrSignaled);
+      Check(Ready and (Host.CapAfter = 0) and (not Host.OversizeAfter),
         Format('idle-trim: server released idle >512 KiB buffers with keepalive off (msg=%d, oversize=%s)',
           [Host.CapAfter, BoolToStr(Host.OversizeAfter, True)]));
+      if ACompressed then
+      begin
+        Cli_.SendBinary(@Big[0], 4096);
+        Check((Cli_.ReadMessage(IsText, Reply, 5000) = wrrMessage) and
+          (not IsText) and (Length(Reply) = 4096) and
+          CompareMem(@Reply[0], @Big[0], 4096),
+          'idle-trim: compressed echo after idle keeps the dictionary');
+      end;
       Cli_.Close(1000, '');
     finally
       Cli_.Free;
@@ -6634,6 +6648,8 @@ begin
     TrimSrvT.WaitFor;
     TrimSrvT.Srv.Free;
     TrimSrvT.Free;
+    Host.Checked.Free;
+    Host.Captured.Free;
     Host.Free;
   end;
 end;
@@ -6965,7 +6981,8 @@ begin
   RunServerPushSection(StressPhase);
   RunServerApiSection(StressPhase);
   RunClientApiSection(StressPhase);
-  RunIdleBufferTrimSection;
+  RunIdleBufferTrimCase(False);
+  RunIdleBufferTrimCase(True);
   RunChurnRssSection;
   RunServerTlsSection;
   RunStressSection;

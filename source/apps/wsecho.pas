@@ -4,7 +4,7 @@ program wsecho;
 // target shape (same contract as the Autobahn fuzzingclient peer and the
 // uWebSockets load_test server: echo every data message verbatim).
 //
-//   wsecho [--port=9001] [--bind=ADDRESS] [--no-deflate] [--quiet]
+//   wsecho [--port=9001] [--bind=ADDRESS] [--no-deflate|--lazy-deflate] [--quiet]
 //          [--pkcs12=FILE [--pkcs12-pass-file=PATH]]
 //   wsecho --pkcs12=FILE   (WSECHO_PKCS12_PASS set by a supervisor)
 //   wsecho --pkcs12=FILE --pkcs12-pass=SECRET   (insecure, see below)
@@ -58,7 +58,7 @@ uses
   WS.Protocol, WS.Server, WS.Transport;
 
 const
-  UsageLine = '[--port=N] [--bind=ADDRESS] [--no-deflate] [--quiet] ' +
+  UsageLine = '[--port=N] [--bind=ADDRESS] [--no-deflate|--lazy-deflate] [--quiet] ' +
     '[--pkcs12=FILE [--pkcs12-pass-file=PATH | --pkcs12-pass=SECRET]]';
   PassphraseEnvironmentName = 'WSECHO_PKCS12_PASS';
   // Upper bound on a passphrase file, in bytes. Real passphrases are far
@@ -223,7 +223,7 @@ end;
 var
   PortOpt: TIntegerOption;
   BindOpt, Pkcs12Opt, Pkcs12PassOpt, Pkcs12PassFileOpt: TStringOption;
-  NoDeflateOpt, QuietOpt, HelpOpt: TFlagOption;
+  NoDeflateOpt, LazyDeflateOpt, QuietOpt, HelpOpt: TFlagOption;
   Options: TOptionArray;
   Positionals: TStringList;
   Srv: TWSServer;
@@ -237,6 +237,8 @@ begin
     'Listen port; 0 binds an ephemeral port (default 9001)');
   NoDeflateOpt := TFlagOption.Create('no-deflate',
     'Refuse permessage-deflate during negotiation');
+  LazyDeflateOpt := TFlagOption.Create('lazy-deflate',
+    'Allocate negotiated compression codecs on first use in each direction');
   QuietOpt := TFlagOption.Create('quiet',
     'Suppress per-connection logging');
   Pkcs12Opt := TStringOption.Create('pkcs12',
@@ -251,7 +253,7 @@ begin
     'Passphrase for --pkcs12 on the command line (insecure: visible ' +
     'in ps and shell history)');
   HelpOpt := TFlagOption.Create('help', 'Show this help and exit');
-  Options := TOptionArray.Create(PortOpt, BindOpt, NoDeflateOpt, QuietOpt,
+  Options := TOptionArray.Create(PortOpt, BindOpt, NoDeflateOpt, LazyDeflateOpt, QuietOpt,
     Pkcs12Opt, Pkcs12PassFileOpt, Pkcs12PassOpt, HelpOpt);
 
   Positionals := nil;
@@ -268,6 +270,8 @@ begin
           [Positionals[0]]);
       if BindOpt.Present and (BindOpt.ValueOr('') = '') then
         raise TParseError.Create('--bind needs an address');
+      if NoDeflateOpt.Present and LazyDeflateOpt.Present then
+        raise TParseError.Create('--no-deflate and --lazy-deflate are mutually exclusive');
       PassphraseSource := ResolvePassphraseSource(Pkcs12Opt, Pkcs12PassOpt,
         Pkcs12PassFileOpt);
       if Pkcs12Opt.Present and (Pkcs12Opt.ValueOr('') = '') then
@@ -306,6 +310,7 @@ begin
     Echo.Quiet := QuietOpt.Present;
     try
       Srv.OnMessage := Echo.OnMsg;
+      Srv.LazyDeflate := LazyDeflateOpt.Present;
       if not QuietOpt.Present then
         Srv.OnOpen := Echo.OnOpen;
       WriteLn('listening on ', Srv.Port);

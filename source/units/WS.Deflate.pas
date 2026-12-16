@@ -37,9 +37,11 @@ type
       out AOut: TBytes): Boolean;
     // Compress into the deflater's reusable scratch buffer (zero
     // steady-state heap allocation on the hot send path). AOutPtr is
-    // valid until the next CompressTo / CompressMessage / Destroy call.
+    // valid until the next compression, TrimScratch or Destroy call.
     function CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
       out AOutLen: NativeInt): Boolean;
+    function HasOversizeScratch: Boolean; inline;
+    procedure TrimScratch;
   end;
 
   TWSInflater = class
@@ -51,6 +53,7 @@ type
     FOutSize: NativeInt;
     FMaxOut: NativeInt;
     FOutLimit: NativeInt;
+    FPreviousLarge: Boolean;
     function Pump(P: PByte; ALen: NativeInt): Boolean;
     procedure ClearWindow;
   public
@@ -63,6 +66,9 @@ type
     function Feed(P: PByte; ALen: NativeInt): Boolean;
     // Message complete: append the 0x00 0x00 0xFF 0xFF tail and flush.
     function Finish: Boolean;
+    // Call TrimScratch only between messages, after releasing OutData.
+    function HasOversizeScratch: Boolean; inline;
+    procedure TrimScratch;
     property OutData: TBytes read FOut;
     property OutSize: NativeInt read FOutSize;
   end;
@@ -95,6 +101,16 @@ begin
   inherited;
 end;
 
+function TWSDeflater.HasOversizeScratch: Boolean;
+begin
+  Result := Length(FBuf) > DeflateShrinkFloor;
+end;
+
+procedure TWSDeflater.TrimScratch;
+begin
+  if HasOversizeScratch then FBuf := nil;
+end;
+
 function TWSDeflater.CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
   out AOutLen: NativeInt): Boolean;
 var
@@ -114,6 +130,7 @@ begin
   // therefore context takeover — is unaffected by skipping zlib.
   if ALen = 0 then
   begin
+    TrimScratch;
     if Length(FBuf) = 0 then SetLength(FBuf, 64);
     FBuf[0] := $00;
     AOutPtr := @FBuf[0];
@@ -123,9 +140,8 @@ begin
 
   // deflateBound-ish: worst case for incompressible data plus flush tail.
   Cap := ALen + (ALen shr 8) + 64;
-  if (Length(FBuf) > DeflateShrinkFloor) and (Cap <= DeflateShrinkFloor) then
-    SetLength(FBuf, Cap)
-  else if Cap > Length(FBuf) then
+  if Cap <= DeflateShrinkFloor then TrimScratch;
+  if Cap > Length(FBuf) then
     SetLength(FBuf, Cap)
   else
     Cap := Length(FBuf);
@@ -206,7 +222,7 @@ begin
   // AWindowBits stays in the signature for the negotiated value.
   FLive := inflateInit2(FStrm, -15) = Z_OK;
   ClearWindow;
-  SetLength(FOut, 4096);
+  SetLength(FOut, InflaterInitialCap);
 end;
 
 // paszlib is zlib 1.1-era inflate: its sliding window is GetMem'd, never
@@ -231,12 +247,30 @@ begin
   inherited;
 end;
 
-procedure TWSInflater.BeginMessage;
+function TWSInflater.HasOversizeScratch: Boolean;
 begin
+  Result := Length(FOut) > DeflateShrinkFloor;
+end;
+
+procedure TWSInflater.TrimScratch;
+begin
+  FPreviousLarge := False;
+  if not HasOversizeScratch then Exit;
   FOutSize := 0;
-  // Release a spike allocation once the previous message has been delivered.
-  if Length(FOut) > DeflateShrinkFloor then
-    SetLength(FOut, InflaterInitialCap);
+  FOut := nil;
+  SetLength(FOut, InflaterInitialCap);
+end;
+
+procedure TWSInflater.BeginMessage;
+var
+  Large: Boolean;
+begin
+  // Drop a one-off spike at the next message. Two consecutive large
+  // outputs establish a run worth keeping warm until small traffic or idle.
+  Large := FOutSize > DeflateShrinkFloor;
+  if not (Large and FPreviousLarge) then TrimScratch;
+  FPreviousLarge := Large;
+  FOutSize := 0;
 end;
 
 function TWSInflater.Pump(P: PByte; ALen: NativeInt): Boolean;

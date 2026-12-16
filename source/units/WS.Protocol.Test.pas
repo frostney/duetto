@@ -160,6 +160,18 @@ type
     procedure TestByteByByteCompressed;
     procedure TestCompressedExactCap;
     procedure TestCompressedContinuationOverCapWire;
+    procedure TestTrimCompressed;
+    procedure TestLazyDirections;
+  end;
+
+  TTrimSink = class
+  public
+    Proto: TWSProtocol;
+    Payload: TBytes;
+    Calls: Integer;
+    Intact: Boolean;
+    procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
   end;
 
 const
@@ -897,7 +909,7 @@ end;
 // Run the REAL handshake to get both sides' negotiated params, then build
 // the two protocols from them — no hand-assembled TWSDeflateParams.
 procedure NegotiatedPair(out C, S: TWSProtocol;
-  AServerMax: NativeInt = 16 * 1024 * 1024);
+  AServerMax: NativeInt = 16 * 1024 * 1024; ALazy: Boolean = False);
 var
   Key, Req, Resp, Err: string;
   HS: TWSServerHandshake;
@@ -910,8 +922,8 @@ begin
   Resp := ServerBuildResponse(HS);
   if not ClientParseResponse(Resp, Key, True, CD, Err) then
     raise Exception.Create('client parse failed: ' + Err);
-  C := TWSProtocol.Create(wsrClient, CD);
-  S := TWSProtocol.Create(wsrServer, HS.Deflate, AServerMax);
+  C := TWSProtocol.Create(wsrClient, CD, WS_DEFAULT_MAX_MESSAGE, ALazy);
+  S := TWSProtocol.Create(wsrServer, HS.Deflate, AServerMax, ALazy);
 end;
 
 procedure TProtoDeflate.TestNegotiatedRoundTrip;
@@ -1407,6 +1419,8 @@ begin
   Test('byte-by-byte compressed ingest',       TestByteByByteCompressed);
   Test('inflated size exactly at cap ok, +1 -> 1009', TestCompressedExactCap);
   Test('compressed CONT frame longer than the cap still inflates', TestCompressedContinuationOverCapWire);
+  Test('idle trim keeps borrowed and incomplete inflate output intact', TestTrimCompressed);
+  Test('lazy codecs honor RSV1, masking, gather exclusion and the message cap', TestLazyDirections);
 end;
 
 // AIncompressible: xorshift bytes, which deflate cannot shrink, so the
@@ -1428,6 +1442,103 @@ begin
     end
     else
       Result[I] := Byte(Ord('A') + (I mod 7));
+end;
+
+procedure TTrimSink.OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+begin
+  Inc(Calls);
+  Proto.TrimBuffers;
+  Intact := Proto.HasOversizeBuffers and (not AText) and
+    (ALen = Length(Payload)) and CompareMem(P, @Payload[0], ALen);
+end;
+
+procedure TTrimSink.OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
+begin
+  OnMsg(AText, P, ALen);
+  Intact := Intact and AFirst and AFinal;
+end;
+
+procedure TProtoDeflate.TestTrimCompressed;
+const
+  Size = 600 * 1024;
+var
+  C, S: TWSProtocol;
+  Sink: TTrimSink;
+  Buf: TBytes;
+  Fragments: Boolean;
+  N: NativeInt;
+begin
+  for Fragments := False to True do
+  begin
+    NegotiatedPair(C, S, Size, True);
+    Sink := TTrimSink.Create;
+    Sink.Proto := S;
+    Sink.Payload := CapPayload(Size, False);
+    try
+      if Fragments then S.OnFragment := Sink.OnFrag else S.OnMessage := Sink.OnMsg;
+      C.SendBinary(@Sink.Payload[0], Size);
+      N := C.OutPending;
+      SetLength(Buf, N);
+      Move(C.OutPtr^, Buf[0], N);
+      C.OutConsume(N);
+      // Only the two codecs are large. The compressed wire is tiny.
+      Expect<Boolean>((N < 8192) and C.HasOversizeBuffers).ToBe(True);
+      C.TrimBuffers;
+      Expect<Boolean>(C.HasOversizeBuffers).ToBe(False);
+      Expect<Boolean>(S.Ingest(@Buf[0], N - 1)).ToBe(True);
+      S.TrimBuffers;
+      Expect<Boolean>(S.HasOversizeBuffers).ToBe(True);
+      Expect<Boolean>(S.Ingest(@Buf[N - 1], 1)).ToBe(True);
+      Expect<Boolean>(Sink.Intact and (Sink.Calls = 1)).ToBe(True);
+      S.TrimBuffers;
+      Expect<Boolean>(S.HasOversizeBuffers).ToBe(False);
+      // A takeover reference after both peers trim still resolves.
+      C.SendBinary(@Sink.Payload[0], Size);
+      Wire(C, S);
+      Expect<Boolean>(Sink.Intact and (Sink.Calls = 2)).ToBe(True);
+    finally
+      C.Free;
+      S.Free;
+      Sink.Free;
+    end;
+  end;
+end;
+
+procedure TProtoDeflate.TestLazyDirections;
+var
+  C, S: TWSProtocol;
+  CS, SS: TSink;
+  Hdr: TWSFrameHeaderBuf;
+  Msg: TBytes;
+begin
+  NegotiatedPair(C, S, 256, True);
+  CS := TSink.Create;
+  SS := TSink.Create;
+  try
+    Hook(C, CS);
+    Hook(S, SS);
+    Expect<Integer>(S.DirectHeader(False, 2048, Hdr)).ToBe(0);
+    Msg := CapPayload(2048, False);
+    S.SendBinary(@Msg[0], Length(Msg));
+    Expect<Boolean>((S.OutPtr^ and $40) <> 0).ToBe(True);
+    Wire(S, C);
+    Expect<Boolean>(SameBytes(CS.LastMsg, Msg)).ToBe(True);
+    C.SendBinary(@Msg[0], 256);
+    Expect<Boolean>(((C.OutPtr^ and $40) <> 0) and
+      ((C.OutPtr[1] and $80) <> 0)).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>((Length(SS.LastMsg) = 256) and
+      CompareMem(@SS.LastMsg[0], @Msg[0], 256)).ToBe(True);
+    C.SendBinary(@Msg[0], 257);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed and (SS.MsgCount = 1)).ToBe(True);
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1009);
+  finally
+    CS.Free;
+    SS.Free;
+    C.Free;
+    S.Free;
+  end;
 end;
 
 procedure TProtoDeflate.TestCompressedExactCap;

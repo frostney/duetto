@@ -112,6 +112,21 @@ The 16 KiB request header cap is fixed. A client whose upgrade request
 carries a larger header block, for example through large cookies a proxy
 forwards, gets `431 Request Header Fields Too Large`.
 
+## Compression and idle memory
+
+`wsecho` allocates compression state when a peer negotiates it. This
+keeps setup work out of the first message. For a large mostly idle
+population try `--lazy-deflate`, or set `LazyDeflate := True` before
+opening connections in the server or client. Each direction then pays
+its own allocation cost on first use. Once every peer has sent and
+received compressed data, either mode uses about the same memory.
+See the [Linux measurements](comparison.md#compression-on-linux-arm64).
+
+To disable negotiation altogether, use `wsecho --no-deflate`. Combining
+it with `--lazy-deflate` is an error. `BufferTrimIdleMs` controls the
+quiet window for releasing large scratch buffers in either mode.
+Trimming retains the dictionary required by the next message.
+
 ## Runtime dependencies
 
 Plain `ws://` deployments have none beyond the C runtime — the epoll,

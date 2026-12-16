@@ -77,8 +77,27 @@ Build in release mode first (`lwpt build --mode release`); a dev build
 keeps range and overflow checks on, and `wsbench`'s banner says which
 one is running.
 
-- `./build/wsbench` — component benchmarks per layer plus the
-  in-process protocol round trip (no sockets).
+- `./build/wsbench` measures components and a socket-free round trip.
+  It compresses an ordered stream with and without context takeover,
+  checks the decoded bytes of all 201 messages and primes a fresh
+  inflater with message zero before timing the remaining 200. The
+  round trip checks both callback payloads before timing and echoes
+  the received bytes. Byte rates use binary units.
+- `tools/codecbench.py` measures server resident memory and echo
+  latency on Linux loopback. Use Python 3.11+ with `websockets==17.1`.
+  Raise the open-file limit above the connection count and allow several
+  GiB for each process at 10,000 connections. It starts a fresh local
+  `wsecho` for each trial, alternates the order within pairs, and emits
+  one JSON record per process. The `--plain` control disables compression.
+  With `--burst` the first payload is 2 MiB and the next comes after
+  six idle seconds. Both echoes must match byte for byte.
+
+  ```sh
+  SERVER_CPU=2 CLIENT_CPU=4 python3 tools/codecbench.py --connections 10000 --pairs 4
+  SERVER_CPU=2 CLIENT_CPU=4 python3 tools/codecbench.py --connections 10000 --plain
+  SERVER_CPU=2 CLIENT_CPU=4 python3 tools/codecbench.py --connections 32 --burst --pairs 3
+  ```
+
 - `tools/benchmatrix.sh` — uWebSockets `load_test` (100 connections)
   against duetto's `wsecho`, the tungstenite echo in `tools/rust-echo`,
   and the Python `websockets` echo in `tools/pyecho.py`, then a

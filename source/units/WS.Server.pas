@@ -317,6 +317,7 @@ type
   private
     FTransport: TWSTransport;
     FAllowDeflate: Boolean;
+    FLazyDeflate: Boolean;
     FMaxMessage: NativeInt;
     FRegistry: array of TWSConnection;
     FRegistryCount: Integer;
@@ -422,6 +423,9 @@ type
     // The first client-offered token present in AProtocols is selected
     // automatically (OnUpgradeRequest may override SelectedProtocol).
     procedure SetProtocols(const AProtocols: array of string);
+    // Set before Start for mostly idle connections. The first compressed
+    // message in each direction pays the setup cost. Default False.
+    property LazyDeflate: Boolean read FLazyDeflate write FLazyDeflate;
 
     // Thread-safe ID-addressed cross-thread hand-off. Unlike Conn.Post,
     // callers need only store the NativeUInt Conn.Id (no raw pointer
@@ -1565,7 +1569,7 @@ begin
       // non-upgrade path — ServerParseRequest negotiates only for a
       // validated upgrade — so this throwaway protocol object
       // allocates no deflater; it is here purely for the out queue.
-      AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+      AConn.FProto := TWSProtocol.Create(wsrServer, Default(TWSDeflateParams), FMaxMessage);
       AConn.FProto.QueueRaw(@Resp[1], Length(Resp));
       AConn.FHsBuf := '';
       DrainThenDrop(AConn); // drop as soon as the response drains
@@ -1618,7 +1622,7 @@ begin
       // Same backpressure path as OnPlainRequest answers: queue the 403
       // through the protocol out buffer and drop once it drains. A bare
       // SubmitSend + DropConn can truncate under OnSendReady deferral.
-      AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+      AConn.FProto := TWSProtocol.Create(wsrServer, Default(TWSDeflateParams), FMaxMessage);
       AConn.FProto.QueueRaw(@Resp[1], Length(Resp));
       AConn.FHsBuf := '';
       DrainThenDrop(AConn);
@@ -1631,7 +1635,7 @@ begin
   end;
 
   AConn.FHandshake := HS;
-  AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+  AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage, FLazyDeflate);
   AConn.FProto.OnMessage := AConn.ProtoMessage;
   if Assigned(FOnFragment) then
     AConn.FProto.OnFragment := AConn.ProtoFragment;
