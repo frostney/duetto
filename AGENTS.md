@@ -86,6 +86,10 @@ rule may live in one.
 
 ## Safety / Boundaries
 
+- Follow the [release flow](docs/deployment.md#release-flow) during
+  `/create-release`. Create the local tag only through
+  `python3 tools/release_gate.py <merge-sha> --tag <version>`.
+
 - Never commit generated state: `build/`, `tests/autobahn/reports/`,
   `reports-macos/`, `.lwpt/tmp/`, `.lwpt/sessions/`, `.lwpt/workers/`,
   `.lwpt/install.lock`.

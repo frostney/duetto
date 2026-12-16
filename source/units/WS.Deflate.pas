@@ -54,6 +54,8 @@ type
     FMaxOut: NativeInt;
     FOutLimit: NativeInt;
     FPreviousLarge: Boolean;
+    FWindowStart: Cardinal;
+    function RestartBlocks: Boolean;
     function Pump(P: PByte; ALen: NativeInt): Boolean;
     procedure ClearWindow;
   public
@@ -215,7 +217,7 @@ begin
     FOutLimit := AMaxOut;
   FillChar(FStrm, SizeOf(FStrm), 0);
   // Always inflate with the full 32 KB window. The negotiated
-  // *_max_window_bits (9..15) bounds the peer's compressor, not what a
+  // *_max_window_bits (8..15) bounds the peer's compressor, not what a
   // hostile stream may encode: deflate distances reach 32768 regardless,
   // and paszlib wraps a distance beyond a smaller window to memory before
   // the allocation. With 32 KB no distance can leave the window.
@@ -235,10 +237,30 @@ procedure TWSInflater.ClearWindow;
 var
   B: pInflate_blocks_state;
 begin
+  FWindowStart := 0;
   if (not FLive) or (FStrm.state = nil) then Exit;
   B := FStrm.state^.blocks;
   if (B = nil) or (B^.window = nil) then Exit;
   FillChar(B^.window^, B^.zend - B^.window, 0);
+end;
+
+// RFC 7692 §7.2.1 permits another byte-aligned block after BFINAL.
+// FPC 3.2.2 zinflate drains the window, returns any unused input, and
+// rewinds both window pointers on Z_STREAM_END. The bytes remain in
+// the ring. Restart at the drained cursor so later back-references can
+// still reach them, including earlier messages with context takeover.
+function TWSInflater.RestartBlocks: Boolean;
+var
+  B: pInflate_blocks_state;
+  Size: Cardinal;
+begin
+  B := FStrm.state^.blocks;
+  Size := B^.zend - B^.window;
+  FWindowStart := (FWindowStart + FStrm.total_out mod Size) mod Size;
+  Result := inflateReset(FStrm) = Z_OK;
+  if not Result then Exit;
+  B^.write := B^.window + FWindowStart;
+  B^.read := B^.write;
 end;
 
 destructor TWSInflater.Destroy;
@@ -292,11 +314,10 @@ begin
     FStrm.next_out := @FOut[FOutSize];
     FStrm.avail_out := Length(FOut) - FOutSize;
     R := inflate(FStrm, Z_SYNC_FLUSH);
-    // Z_STREAM_END means the peer set BFINAL inside a permessage-deflate
-    // stream — out of contract, treat as corrupt.
-    if (R <> Z_OK) and (R <> Z_BUF_ERROR) then Exit;
+    if (R <> Z_OK) and (R <> Z_BUF_ERROR) and (R <> Z_STREAM_END) then Exit;
     FOutSize := Length(FOut) - FStrm.avail_out;
     if FOutSize > FMaxOut then Exit;
+    if (R = Z_STREAM_END) and not RestartBlocks then Exit;
     // Drive the loop on output space, never on input alone: inflate can
     // swallow every input byte into its 32 KB window while decoded bytes
     // are still queued behind a full output buffer. A full buffer means
@@ -319,7 +340,11 @@ function TWSInflater.Finish: Boolean;
 var
   Tail: array[0..3] of Byte;
 begin
-  if not FLive then Exit(False);
+  // The peer supplies the header of an empty stored block. Only its
+  // four length bytes may be missing. Never use the synthetic tail to
+  // finish a truncated Huffman stream or an incomplete final block.
+  if not FLive or (inflateSyncPoint(FStrm) <> 1) or
+     (FStrm.state^.blocks^.bitk <> 0) then Exit(False);
   Move(DeflateTail, Tail, 4);
   Result := Pump(@Tail[0], 4);
   if Result and FNoTakeover then

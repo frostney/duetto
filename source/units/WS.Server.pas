@@ -187,7 +187,11 @@ type
     // the connection was dropped (freed before Close returns, or right
     // after the current OnMessage/OnOpen/Post delivery unwinds) — do not
     // touch the reference again. True = still alive, including the
-    // no-op case where the connection was not open to begin with.
+    // no-op case where the connection is already closing or not open.
+    // AReason must be valid UTF-8 (trimmed to a complete UTF-8 prefix
+    // within 123 bytes on the wire); invalid UTF-8 raises EWSProtocol
+    // without altering connection state on open and already-closing
+    // connections alike.
     function Close(ACode: Word = 1000; const AReason: string = ''): Boolean;
     // Runs AProc on this connection's callback context with the same
     // guarantees as OnMessage (ADR-0003): serialized with the
@@ -1077,7 +1081,9 @@ begin
     FTrimDue := 0;
     ArmDeadline(FServer.FCloseTimeoutMs);
     Result := FServer.FlushConn(Self);
-  end;
+  end
+  else if (FProto <> nil) and FProto.CloseSent then
+    FProto.SendClose(ACode, AReason);
 end;
 
 { TWSServer }
@@ -1575,7 +1581,7 @@ begin
       DrainThenDrop(AConn); // drop as soon as the response drains
       Exit;
     end;
-    Resp := ServerBuildReject(400, HS.Failure);
+    Resp := ServerBuildReject(400, HS.Failure, HS.UnsupportedVersion);
     AConn.FTConn.SubmitSend(@Resp[1], Length(Resp)); // best effort
     Exit(DropConn(AConn));
   end;

@@ -15,12 +15,19 @@
    regenerate the changelog (`git-cliff --tag <version> -o CHANGELOG.md`).
    Changelog lands **before** the tag so the tagged commit contains it
    (the `/create-release` skill's ordering). Squash-merge it.
-3. Tag the merge commit `<version>` (annotated, unprefixed) and push
-   the tag. Pushing it triggers
-   [release.yml](../.github/workflows/release.yml), which checks that the
-   tag matches `version` in `lwpt.toml` and publishes the GitHub Release
-   with that version's `CHANGELOG.md` section as its notes. Do not create
-   the Release by hand.
+3. Fetch the merged commit and wait for its **main push** CI run. Before
+   tagging, run `python3 tools/release_gate.py <merge-sha> --tag <version>`
+   with Python 3.11+ and an authenticated GitHub CLI. Supply the full
+   40-character merge SHA. This checks all six platforms, both Linux
+   Autobahn directions and the native macOS suite on that exact commit.
+   A missing, skipped or unsuccessful required result blocks tag creation.
+   The command verifies the manifest and creates the annotated local tag.
+4. Push just that tag with `git push origin refs/tags/<version>`.
+   Consumers can resolve it immediately. The
+   [release workflow](../.github/workflows/release.yml) repeats the CI
+   check on the commit the tag resolves to, verifies the manifest and
+   publishes the GitHub Release with the generated changelog section.
+   Do not create the Release by hand.
 
 If wording in the changelog is wrong, fix the underlying commit message
 convention going forward and regenerate — entries are not hand-edited.
