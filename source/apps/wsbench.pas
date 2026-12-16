@@ -2,13 +2,13 @@ program wsbench;
 
 // Component benchmarks for every duetto layer, bottom-up:
 //
-//   masking      — naive byte loop vs UInt64 XOR vs SSE2 (GB/s)
+//   masking      — naive byte loop vs UInt64 XOR vs SSE2 (GiB/s)
 //   payload copy — RTL Move vs MovePayload at 1 KiB / 16 KiB / 256 KiB,
 //                  and copy-then-unmask vs the fused ApplyMaskCopy
 //   frame parse  — ParseFrameHeader over a packed stream (frames/s)
 //   utf-8        — fast-path Utf8Advance vs pure-DFA, ASCII + multibyte
 //   handshake    — ServerParseRequest + ServerBuildResponse (ops/s)
-//   deflate      — RFC 7692 compress / inflate (MB/s)
+//   deflate      — RFC 7692 compress / inflate (MiB/s)
 //   protocol     — two TWSProtocol machines piped back-to-back: a full
 //                  in-process echo round-trip per iteration, masking,
 //                  parsing, validating and unmasking on both sides.
@@ -43,7 +43,7 @@ var
 
 // Microseconds. SysUtils.Now ticks in whole milliseconds, which turned a
 // 10-19 ms masking pass into a reading quantised to whole-millisecond
-// steps (100 / 90.9 / 55.6 GB/s); these clocks resolve to a microsecond
+// steps (100 / 90.9 / 55.6 GiB/s); these clocks resolve to a microsecond
 // or better, and are monotonic on Linux, macOS and Windows (a clock step
 // must not stretch or cut a timed loop); other Unixes fall back to
 // gettimeofday.
@@ -88,7 +88,7 @@ end;
 type
   TMaskProc = procedure(P: PByte; ALen: PtrUInt; ARotKey: UInt32);
 
-// Repeats AProc over the whole buffer until MaskSecs has passed; GB/s.
+// Repeats AProc over the whole buffer until MaskSecs has passed; GiB/s.
 function TimeMask(AProc: TMaskProc; ABuf: PByte; ASize: PtrUInt): Double;
 var
   T, Deadline: Int64;
@@ -165,7 +165,7 @@ begin
   ApplyMaskCopy(ASrc, ADst, ALen, BenchMaskKey, 0);
 end;
 
-// Repeats AProc over ASize bytes until MaskSecs has passed; GB/s.
+// Repeats AProc over ASize bytes until MaskSecs has passed; GiB/s.
 function TimeCopy(AProc: TCopyProc; ASrc, ADst: PByte; ASize: PtrUInt): Double;
 var
   T, Deadline, Reps: Int64;
@@ -214,13 +214,13 @@ begin
   for I := 0 to High(Sizes) do
   begin
     TimePair(RtlMove, MovePayloadProc, PByte(Src), PByte(Dst), Sizes[I], GbA, GbB);
-    WriteLn(Format('%7d B : RTL Move %6.1f GB/s   MovePayload %6.1f GB/s',
+    WriteLn(Format('%7d B : RTL Move %6.1f GiB/s   MovePayload %6.1f GiB/s',
       [Sizes[I], GbA, GbB]));
   end;
   for I := 0 to High(Sizes) do
   begin
     TimePair(CopyThenMask, MaskCopyProc, PByte(Src), PByte(Dst), Sizes[I], GbA, GbB);
-    WriteLn(Format('%7d B : copy+unmask %6.1f GB/s   ApplyMaskCopy %6.1f GB/s',
+    WriteLn(Format('%7d B : copy+unmask %6.1f GiB/s   ApplyMaskCopy %6.1f GiB/s',
       [Sizes[I], GbA, GbB]));
   end;
 end;
@@ -305,17 +305,17 @@ begin
   T := Now64;
   for R := 1 to REPS do begin St := 0; Utf8Advance(St, PByte(Ascii), SIZE); end;
   Secs := (Now64 - T) / MicrosPerSec;
-  WriteLn(Format('ascii fast-path : %8.2f GB/s', [SIZE / 1073741824.0 * REPS / Secs]));
+  WriteLn(Format('ascii fast-path : %8.2f GiB/s', [SIZE / 1073741824.0 * REPS / Secs]));
 
   T := Now64;
   for R := 1 to REPS do begin St := 0; Utf8AdvanceDFA(St, PByte(Ascii), SIZE); end;
   Secs := (Now64 - T) / MicrosPerSec;
-  WriteLn(Format('ascii pure DFA  : %8.2f GB/s', [SIZE / 1073741824.0 * REPS / Secs]));
+  WriteLn(Format('ascii pure DFA  : %8.2f GiB/s', [SIZE / 1073741824.0 * REPS / Secs]));
 
   T := Now64;
   for R := 1 to REPS do begin St := 0; Utf8Advance(St, PByte(Multi), SIZE); end;
   Secs := (Now64 - T) / MicrosPerSec;
-  WriteLn(Format('mixed cjk/ascii : %8.2f GB/s', [SIZE / 1073741824.0 * REPS / Secs]));
+  WriteLn(Format('mixed cjk/ascii : %8.2f GiB/s', [SIZE / 1073741824.0 * REPS / Secs]));
 end;
 
 procedure BenchHandshake;
@@ -342,48 +342,86 @@ begin
     [N / 1e3 / Secs, Secs * 1e6 / N]));
 end;
 
-procedure BenchDeflate;
+procedure BenchDeflateMode(const AMsg: RawByteString; ANoTakeover: Boolean);
 const
-  REPS = 200;
+  Reps = 200;
 var
-  Msg: RawByteString;
   I: Integer;
   Defl: TWSDeflater;
   Infl: TWSInflater;
-  Z: TBytes;
-  T: Int64;
-  Secs: Double;
+  Blocks: array[0..Reps] of TBytes;
+  T, Bytes: Int64;
+  DeflateSecs, InflateSecs: Double;
+
+  procedure Decode(AIndex: Integer);
+  begin
+    Infl.BeginMessage;
+    if not Infl.Feed(PByte(Blocks[AIndex]), Length(Blocks[AIndex])) or
+       not Infl.Finish then Halt(9);
+  end;
+
+begin
+  if ANoTakeover then WriteLn('no context takeover')
+  else WriteLn('context takeover');
+  Defl := TWSDeflater.Create(15, ANoTakeover);
+  try
+    if not Defl.CompressMessage(@AMsg[1], Length(AMsg), Blocks[0]) then Halt(9);
+    T := Now64;
+    for I := 1 to Reps do
+      if not Defl.CompressMessage(@AMsg[1], Length(AMsg), Blocks[I]) then Halt(9);
+    DeflateSecs := (Now64 - T) / MicrosPerSec;
+  finally
+    Defl.Free;
+  end;
+
+  // A takeover block may refer to any of its predecessors. Verify
+  // every block in sequence before timing a fresh decoder on that input.
+  Bytes := 0;
+  Infl := TWSInflater.Create(15, ANoTakeover, 64 * 1024 * 1024);
+  try
+    for I := 0 to Reps do
+    begin
+      Decode(I);
+      if (Infl.OutSize <> Length(AMsg)) or
+         not CompareMem(Infl.OutData, @AMsg[1], Length(AMsg)) then
+      begin
+        WriteLn(StdErr, 'inflate mismatch at message ', I);
+        Halt(9);
+      end;
+      if I > 0 then Inc(Bytes, Length(Blocks[I]));
+    end;
+  finally
+    Infl.Free;
+  end;
+
+  Infl := TWSInflater.Create(15, ANoTakeover, 64 * 1024 * 1024);
+  try
+    Decode(0);
+    T := Now64;
+    for I := 1 to Reps do Decode(I);
+    InflateSecs := (Now64 - T) / MicrosPerSec;
+  finally
+    Infl.Free;
+  end;
+  WriteLn('verified ', Reps + 1, ' messages of ', Length(AMsg), ' bytes');
+  WriteLn(Format('compress: %8.1f MiB/s in  (ratio %.1f%%)',
+    [Length(AMsg) / 1048576.0 * Reps / DeflateSecs,
+    100.0 * Bytes / (Length(AMsg) * Reps)]));
+  WriteLn(Format('inflate : %8.1f MiB/s out',
+    [Length(AMsg) / 1048576.0 * Reps / InflateSecs]));
+end;
+
+procedure BenchDeflate;
+var
+  Msg: RawByteString;
+  I: Integer;
 begin
   Msg := '';
   for I := 1 to 16384 do
     Msg := Msg + '{"chan":"ticker","seq":' + IntToStr(I) + ',"px":101.25}' + #10;
-  WriteLn('-- permessage-deflate (', Length(Msg) div 1024, ' KiB JSON-ish x ',
-    REPS, ') --');
-
-  Defl := TWSDeflater.Create(15, False);
-  Infl := TWSInflater.Create(15, False, 64 * 1024 * 1024);
-  try
-    Defl.CompressMessage(@Msg[1], Length(Msg), Z); // warm
-    T := Now64;
-    for I := 1 to REPS do
-      Defl.CompressMessage(@Msg[1], Length(Msg), Z);
-    Secs := (Now64 - T) / MicrosPerSec;
-    WriteLn(Format('compress: %8.1f MB/s in  (ratio %.1f%%)',
-      [Length(Msg) / 1048576.0 * REPS / Secs, 100.0 * Length(Z) / Length(Msg)]));
-
-    T := Now64;
-    for I := 1 to REPS do
-    begin
-      Infl.BeginMessage;
-      if not Infl.Feed(PByte(Z), Length(Z)) then Halt(9);
-      if not Infl.Finish then Halt(9);
-    end;
-    Secs := (Now64 - T) / MicrosPerSec;
-    WriteLn(Format('inflate : %8.1f MB/s out', [Length(Msg) / 1048576.0 * REPS / Secs]));
-  finally
-    Infl.Free;
-    Defl.Free;
-  end;
+  WriteLn('-- permessage-deflate (', Length(Msg) div 1024, ' KiB JSON-ish) --');
+  BenchDeflateMode(Msg, False);
+  BenchDeflateMode(Msg, True);
 end;
 
 // --- full protocol round-trip ----------------------------------------------
@@ -392,14 +430,23 @@ type
   TPipeSink = class
   public
     Hits: Int64;
-    LastLen: NativeInt;
+    Echo: TWSProtocol;
+    Expected: TBytes;
+    procedure Verify(AText: Boolean; P: PByte; Len: NativeInt);
     procedure OnMsg(AText: Boolean; P: PByte; Len: NativeInt);
   end;
 
 procedure TPipeSink.OnMsg(AText: Boolean; P: PByte; Len: NativeInt);
 begin
   Inc(Hits);
-  LastLen := Len;
+  if Echo <> nil then Echo.SendBinary(P, Len);
+end;
+
+procedure TPipeSink.Verify(AText: Boolean; P: PByte; Len: NativeInt);
+begin
+  if AText or (Len <> Length(Expected)) or
+     not CompareMem(P, @Expected[0], Len) then Halt(9);
+  OnMsg(AText, P, Len);
 end;
 
 procedure Pump(Src, Dst: TWSProtocol; Scratch: TBytes);
@@ -426,24 +473,30 @@ var
   T, Deadline: Int64;
   N: Int64;
   Secs: Double;
-  EchoBuf: TBytes;
-
-  procedure ServerEcho(AText: Boolean; P: PByte; Len: NativeInt);
-  begin
-  end;
-
 begin
   NoDeflate.Reset;
   C := TWSProtocol.Create(wsrClient, NoDeflate);
   S := TWSProtocol.Create(wsrServer, NoDeflate);
   CSink := TPipeSink.Create;
   SSink := TPipeSink.Create;
-  C.OnMessage := CSink.OnMsg;
-  S.OnMessage := SSink.OnMsg;
+  SSink.Echo := S;
   SetLength(Payload, ASize);
   for I := 0 to ASize - 1 do Payload[I] := Byte(I * 7);
   SetLength(Scratch, 256 * 1024);
-  SetLength(EchoBuf, ASize);
+  // Check the actual callbacks and the contents of both legs once,
+  // outside the timed loop. Echo the borrowed bytes in either mode.
+  CSink.Expected := Payload;
+  SSink.Expected := Payload;
+  C.OnMessage := CSink.Verify;
+  S.OnMessage := SSink.Verify;
+  C.SendBinary(@Payload[0], ASize);
+  Pump(C, S, Scratch);
+  Pump(S, C, Scratch);
+  if (CSink.Hits <> 1) or (SSink.Hits <> 1) then Halt(9);
+  CSink.Hits := 0;
+  SSink.Hits := 0;
+  C.OnMessage := CSink.OnMsg;
+  S.OnMessage := SSink.OnMsg;
 
   N := 0;
   T := Now64;
@@ -452,15 +505,13 @@ begin
     // client -> server
     C.SendBinary(@Payload[0], ASize);
     Pump(C, S, Scratch);
-    // server echoes what it just received
-    S.SendBinary(@Payload[0], ASize);
     Pump(S, C, Scratch);
     Inc(N);
   until ((N and (ClockEvery - 1)) = 0) and (Now64 >= Deadline);
   Secs := (Now64 - T) / MicrosPerSec;
 
   if (CSink.Hits <> N) or (SSink.Hits <> N) then Halt(9);
-  WriteLn(Format('%7d B : %9.0f round-trips/s  %8.1f MB/s full-duplex',
+  WriteLn(Format('%7d B : %9.0f round-trips/s  %8.1f MiB/s full-duplex',
     [ASize, N / Secs, 2.0 * ASize * N / 1048576.0 / Secs]));
   CSink.Free; SSink.Free; C.Free; S.Free;
 end;

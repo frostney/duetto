@@ -28,6 +28,7 @@ type
     procedure TestIncompressibleSingleFeed;
     procedure TestCompressToReuse;
     procedure TestInflaterShrinksAfterLargeMessage;
+    procedure TestBusyThenIdle;
   end;
 
   TDeflateTakeover = class(TTestSuite)
@@ -564,6 +565,48 @@ begin
   end;
 end;
 
+procedure TDeflateRoundTrip.TestBusyThenIdle;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  Msg, OutB, Z: TBytes;
+  Capacity: NativeInt;
+  P: PByte;
+  Reset: Boolean;
+begin
+  SetLength(Msg, 600 * 1024);
+  FillChar(Msg[0], Length(Msg), $61);
+  for Reset := False to True do
+  begin
+    C := TWSDeflater.Create(15, Reset);
+    D := TWSInflater.Create(15, Reset, Length(Msg));
+    try
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Capacity := Length(D.OutData);
+      P := @D.OutData[0];
+      D.BeginMessage;
+      Expect<Boolean>((Length(D.OutData) = Capacity) and
+        (@D.OutData[0] = P) and D.HasOversizeScratch).ToBe(True);
+      Expect<Boolean>(C.CompressMessage(@Msg[0], Length(Msg), Z)).ToBe(True);
+      Expect<Boolean>(D.Feed(@Z[0], Length(Z)) and D.Finish).ToBe(True);
+      Expect<Boolean>((D.OutSize = Length(Msg)) and
+        CompareMem(@Msg[0], @D.OutData[0], Length(Msg))).ToBe(True);
+      Expect<Boolean>(C.HasOversizeScratch).ToBe(True);
+      C.TrimScratch;
+      D.TrimScratch;
+      Expect<Boolean>(D.HasOversizeScratch or C.HasOversizeScratch).ToBe(False);
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Expect<Boolean>(SameBytes(Msg, OutB)).ToBe(True);
+      D.BeginMessage;
+      Expect<Boolean>(D.HasOversizeScratch).ToBe(False);
+    finally
+      D.Free;
+      C.Free;
+    end;
+  end;
+end;
+
 procedure TDeflateRoundTrip.SetupTests;
 begin
   Test('empty message is #$00 and round-trips',  TestEmptyMessage);
@@ -574,6 +617,7 @@ begin
   Test('incompressible message in one Feed',     TestIncompressibleSingleFeed);
   Test('CompressTo reuses buffer across calls',  TestCompressToReuse);
   Test('inflater shrinks buffer after large message', TestInflaterShrinksAfterLargeMessage);
+  Test('a sustained run retains capacity until idle trim', TestBusyThenIdle);
 end;
 
 procedure TDeflateTakeover.SetupTests;

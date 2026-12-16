@@ -181,6 +181,23 @@ wakeups and zero idle lock contention (duetto#102); normal small-message
 traffic never arms `BufferTrimIdleMs`, so the idle sweeper stays parked
 unless a connection is holding an oversized (>512 KiB) buffer.
 
+### Compression buffers
+
+By default each connection allocates both codecs when it negotiates
+permessage-deflate. Set `TWSServer.LazyDeflate` before accepting clients
+or `TWSClient.LazyDeflate` before connecting to defer each allocation
+until the first compressed message in that direction. A sans-I/O host
+can pass `ALazyDeflate` to `TWSProtocol.Create`. The handshake and frame
+rules stay the same. The server still routes compressed sends through
+the encoder even before the encoder exists.
+
+The inflater gives up oversized scratch space at the next message
+after a single large output. Two consecutive outputs over 512 KiB let
+it reuse capacity during a run. A small message ends that run. A small
+send also releases a large compressor buffer. Both scratch buffers count
+towards `HasOversizeBuffers`. Idle trimming preserves the compression
+dictionary, partial messages and data borrowed by a callback.
+
 ### Transport bounds
 
 - **Descriptor exhaustion (epoll).** A level-triggered listener that cannot

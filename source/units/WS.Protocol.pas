@@ -103,7 +103,9 @@ type
     FPeerCloseCode: Word;
     FPeerCloseReason: string;
 
-    // permessage-deflate (nil when not negotiated)
+    // Negotiation determines wire behavior. In lazy mode either codec
+    // can still be nil when the extension is active.
+    FDeflate: TWSDeflateParams;
     FDeflater: TWSDeflater;
     FInflater: TWSInflater;
 
@@ -115,6 +117,8 @@ type
     FOnPing, FOnPong: TWSControlEvent;
     FOnClose: TWSCloseEvent;
 
+    procedure CreateDeflater;
+    procedure CreateInflater;
     function NextMaskKey: UInt32;
     function OutReserve(ALen: NativeInt): PByte;
     procedure OutAppend(P: PByte; ALen: NativeInt);
@@ -136,7 +140,7 @@ type
     procedure ClearCarry; inline;
   public
     constructor Create(ARole: TWSRole; const ADeflate: TWSDeflateParams;
-      AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE);
+      AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE; ALazyDeflate: Boolean = False);
     destructor Destroy; override;
 
     // Feed bytes read from the socket. Mutates the buffer (see the unit
@@ -185,15 +189,20 @@ type
     function MsgCapacity: NativeInt; inline;
     function CarryCapacity: NativeInt; inline;
 
-    // Release any idle backing buffers (FOut, FMsg, FCarry) currently above
+    // Release idle protocol and compression scratch buffers currently above
     // the 512 KiB shrink floor. Safe to call between Ingest/send calls on
     // idle connections so a one-off large spike is freed even if no further
     // small messages arrive; in-use buffers are left untouched.
     procedure TrimBuffers;
-    // True when any reusable buffer (FOut, FMsg, FCarry) currently exceeds
+    // True when any reusable buffer, including codec scratch, exceeds
     // the 512 KiB shrink floor, so the server only arms its idle trim timer
     // for connections that actually hold a spike.
     function HasOversizeBuffers: Boolean; inline;
+    // True once the corresponding permessage-deflate codec has been allocated.
+    // Eager connections allocate both on Create; lazy ones allocate each
+    // direction independently on first compressed send or receive.
+    function HasDeflater: Boolean; inline;
+    function HasInflater: Boolean; inline;
 
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
@@ -297,10 +306,7 @@ end;
 { TWSProtocol }
 
 constructor TWSProtocol.Create(ARole: TWSRole;
-  const ADeflate: TWSDeflateParams; AMaxMessage: NativeInt);
-var
-  OwnBits, PeerBits: Integer;
-  OwnNoCtx, PeerNoCtx: Boolean;
+  const ADeflate: TWSDeflateParams; AMaxMessage: NativeInt; ALazyDeflate: Boolean);
 begin
   inherited Create;
   FRole := ARole;
@@ -311,22 +317,11 @@ begin
   FCloseCode := 1005; // "no status received" until told otherwise
   FPeerCloseCode := 1006; // no Close frame received (RFC 6455 §7.1.5)
 
-  if ADeflate.Enabled then
+  FDeflate := ADeflate;
+  if FDeflate.Enabled and (not ALazyDeflate) then
   begin
-    // Each side compresses with its own window/takeover params and
-    // inflates with the peer's.
-    if ARole = wsrServer then
-    begin
-      OwnBits := ADeflate.ServerMaxBits;   OwnNoCtx := ADeflate.ServerNoTakeover;
-      PeerBits := ADeflate.ClientMaxBits;  PeerNoCtx := ADeflate.ClientNoTakeover;
-    end
-    else
-    begin
-      OwnBits := ADeflate.ClientMaxBits;   OwnNoCtx := ADeflate.ClientNoTakeover;
-      PeerBits := ADeflate.ServerMaxBits;  PeerNoCtx := ADeflate.ServerNoTakeover;
-    end;
-    FDeflater := TWSDeflater.Create(OwnBits, OwnNoCtx);
-    FInflater := TWSInflater.Create(PeerBits, PeerNoCtx, AMaxMessage);
+    CreateDeflater;
+    CreateInflater;
   end;
 
   if ARole = wsrClient then
@@ -335,6 +330,24 @@ begin
       WSRandomBytes(@FRng[0], SizeOf(FRng));
     until (FRng[0] or FRng[1] or FRng[2] or FRng[3]) <> 0;
   end;
+end;
+
+procedure TWSProtocol.CreateDeflater;
+begin
+  if FRole = wsrServer then
+    FDeflater := TWSDeflater.Create(FDeflate.ServerMaxBits, FDeflate.ServerNoTakeover)
+  else
+    FDeflater := TWSDeflater.Create(FDeflate.ClientMaxBits, FDeflate.ClientNoTakeover);
+end;
+
+procedure TWSProtocol.CreateInflater;
+begin
+  if FRole = wsrServer then
+    FInflater := TWSInflater.Create(FDeflate.ClientMaxBits,
+      FDeflate.ClientNoTakeover, FMaxMessage)
+  else
+    FInflater := TWSInflater.Create(FDeflate.ServerMaxBits,
+      FDeflate.ServerNoTakeover, FMaxMessage);
 end;
 
 destructor TWSProtocol.Destroy;
@@ -388,6 +401,8 @@ end;
 
 procedure TWSProtocol.TrimBuffers;
 begin
+  if FDeflater <> nil then FDeflater.TrimScratch;
+  if (FInflater <> nil) and (not FInMessage) then FInflater.TrimScratch;
   if (FOutLen = FOutOff) and (Length(FOut) > BufferShrinkFloor) then
   begin
     FOut := nil;
@@ -413,7 +428,19 @@ function TWSProtocol.HasOversizeBuffers: Boolean;
 begin
   Result := (Length(FOut) > BufferShrinkFloor) or
     (Length(FMsg) > BufferShrinkFloor) or
-    (Length(FCarry) > BufferShrinkFloor);
+    (Length(FCarry) > BufferShrinkFloor) or
+    ((FDeflater <> nil) and FDeflater.HasOversizeScratch) or
+    ((FInflater <> nil) and FInflater.HasOversizeScratch);
+end;
+
+function TWSProtocol.HasDeflater: Boolean;
+begin
+  Result := FDeflater <> nil;
+end;
+
+function TWSProtocol.HasInflater: Boolean;
+begin
+  Result := FInflater <> nil;
 end;
 
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
@@ -421,7 +448,7 @@ function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
 const
   Opcodes: array[Boolean] of Byte = (WS_OP_BINARY, WS_OP_TEXT);
 begin
-  if (FRole <> wsrServer) or (FDeflater <> nil) or FCloseSent or
+  if (FRole <> wsrServer) or FDeflate.Enabled or FCloseSent or
      FOutInFragment or (FOutLen > FOutOff) then
     Exit(0);
   Result := WriteFrameHeader(@AHdr[0], True, False, Opcodes[AText], False, 0,
@@ -532,8 +559,9 @@ begin
     raise EWSProtocol.Create(
       'cannot send whole data message while a fragmented message is open');
   if FCloseSent then Exit;
-  if FDeflater <> nil then
+  if FDeflate.Enabled then
   begin
+    if FDeflater = nil then CreateDeflater;
     if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
     SendFrame(AOpcode, True, ZP, ZLen);
   end
@@ -722,22 +750,25 @@ begin
   begin
     if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
       Exit(Fail(1007, 'truncated UTF-8 at message end'));
-    FInMessage := False;
     FMsgLen := 0;
   end;
   First := FMsgFragFirst;
   FMsgFragFirst := False;
   if Assigned(FOnFragment) then
     FOnFragment(FMsgText, First, AFinal, P, ALen);
+  // A final compressed fragment borrows the inflater's output until
+  // the handler returns. Keep it busy across a callback-side TrimBuffers.
+  if AFinal then FInMessage := False;
 end;
 
 // The one place a complete message leaves the machine.
 function TWSProtocol.DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
 begin
   Result := True;
-  FInMessage := False;
   FMsgLen := 0;
+  // Both assembly and inflate output can be borrowed by this handler.
   if Assigned(FOnMessage) then FOnMessage(FMsgText, P, ALen);
+  FInMessage := False;
   // Release a spike assembly buffer after consecutive small messages
   // (P may point into FMsg during FOnMessage above). FCarry hysteresis is
   // owned by ClearCarry at the end of Ingest.
@@ -818,7 +849,10 @@ begin
     FUtf8 := UTF8_ACCEPT;
     FMsgLen := 0;
     if FMsgCompressed then
+    begin
+      if FInflater = nil then CreateInflater;
       FInflater.BeginMessage;
+    end;
   end;
 
   // Cumulative uncompressed cap, checked at header time so an oversize
@@ -1025,7 +1059,7 @@ begin
     if H.Rsv2 or H.Rsv3 then
       Exit(Fail(1002, 'reserved bits set'));
     if H.Rsv1 then
-      if (FInflater = nil) or H.IsControl or (H.Opcode = WS_OP_CONT) then
+      if (not FDeflate.Enabled) or H.IsControl or (H.Opcode = WS_OP_CONT) then
         Exit(Fail(1002, 'unexpected RSV1'));
 
     // Masking direction (§5.1).

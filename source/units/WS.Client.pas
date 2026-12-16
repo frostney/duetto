@@ -108,6 +108,7 @@ type
     FProto: TWSProtocol;
     FOpen: Boolean;
     FDeflate: TWSDeflateParams;
+    FLazyDeflate: Boolean;
     FOnMessage: TWSClientMessage;
     FOnFragment: TWSClientFragment;
     FDelivering: Boolean; // inside a callback from FProto.Ingest
@@ -329,6 +330,8 @@ type
     property Open: Boolean read FOpen;
     property Proto: TWSProtocol read FProto;
     property Deflate: TWSDeflateParams read FDeflate;
+    // Set before Connect to allocate each negotiated codec on first use.
+    property LazyDeflate: Boolean read FLazyDeflate write FLazyDeflate;
     property Origin: string read FOrigin write SetOrigin;
     property SelectedProtocol: string read FSelectedProtocol;
     property TlsOptions: TWSClientTls read FTlsOptions write FTlsOptions;
@@ -891,7 +894,7 @@ begin
         raise EWSClient.Create('TLS handshake failed: ' + E.Message);
     end;
 
-  FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
+  FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage, FLazyDeflate);
   if Assigned(FOnFragment) then FProto.OnFragment := Deliver
   else FProto.OnMessage := ProtoMessage;
   FOpen := True;
