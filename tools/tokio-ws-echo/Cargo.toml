@@ -1,0 +1,20 @@
+# Reactor-shaped tokio-websockets echo server for docs/comparison.md
+# (tools/benchmatrix.sh). Mirrors tokio-websockets' own single-threaded
+# benchmark server (strict RFC 6455, SIMD masking and simdutf8).
+# Cargo.lock is committed: `cargo build --release --locked` builds the
+# measured graph (requires rustc 1.89+, edition 2024).
+[package]
+name = "tokio-ws-echo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt"] }
+tokio-websockets = { version = "0.13.4", features = ["server", "sha1_smol"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
