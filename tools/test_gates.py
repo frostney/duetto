@@ -94,15 +94,18 @@ class Reports(unittest.TestCase):
 
     def test_split(self):
         valid = fixture("server")
+        subgroups = ("base", "12.1", "12.2", "12.3", "12.4", "12.5",
+                     "13.1", "13.2", "13.3", "13.4", "13.5", "13.6", "13.7")
         parts = []
-        for family in ("base", "12", "13"):
+        for group in subgroups:
             parts.append({name: {case: value for case, value in cases.items()
-                                 if (case.split(".")[0] if case.startswith(("12.", "13."))
-                                     else "base") == family}
+                                 if (".".join(case.split(".")[:2])
+                                     if case.startswith(("12.", "13."))
+                                     else "base") == group}
                           for name, cases in valid.items()})
-        self.assertEqual([len(p["duetto"]) for p in parts], [301, 90, 126])
+        self.assertEqual([len(p["duetto"]) for p in parts], [301] + [18] * 12)
         self.judge("server", *parts, success=True)
-        self.judge("server", *parts[:2])
+        self.judge("server", *parts[:-1])
         self.judge("server", *parts, parts[0])
 
 

@@ -102,10 +102,11 @@ run_server_suite() {
   INDEXES=()
   if [ "$MODE" = server-macos ]; then
     run_macos
-  elif [ "${AUTOBAHN_SPLIT:-0}" = 1 ]; then
+  elif [ "${AUTOBAHN_SPLIT:-1}" = 1 ]; then
     run_part base
-    run_part 12
-    run_part 13
+    for part in 12.1 12.2 12.3 12.4 12.5 13.1 13.2 13.3 13.4 13.5 13.6 13.7; do
+      run_part "$part"
+    done
   else
     run_part full
   fi
@@ -155,7 +156,7 @@ elif part != "full":
     spec["cases"] = [part + ".*"]
 print(json.dumps(spec))
 PYTHON
-  CNAME="duetto-autobahn-server-$$-$part"
+  CNAME="duetto-autobahn-server-$$-${part//./-}"
   : >"$dir/wstest.log"
   TELEMETRY_FAILED=0
   python3 "$ROOT/tools/autobahn-memory.py" "$CNAME" "$dir/wstest.log" \
