@@ -23,3 +23,8 @@ issues use them in exactly this sense.
 - **Hot path** — code on the per-message byte-moving route (masking,
   UTF-8 validation, frame parse, backend I/O). Subject to the RTL
   policy in [docs/code-style.md](docs/code-style.md).
+- **Pending output** — bytes queued for a connection plus bytes still
+  in flight in its transport. Reaching zero means the local queue drained.
+  The peer may still be processing the message.
+- **Low-water mark** — the largest amount of pending output at which a
+  paused producer is willing to resume.

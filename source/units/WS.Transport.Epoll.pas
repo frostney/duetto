@@ -130,12 +130,9 @@ type
     FById: TWSConnMap;               // O(1) id -> conn lookup for DeliverPosts
     FRecv: TBytes;                   // shared read buffer
     FPosts: TWSPostQueue;            // cross-thread SubmitPost hand-off
-    FRunning: Boolean;
-    FStopping: Boolean;
     FShutdownDone: Boolean;
     FInPollInbound: Boolean;
     FFatalError: string;
-    FNextId: NativeUInt;
     // TLS: one context for the listener's whole life, nil when off.
     FTlsContext: TTransportSecurityServerContext;
     FTlsPolicy: TWSTlsPolicy;
@@ -179,7 +176,6 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
-    function IsStopped: Boolean; override;
     procedure Shutdown; override;
     procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
@@ -443,7 +439,7 @@ end;
 function TWSEpollConn.PendingBytes: NativeInt;
 begin
   if FTls <> nil then
-    Result := FTls.PendingCiphertext
+    Result := FTls.PendingOutput
   else
     Result := 0;
 end;
@@ -564,6 +560,10 @@ begin
     FInPump := False;
   end;
   if FFreeDeferred then Exit; // teardown pending; do not touch epoll
+  // A read can flush the last buffered TLS record and remove write
+  // interest before DriveTlsWritable sees it. Keep one wake in that case.
+  if (ALen > 0) and ObserveDrain and FTls.MadeWireProgress then
+    FSendReadyOwed := True;
   ReconcileTlsInterest;
 end;
 
@@ -1019,6 +1019,7 @@ end;
 procedure TWSEpollTransport.AcceptPending;
 var
   Fd, Err, Shed: Integer;
+  Id: NativeUInt;
   Conn: TWSEpollConn;
   Ev: TEPoll_Event;
   PeerBuf: array[0..127] of Byte;
@@ -1028,6 +1029,7 @@ var
 begin
   Shed := 0;
   repeat
+    if IsStopped then Exit;
     PeerLen := SizeOf(PeerBuf);
     {$if declared(syscall_nr_accept4)}
     Fd := Do_SysCall(syscall_nr_accept4, TSysParam(FListenFd),
@@ -1068,6 +1070,12 @@ begin
     SetNonBlocking(Fd);
     SetCloExec(Fd);
     {$endif}
+    Id := AllocateId;
+    if Id = 0 then
+    begin
+      CloseSocket(Fd);
+      Exit;
+    end;
     SetNoDelay(Fd);
     ExtractPeerAddress(PeerBuf, PeerLen, PeerAddr, PeerPort);
     Conn := TWSEpollConn.Create;
@@ -1076,15 +1084,7 @@ begin
     Conn.PeerAddress := PeerAddr;
     Conn.PeerPort := PeerPort;
     Conn.FInterest := EPOLLIN;
-    // NativeUInt is 32-bit on a 32-bit target (CI builds i386-win32, and
-    // any i386-linux build too), so the 2^32-th accept would trap under
-    // {$Q+} and unwind the Run thread — killing the listener. Ids only
-    // need to be unique among LIVE connections, so a wrap is harmless;
-    // disable the overflow check for this one increment (mirrors IOCP).
-    {$push}{$Q-}
-    Inc(FNextId);
-    {$pop}
-    Conn.Id := FNextId;
+    Conn.Id := Id;
     if FTlsContext <> nil then
     begin
       try
@@ -1413,9 +1413,8 @@ begin
   if FFatalError <> '' then
     raise EWSTransport.Create(FFatalError);
   // Sticky Stop: matches IOCP and Network.framework (#47).
-  if FStopping then Exit;
-  FRunning := True;
-  repeat
+  while RunAllowed do
+  begin
     // A parked Run(-1) cannot notice a deadline pass. While any
     // connection carries one, bound the park — this only ever SHORTENS
     // the wait, so the Run(>= 0) contract still holds, and with TLS off
@@ -1431,13 +1430,16 @@ begin
     if N < 0 then
     begin
       Err := fpGetErrno;
-      if Err = ESysEINTR then Continue;
+      if Err = ESysEINTR then
+      begin
+        if ATimeoutMs >= 0 then Break;
+        Continue;
+      end;
       // Report persistent epoll_wait errors rather than returning silently
       // as if Stop had been called (#48).
       FFatalError := Format('epoll_wait failed: %s (%d)',
         [SysErrorMessage(Err), Err]);
-      FRunning := False;
-      FStopping := True;
+      InterLockedExchange(FStopping, 1);
       raise EWSTransport.Create(FFatalError);
     end;
     if (FAcceptBackoffUntil <> 0) and (WSMonotonicMs >= FAcceptBackoffUntil) then
@@ -1504,25 +1506,21 @@ begin
     // Deliver posts after socket events in this batch (#101); also acts
     // as the wake-independent backstop via HasPending.
     if HadWake or FPosts.HasPending then DeliverPosts(FPosts.Drain, False);
-  until (not FRunning) or (ATimeoutMs >= 0);
+    if ATimeoutMs >= 0 then Break;
+  end;
+  if IsStopped then CheckIdLimit;
 end;
 
 procedure TWSEpollTransport.Stop;
 var
   One: UInt64;
 begin
-  FStopping := True;
-  FRunning := False;
+  InterLockedExchange(FStopping, 1);
   if FWakeFd >= 0 then
   begin
     One := 1;
     fpWrite(FWakeFd, One, SizeOf(One));
   end;
-end;
-
-function TWSEpollTransport.IsStopped: Boolean;
-begin
-  Result := FStopping;
 end;
 
 {$endif}

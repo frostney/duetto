@@ -46,6 +46,7 @@ uses
   WS.Clock,
   WS.Handshake,
   WS.Protocol,
+  WS.Server.Upgrade,
   WS.Transport,
   WS.Transport.ConnMap;
 
@@ -114,10 +115,16 @@ type
     // queued for this connection, cleared just before AProc runs so a
     // concurrent producer event schedules a fresh wake and never misses.
     FWakePending: LongInt;
+    FDrainProc: TWSConnProc;
+    FDrainThreshold: NativeInt;
+    FDrainPosted: Boolean;
     FCorked: Boolean;
     FHandshake: TWSServerHandshake;
     FPeerAddress: string;
     FPeerPort: Word;
+    function CanNotifyDrain: Boolean;
+    procedure CheckDrain;
+    procedure DeliverDrain(AConn: TWSConnection);
     procedure Reschedule;
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
@@ -214,13 +221,24 @@ type
     // A nil AProc is a no-op: nothing is scheduled and nothing runs. An
     // exception escaping AProc is contained like one from OnMessage
     // (see TWSServer.OnError): the connection closes with 1011.
+    procedure Post(AProc: TWSConnProc);
     // Outbound bytes currently buffered in the protocol queue plus any
-    // bytes held in flight by the transport. Callable from this
+    // bytes held in flight by the transport. TLS includes the remaining
+    // plaintext of an unfinished write until the backend credits it,
+    // even when it has already produced some of the ciphertext.
+    // Callable from this
     // connection's callback context so streaming hosts (e.g. live video)
     // can drop or coalesce frames under backpressure before hitting
     // MaxPendingOutput.
     function PendingOutput: NativeInt;
-    procedure Post(AProc: TWSConnProc);
+    // On this connection's callback context, arm one later call when
+    // PendingOutput falls to ALowWaterBytes or below. True means pause.
+    // False means already low, closing, or explicitly cancelled (nil).
+    // Replaces a previous request. Keep the handler alive until delivery,
+    // replacement, cancellation or OnClientClose. Post containment applies.
+    // A negative threshold raises EArgumentOutOfRangeException before
+    // changing a previous request.
+    function NotifyWhenDrained(ALowWaterBytes: NativeInt; AProc: TWSConnProc): Boolean;
     property Proto: TWSProtocol read FProto;
     property Id: NativeUInt read GetId;
     property PeerAddress: string read FPeerAddress;
@@ -278,34 +296,7 @@ type
     const ARawRequest: RawByteString;
     out AResponse: RawByteString): Boolean of object;
 
-  // What OnUpgradeRequest sees and may fill in for one upgrade. A record
-  // so later fields extend it without breaking existing handlers.
-  // Request is the request as parsed by WS.Handshake — Path, Host,
-  // Origin, Protocols and the negotiated Deflate are filled. It is
-  // read-only by contract: the 101 is built from the server's own copy,
-  // so writing to it changes nothing. RawRequest is exactly this
-  // request's header block (request line through the terminating blank
-  // line) and nothing pipelined behind it, so any other header can be
-  // read with WS.Handshake.HeaderValue. Reason is the 403 body on
-  // refusal ('forbidden' when left empty). UserData starts nil; on
-  // accept it is copied to TWSConnection.UserData before OnOpen fires,
-  // so state computed here (an authentication result, say) lands on
-  // its own connection. On refusal it is discarded, and so it is when
-  // the peer is gone before the 101 goes out — neither OnOpen nor
-  // OnClientClose fires then, so nothing hands it back to the host.
-  TWSUpgradeContext = record
-    Request: TWSServerHandshake;
-    RawRequest: RawByteString;
-    Reason: string;
-    UserData: Pointer;
-    PeerAddress: string;
-    PeerPort: Word;
-    SelectedProtocol: string;
-    ResponseHeaders: string;
-    // Append a validated 'Name: Value'#13#10 header line to the 101
-    // response. Raises on invalid header name or CR/LF injection.
-    procedure AddHeader(const AName, AValue: string);
-  end;
+  TWSUpgradeContext = WS.Server.Upgrade.TWSUpgradeContext;
 
   // Veto point on the opening handshake (see TWSServer.OnUpgradeRequest).
   // Return True to accept: the 101 follows and OnOpen fires as usual.
@@ -418,6 +409,9 @@ type
     // refuses a peer; IOCP leaves it in the kernel backlog until Start
     // arms accepts, and epoll until Run processes the listener event.
     procedure Start;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    property TestTransport: TWSTransport read FTransport;
+    {$endif}
     procedure Run(ATimeoutMs: Integer = -1);
     procedure Stop;
     // Thread-safe TLS certificate rotation (#82): affects new handshakes
@@ -871,59 +865,6 @@ begin
   end;
 end;
 
-procedure TWSUpgradeContext.AddHeader(const AName, AValue: string);
-begin
-  if not HandshakeValidHeaderName(AName) then
-    raise Exception.CreateFmt('invalid HTTP response header name ''%s''', [AName]);
-  if HandshakeIsReservedServerHeader(AName) then
-    raise Exception.CreateFmt('reserved HTTP response header ''%s''', [AName]);
-  // RFC 9110 §5.3 / RFC 6265 §3: multiple Set-Cookie headers cannot be folded
-  // into a single comma-separated value and are explicitly allowed.
-  if (not SameText(AName, 'Set-Cookie')) and
-     HandshakeHasHeaderName(ResponseHeaders, AName) then
-    raise Exception.CreateFmt('duplicate HTTP response header ''%s''', [AName]);
-  if not HandshakeValidHeaderValue(AValue) then
-    raise Exception.CreateFmt('invalid HTTP response header value for ''%s''', [AName]);
-  ResponseHeaders := ResponseHeaders + AName + ': ' + AValue + #13#10;
-end;
-
-function ValidateResponseHeaders(const ARaw: string): Boolean;
-var
-  I, LineStart, Colon: Integer;
-  Line, Name_, Val_, Seen: string;
-begin
-  if ARaw = '' then Exit(True);
-  Seen := '';
-  LineStart := 1;
-  I := 1;
-  while I <= Length(ARaw) do
-  begin
-    if (ARaw[I] = #13) and (I < Length(ARaw)) and (ARaw[I + 1] = #10) then
-    begin
-      Line := Copy(ARaw, LineStart, I - LineStart);
-      if Line = '' then Exit(False);
-      Colon := Pos(':', Line);
-      if Colon <= 1 then Exit(False);
-      Name_ := Copy(Line, 1, Colon - 1);
-      Val_ := Copy(Line, Colon + 1, MaxInt);
-      if (not HandshakeValidHeaderName(Name_)) or
-         HandshakeIsReservedServerHeader(Name_) or
-         ((not SameText(Name_, 'Set-Cookie')) and HandshakeHasHeaderName(Seen, Name_)) or
-         (not HandshakeValidHeaderValue(Val_)) then
-        Exit(False);
-      Seen := Seen + Name_ + ': '#13#10;
-      Inc(I, 2);
-      LineStart := I;
-    end
-    else if ARaw[I] in [#0, #10, #13] then
-      Exit(False)
-    else
-      Inc(I);
-  end;
-  // Must terminate with CRLF so every line is well-formed.
-  Result := LineStart > Length(ARaw);
-end;
-
 procedure TWSConnection.ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
 begin
   // A send inside an earlier OnMessage of this same ingest run may have
@@ -1062,6 +1003,53 @@ begin
     Inc(Result, FProto.OutPending);
   if (FTConn <> nil) and (not FDropping) then
     Inc(Result, FTConn.PendingBytes);
+end;
+
+function TWSConnection.CanNotifyDrain: Boolean;
+begin
+  Result := (FState = wcsOpen) and (not FDropping) and (not FDropDeferred)
+    and (not FDropPending) and (not FFaulted) and (not FProto.CloseSent);
+end;
+
+function TWSConnection.NotifyWhenDrained(ALowWaterBytes: NativeInt;
+  AProc: TWSConnProc): Boolean;
+begin
+  if ALowWaterBytes < 0 then
+    raise EArgumentOutOfRangeException.Create('negative output threshold');
+  FDrainProc := nil;
+  if FTConn <> nil then FTConn.ObserveDrain := False;
+  if not CanNotifyDrain then Exit(False);
+  Result := Assigned(AProc) and (PendingOutput > ALowWaterBytes);
+  FTConn.ObserveDrain := Result;
+  if Result then
+  begin
+    FDrainThreshold := ALowWaterBytes;
+    FDrainProc := AProc;
+  end;
+end;
+
+procedure TWSConnection.CheckDrain;
+begin
+  if FDrainPosted or (not CanNotifyDrain) or
+     (PendingOutput > FDrainThreshold) then Exit;
+  // Never re-enter a producer from inside its own send or a read flush.
+  FDrainPosted := True;
+  Post(DeliverDrain);
+end;
+
+procedure TWSConnection.DeliverDrain(AConn: TWSConnection);
+var
+  Proc: TWSConnProc;
+begin
+  FDrainPosted := False;
+  // A post ahead of us could refill the queue, replace or cancel the
+  // request, or start closing. Disarm before allowing a fresh burst.
+  if (not Assigned(FDrainProc)) or (not CanNotifyDrain) or
+     (PendingOutput > FDrainThreshold) then Exit;
+  Proc := FDrainProc;
+  FDrainProc := nil;
+  FTConn.ObserveDrain := False;
+  Proc(AConn);
 end;
 
 procedure TWSConnection.Post(AProc: TWSConnProc);
@@ -1218,6 +1206,10 @@ begin
       Conn := FRegistry[I];
       if (Conn.FSweepAt = 0) or (Now_ < Conn.FSweepAt) or
         Conn.FSweepPosted then Continue;
+      // On Network.framework a due handshake may still be in OnAccept.
+      // Leave its original absolute deadline due until SubmitPost can
+      // reach its queue. A dropped post would never clear FSweepPosted.
+      if not FTransport.PostTargetReady(Conn.FId) then Continue;
       Conn.FSweepPosted := True;
       // Same rendezvous PostToConn performs, done inline because the
       // lock is already held: only the transport-neutral id crosses to
@@ -1514,7 +1506,11 @@ var
   W: NativeInt;
 begin
   Result := True;
-  if AConn.FProto.OutPending = 0 then Exit;
+  if AConn.FProto.OutPending = 0 then
+  begin
+    if Assigned(AConn.FDrainProc) then AConn.CheckDrain;
+    Exit;
+  end;
   W := AConn.FTConn.SubmitSend(AConn.FProto.OutPtr, AConn.FProto.OutPending);
   if W < 0 then Exit(DropConn(AConn));
   AConn.FProto.OutConsume(W);
@@ -1528,6 +1524,7 @@ begin
     and (AConn.FProto.OutPending > FMaxPendingOutput) then
     Exit(DropConn(AConn));
   AConn.UpdateTrimClock;
+  if Assigned(AConn.FDrainProc) then AConn.CheckDrain;
 end;
 
 function TWSServer.FinishHandshake(AConn: TWSConnection;

@@ -23,8 +23,8 @@ unit WS.Transport;
 // is dead; caller must SubmitClose); when it returns short, the
 // transport fires OnSendReady once it can take more — the caller then
 // re-offers its current pending output. OnSendReady may also fire after
-// a send that took everything; a re-offer with nothing pending is a
-// harmless no-op.
+// a send that took everything. While ObserveDrain is set it must also
+// report progress on bytes still held after a full submission.
 //
 // Accept and receive are transport-armed rather than submitted — a
 // narrower surface than ADR-0001 sketches, completion-shaped all the
@@ -54,9 +54,14 @@ type
   // broken transport for a normal Stop.
   EWSTransport = class(Exception);
 
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  TWSTransportBarrier = procedure of object;
+  {$endif}
+
   TWSTransportConn = class
   private
     FId: NativeUInt;
+    FObserveDrain: Boolean;
     FPeerAddress: string;
     FPeerPort: Word;
   public
@@ -85,6 +90,9 @@ type
     // override this so TWSConnection.PendingOutput reflects true
     // outbound backpressure.
     function PendingBytes: NativeInt; virtual;
+    // Owned by the connection's callback context. Only producers
+    // waiting for a low-water mark need completion notifications.
+    property ObserveDrain: Boolean read FObserveDrain write FObserveDrain;
 
     // Non-blocking drain of inbound bytes/completions already waiting at
     // the OS boundary (#101). Called on the connection's execution context
@@ -249,16 +257,32 @@ type
   end;
 
   TWSTransport = class
+    {$ifdef DUETTO_TRANSPORT_TEST}
+  public
+    AfterRunCheck, BeforePublish, UnpublishedClock: TWSTransportBarrier;
+    FailWaitNumber: Integer;
+    FailShortSend, SplitDrainSend: Boolean;
+    {$endif}
   private
     FPort: Word;
+    FLastId: NativeUInt;
+    FIdsExhausted: LongInt;
     FOnAccept: TWSTransportAcceptEvent;
     FOnData: TWSTransportDataEvent;
     FOnSendReady: TWSTransportReadyEvent;
     FOnClosed: TWSTransportClosedEvent;
     FOnPost: TWSTransportPostEvent;
   protected
+    FStopping: LongInt; // sticky, written from any thread
+    function RunAllowed: Boolean; inline;
+    function AllocateId: NativeUInt;
+    procedure CheckIdLimit;
     procedure SetPort(AValue: Word);
   public
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    // Per-listener controls compiled only into the live-socket battery.
+    property LastIdForTest: NativeUInt read FLastId write FLastId;
+    {$endif}
     // Blocks until Stop; with ATimeoutMs >= 0 returns after at most that
     // long (the epoll transport additionally completes at most one
     // readiness round per call; queue-driven transports do their work on
@@ -291,6 +315,11 @@ type
     // Start (or Run), never from its constructor, so the host's own
     // handlers are in place too (ADR-0006). Open must be idempotent.
     procedure Open; virtual;
+
+    // Accept and post publication can happen on different queues.
+    // The clock thread leaves a due check eligible until publication.
+    // This is a snapshot. A connection can still close before SubmitPost.
+    function PostTargetReady(AConnId: NativeUInt): Boolean; virtual;
 
     // Thread-safe scheduling hook: deliver OnPost exactly once per
     // call — with the live connection whose Id is AConnId, on that
@@ -605,7 +634,46 @@ end;
 
 function TWSTransport.IsStopped: Boolean;
 begin
-  Result := False;
+  Result := InterLockedExchangeAdd(FStopping, 0) <> 0;
+end;
+
+function TWSTransport.RunAllowed: Boolean;
+begin
+  Result := not IsStopped;
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  // Pause with the value already sampled. Stop may race the caller's
+  // next instruction, including entry to the very first wait.
+  if Result and Assigned(AfterRunCheck) then AfterRunCheck;
+  {$endif}
+end;
+
+// Only the listener's accept context advances this counter. Keep the
+// public NativeUInt type and never reuse an Id, even after disconnect:
+// a worker can still hold one long after its connection disappeared.
+function TWSTransport.AllocateId: NativeUInt;
+begin
+  if FLastId = High(NativeUInt) then
+  begin
+    // Surface the error from Run, never across a native callback or
+    // halfway through a batch of already dequeued completions.
+    InterLockedExchange(FIdsExhausted, 1);
+    Stop;
+    Exit(0);
+  end;
+  Inc(FLastId);
+  Result := FLastId;
+end;
+
+procedure TWSTransport.CheckIdLimit;
+begin
+  if InterLockedExchangeAdd(FIdsExhausted, 0) <> 0 then
+    raise EWSTransport.Create('connection ID space exhausted');
+end;
+
+function TWSTransport.PostTargetReady(AConnId: NativeUInt): Boolean;
+begin
+  // Epoll and IOCP publish the Id before calling OnAccept.
+  Result := True;
 end;
 
 procedure TWSTransport.ReloadTls(const APkcs12Path, APassphrase: string);

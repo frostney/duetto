@@ -40,6 +40,7 @@ program wsinterop;
 
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
+  {$ifdef WINDOWS} WS.Transport.Iocp, WS.Transport.Iocp.Native, {$endif}
   syncobjs,
   SysUtils, Classes, Sockets, Process,
   TransportSecurity,
@@ -5071,6 +5072,8 @@ begin
   if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
 end;
 
+procedure RunTlsDrainCase(const ATls: TWSTransportTls; const ACaFile: string); forward;
+
 procedure CheckTlsAfterDeadline(AClient: TWSClient; const AUrl: string);
 const
   BudgetMs = 1500;
@@ -5415,6 +5418,7 @@ begin
       TlsCfg.Enabled := True;
       TlsCfg.Pkcs12Path := TlsDir + 'identity.p12';
       TlsCfg.Pkcs12Passphrase := TlsPassphrase;
+      RunTlsDrainCase(TlsCfg, TlsDir + 'ca.crt');
       TlsCfg.InputHighWater := TlsInputHighWater;
       TlsCfg.OutputCapacity := TlsOutputCapacity;
       TlsCfg.HandshakeDeadlineMs := TlsHandshakeDeadlineMs;
@@ -5929,6 +5933,7 @@ begin
       TlsCfg.Enabled := True;
       TlsCfg.Pkcs12Path := TlsDir + 'identity.p12';
       TlsCfg.Pkcs12Passphrase := TlsPassphrase;
+      RunTlsDrainCase(TlsCfg, TlsDir + 'ca.crt');
       TlsSrvT := TServerThread.Create(True);
       TlsSrvT.Srv := TWSServer.Create(0, TlsCfg, True);
       TlsSrvT.Srv.OnMessage := Echo.OnMsg;
@@ -6457,13 +6462,17 @@ begin
   RunStartContractCase;
 end;
 
+{$I WS.Interop.Drain.inc}
+
 type
   TPushHost = class
   public
     LastId: NativeUInt;
-    WakeCalls: LongInt;
+    WakeCalls, TaggedCalls: LongInt;
+    Closed: LongInt;
     LastPending: NativeInt;
     procedure HandleOpen(AConn: TWSConnection);
+    procedure HandleClose(AConn: TWSConnection);
     procedure SendTagged(AConn: TWSConnection);
     procedure SendWake(AConn: TWSConnection);
     procedure SendAllTag(AConn: TWSConnection);
@@ -6474,10 +6483,16 @@ begin
   LastId := AConn.Id;
 end;
 
+procedure TPushHost.HandleClose(AConn: TWSConnection);
+begin
+  InterLockedIncrement(Closed);
+end;
+
 procedure TPushHost.SendTagged(AConn: TWSConnection);
 var
   Msg: RawByteString;
 begin
+  InterLockedIncrement(TaggedCalls);
   LastPending := AConn.PendingOutput;
   Msg := 'id-post';
   AConn.SendText(@Msg[1], Length(Msg));
@@ -6507,6 +6522,7 @@ var
   PushPort: Word;
   C1, C2: TWSClient;
   Id1, Id2: NativeUInt;
+  BeforeTag, BeforeWake: LongInt;
   IsText: Boolean;
   Data: TBytes;
   S1, S2: RawByteString;
@@ -6518,6 +6534,7 @@ begin
   PushSrvT := TServerThread.Create(True);
   PushSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
   PushSrvT.Srv.OnOpen := Host.HandleOpen;
+  PushSrvT.Srv.OnClientClose := Host.HandleClose;
   PushPort := PushSrvT.Srv.Port;
   PushSrvT.Srv.Start;
   PushSrvT.Start;
@@ -6565,12 +6582,22 @@ begin
       'server-push: Server.PostAll delivers to every open connection');
 
     C2.Close(1000, 'done');
-    Sleep(50);
+    Deadline := WSMonotonicMs + 2000;
+    while (InterLockedExchangeAdd(Host.Closed, 0) = 0) and
+      (WSMonotonicMs < Deadline) do Sleep(1);
+    Check(Host.Closed = 1, 'server-push: second connection has retired');
+    BeforeTag := InterLockedExchangeAdd(Host.TaggedCalls, 0);
+    BeforeWake := InterLockedExchangeAdd(Host.WakeCalls, 0);
     PushSrvT.Srv.Post(Id2, Host.SendTagged);
     PushSrvT.Srv.Wake(Id2, Host.SendWake);
     PushSrvT.Srv.Post(999999, Host.SendTagged);
     PushSrvT.Srv.Wake(999999, Host.SendWake);
-    Check(True, 'server-push: Post/Wake on closed or unknown ID is a safe no-op');
+    PushSrvT.Srv.Post(Id1, Host.SendAllTag);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'all-ok') and
+      (InterLockedExchangeAdd(Host.TaggedCalls, 0) = BeforeTag) and
+      (InterLockedExchangeAdd(Host.WakeCalls, 0) = BeforeWake),
+      'server-push: closed and unknown IDs run no callbacks before a live sentinel');
     C1.Close(1000, 'done');
   finally
     C2.Free;
@@ -6584,9 +6611,12 @@ begin
   end;
 end;
 
+{$I WS.Interop.Transport.inc}
+
 type
   TApiHost = class
   public
+    Opened: TEvent;
     SeenUpgradePeer: string;
     SeenUpgradePort: Word;
     SeenOpenPeer: string;
@@ -6636,6 +6666,7 @@ begin
   SeenOpenPort := AConn.PeerPort;
   SeenPath := AConn.Path;
   SeenSubproto := AConn.Subprotocol;
+  Opened.SetEvent;
   // Server-initiated Ping (#41) and fragmented reply (#42); verify misuse
   // fails loudly with EWSProtocol instead of silently dropping. Use a
   // >= 1024-byte payload mid-fragment so the gather-send path is exercised.
@@ -6789,6 +6820,7 @@ var
 begin
   AStressPhase := 'server-api section';
   Host := TApiHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
   ApiSrvT := TServerThread.Create(True);
   ApiSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
   ApiSrvT.Srv.SetProtocols(['chat', 'graphql-ws']);
@@ -6804,6 +6836,10 @@ begin
     Fd := RawConnect(ApiPort);
     Head := RawUpgrade(Fd,
       'Sec-WebSocket-Protocol: other, graphql-ws'#13#10, Eof);
+    // Completion of the 101 can race OnOpen. Keep the peer alive until
+    // the callback publishes its snapshot before inspecting its fields.
+    Check(Host.Opened.WaitFor(3000) = wrSignaled,
+      'server-api: OnOpen completed the peer snapshot');
     CloseSocket(Fd);
     Check(Is101(Head) and
       (HeaderValue(Head, 'Sec-WebSocket-Protocol') = 'graphql-ws') and
@@ -6949,6 +6985,7 @@ begin
     Check(ApiSrvT.Srv.Stopped, 'server-api: Stopped is True after Stop');
     ApiSrvT.Srv.Free;
     ApiSrvT.Free;
+    Host.Opened.Free;
     Host.Free;
   end;
   Wire := '';
@@ -7733,6 +7770,8 @@ begin
   RunHandlerFaultSection(StressPhase);
   RunStartSection(StressPhase);
   RunServerPushSection(StressPhase);
+  RunTransportLifetimeSection(StressPhase);
+  RunDrainSection(StressPhase);
   RunServerApiSection(StressPhase);
   RunClientApiSection(StressPhase);
   RunIdleBufferTrimCase(False);

@@ -43,7 +43,8 @@ echo "== cross-compiling ${PROGRAM} for i386-win32"
 # fine). --user keeps the outputs owned by the caller on rootful Docker.
 rm -f "${OUT}/${PROGRAM}.exe"
 docker run --rm --user "$(id -u):$(id -g)" -v "${ROOT}:/workspace:ro" -v "${OUT}:/out" \
-  "${CROSS_IMAGE}" "${PROGRAM}" \
+  --entrypoint /bin/bash \
+  "${CROSS_IMAGE}" /workspace/tools/win32/compile.sh "${PROGRAM}" \
   | grep -E "Error|Fatal|Warning|lines compiled" || [ "${PIPESTATUS[0]}" -eq 0 ]
 [ -f "${OUT}/${PROGRAM}.exe" ] || { echo "error: ${OUT}/${PROGRAM}.exe was not produced" >&2; exit 1; }
 

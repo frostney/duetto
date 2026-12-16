@@ -13,7 +13,7 @@
 | Tool | Version / source | Role |
 | --- | --- | --- |
 | FPC | 3.2.2 (apt, pinned Homebrew bottles or Windows installer) | compiler, Delphi mode via `source/units/WS.Shared.inc` |
-| lwpt | 0.11.0 release binary (checksum-verified tarball, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
+| lwpt | 0.11.0 release binary (checksum-verified archive, pinned as `LWPT_VERSION` in CI) | build, test discovery, formatter, dependency install |
 | Lefthook | ≥ 1.5 | pre-commit formatter hook (`lefthook install`) |
 | Docker | any recent | Autobahn testsuite container |
 | git-cliff | latest | changelog generation from Conventional Commits |
@@ -173,10 +173,14 @@ CA. Tests set client trust for the connection on Windows and macOS and
 exercise certificate rotation. They leave the system trust store alone.
 The macOS transport uses Network.framework and Windows uses SChannel.
 
-The test workflows install the lwpt release binary from a checksum-verified
-tarball (no sibling checkout, no bootstrap). Every leg — Windows
-included — verifies dependencies against the committed lockfile via
-`lwpt install --frozen`. duetto has no committed toolchain binaries.
+The test and Autobahn jobs use [setup-lwpt](https://github.com/frostney/setup-lwpt)
+to verify and install the release named by `LWPT_VERSION`. The action
+revision is pinned separately by commit. When updating it, change all
+four calls in `pr.yml` and `ci.yml` together. The workflows install FPC
+first. On Windows the action selects the compiler and units for the
+CI job's `target` or the PR job's `fpc-win-target` from that installation.
+Each job still verifies the committed modules and lockfile with
+`lwpt install --frozen`.
 
 ### Dependency layout note
 
