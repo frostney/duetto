@@ -22,6 +22,23 @@ REPORT_DIR="$CONFIG_DIR/reports"
 # the judge does not change underneath them. Bump both together.
 IMAGE="crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
 MODE="${1:-}"
+SPLIT_PARTS=(12.1 12.2 12.3 12.4 12.5 13.1 13.2 13.3 13.4 13.5 13.6 13.7)
+
+write_autobahn_spec() {
+  local base_spec="$1" part="$2" out_spec="$3"
+  python3 - "$base_spec" "$part" >"$out_spec" <<'PYTHON'
+import json
+import sys
+with open(sys.argv[1]) as handle:
+    spec = json.load(handle)
+part = sys.argv[2]
+if part == "base":
+    spec["exclude-cases"] = ["12.*", "13.*"]
+elif part != "full":
+    spec["cases"] = [part + ".*"]
+print(json.dumps(spec))
+PYTHON
+}
 
 wait_for_port() {
   local port="$1" tries=60
@@ -35,6 +52,37 @@ wait_for_port() {
   done
 }
 
+run_client_part() {
+  local part="$1" dir="$REPORT_DIR/$1" rc=0
+  mkdir "$dir"
+  write_autobahn_spec "$CONFIG_DIR/fuzzingserver.json" "$part" "$dir/spec.json"
+  CNAME="duetto-autobahn-client-$$-${part//./-}"
+  echo "=== autobahn fuzzingserver part $part vs build/wsautobahn ==="
+  docker run -d --name "$CNAME" -e PYTHONUNBUFFERED=1 \
+    -v "$dir:/reports" \
+    -p 9001:9001 "$IMAGE" \
+    wstest -m fuzzingserver -s /reports/spec.json >/dev/null
+  wait_for_port 9001
+
+  "$ROOT/build/wsautobahn" --agent=duetto || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    "$ROOT/build/wsautobahn" --agent=duetto-deflate --deflate || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "=== autobahn fuzzingserver part $part failed (rc=$rc, duetto#98 diagnostics) ===" >&2
+    docker inspect "$CNAME" --format 'ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' >&2 || true
+    docker logs --tail 30 "$CNAME" >&2 || true
+    docker rm -f "$CNAME" >/dev/null 2>&1 || true
+    CNAME=""
+    exit "$rc"
+  fi
+
+  docker stop "$CNAME" >/dev/null
+  docker rm -f "$CNAME" >/dev/null
+  CNAME=""
+  INDEXES+=("$dir/client/index.json")
+}
+
 run_client_suite() {
   # Direction 1: the suite is the server, our client (wsautobahn) is the
   # peer under test. Runs everywhere Docker runs.
@@ -43,21 +91,19 @@ run_client_suite() {
   REPORT_DIR=$(mktemp -d "$REPORT_DIR/run.XXXXXXXX")
   echo "Reports: $REPORT_DIR"
 
-  echo "=== autobahn fuzzingserver vs build/wsautobahn ==="
-  CONTAINER=$(docker run -d --rm -e PYTHONUNBUFFERED=1 \
-    -v "$CONFIG_DIR:/config:ro" -v "$REPORT_DIR:/reports" \
-    -p 9001:9001 "$IMAGE" \
-    wstest -m fuzzingserver -s /config/fuzzingserver.json)
-  trap 'docker stop "$CONTAINER" >/dev/null 2>&1 || true' EXIT
-  wait_for_port 9001
-
-  "$ROOT/build/wsautobahn" --agent=duetto
-  "$ROOT/build/wsautobahn" --agent=duetto-deflate --deflate
-
-  docker stop "$CONTAINER" >/dev/null
+  CNAME=""
+  trap 'if [ -n "$CNAME" ]; then docker rm -f "$CNAME" >/dev/null 2>&1 || true; fi' EXIT
+  INDEXES=()
+  if [ "${AUTOBAHN_SPLIT:-1}" = 1 ]; then
+    run_client_part base
+    for part in "${SPLIT_PARTS[@]}"; do
+      run_client_part "$part"
+    done
+  else
+    run_client_part full
+  fi
   trap - EXIT
-  python3 "$ROOT/tools/autobahn-check.py" --direction=client \
-    "$REPORT_DIR/client/index.json"
+  python3 "$ROOT/tools/autobahn-check.py" --direction=client "${INDEXES[@]}"
 }
 
 wait_for_echo() {
@@ -104,7 +150,7 @@ run_server_suite() {
     run_macos
   elif [ "${AUTOBAHN_SPLIT:-1}" = 1 ]; then
     run_part base
-    for part in 12.1 12.2 12.3 12.4 12.5 13.1 13.2 13.3 13.4 13.5 13.6 13.7; do
+    for part in "${SPLIT_PARTS[@]}"; do
       run_part "$part"
     done
   else
@@ -144,18 +190,7 @@ stop_sampler() {
 run_part() {
   local part="$1" dir="$REPORT_DIR/$1" rc=0
   mkdir "$dir"
-  python3 - "$CONFIG_DIR/fuzzingclient.json" "$part" >"$dir/spec.json" <<'PYTHON'
-import json
-import sys
-with open(sys.argv[1]) as handle:
-    spec = json.load(handle)
-part = sys.argv[2]
-if part == "base":
-    spec["exclude-cases"] = ["12.*", "13.*"]
-elif part != "full":
-    spec["cases"] = [part + ".*"]
-print(json.dumps(spec))
-PYTHON
+  write_autobahn_spec "$CONFIG_DIR/fuzzingclient.json" "$part" "$dir/spec.json"
   CNAME="duetto-autobahn-server-$$-${part//./-}"
   : >"$dir/wstest.log"
   TELEMETRY_FAILED=0
