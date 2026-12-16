@@ -2,8 +2,14 @@
 // Runs against TransportSecurity's memory-BIO server on every platform
 // (OpenSSL on Linux, SecureTransport on macOS, SChannel on Windows) so
 // buffered TLS records, partial ciphertext stalls, non-blocking polls,
-// fragmented frames, control replies under backpressure, close echoes,
-// clean EOF, TLS errors and deadline clearing are all exercised end to end.
+// fragmented frames, control replies under observed backpressure, close
+// echoes from buffered TLS state, clean EOF, TLS errors and deadline
+// clearing are all exercised end to end.
+
+{$ifdef WINDOWS}
+function InteropIoctlSocket(ASock: Tsocket; ACmd: LongInt;
+  var AArg: LongWord): LongInt; stdcall; external 'ws2_32.dll' name 'ioctlsocket';
+{$endif}
 
 type
   TTlsBoundedMode = (
@@ -29,17 +35,23 @@ type
     function DrainCiphertext(AFd: Tsocket): Boolean;
     function EncryptToString(const APlain: RawByteString): RawByteString;
     function SendEncrypted(const APlain: RawByteString): Boolean;
+    function DrainServerPlaintext: Boolean;
+    function TryPopClientFrame(out AOpcode: Byte;
+      out APayload: RawByteString; out AError: Boolean): Boolean;
     function ReadPlainUntil(ATargetLen: Integer; ATimeoutMs: Integer): Boolean;
     function ReadClientFrame(out AOpcode: Byte; out APayload: RawByteString;
       ATimeoutMs: Integer): Boolean;
+    function AcceptCancellable(ATimeoutMs: Integer): Tsocket;
     function DoHandshakeAndUpgrade(out AParsed: TWSServerHandshake): Boolean;
   public
     Listener: Tsocket;
     Mode: TTlsBoundedMode;
     StepEvent: TEvent;
+    StepEvent2: TEvent;
     DoneEvent: TEvent;
     PeerOk: Boolean;
     PeerCount: Integer;
+    BackpressureObserved: Boolean;
     PeerNote: string;
     constructor Create(ACtx: TTransportSecurityServerContext;
       AListener: Tsocket; AMode: TTlsBoundedMode);
@@ -61,6 +73,40 @@ type
     procedure HandleMessage(AClient: TWSClient; AText: Boolean;
       P: PByte; Len: NativeInt);
   end;
+
+function SetTlsPeerNonBlocking(AFd: Tsocket; AOn: Boolean): Boolean;
+{$ifdef UNIX}
+var
+  Flags: LongInt;
+begin
+  Flags := fpFcntl(AFd, F_GETFL, 0);
+  if Flags < 0 then Exit(False);
+  if AOn then Flags := Flags or O_NONBLOCK
+  else Flags := Flags and not O_NONBLOCK;
+  Result := fpFcntl(AFd, F_SETFL, Flags) = 0;
+end;
+{$else}
+const
+  INTEROP_FIONBIO = LongInt($8004667E);
+var
+  ModeVal: LongWord;
+begin
+  if AOn then ModeVal := 1 else ModeVal := 0;
+  Result := InteropIoctlSocket(AFd, INTEROP_FIONBIO, ModeVal) = 0;
+end;
+{$endif}
+
+function IsTlsPeerWouldBlock: Boolean;
+var
+  Err: LongInt;
+begin
+  Err := SocketError;
+  {$ifdef UNIX}
+  Result := (Err = ESockEWOULDBLOCK) or (Err = ESysEAGAIN) or (Err = ESysEINTR);
+  {$else}
+  Result := (Err = 10035) or (Err = 10004); // WSAEWOULDBLOCK, WSAEINTR
+  {$endif}
+end;
 
 function MakeTlsServerFrame(AFin: Boolean; AOpcode: Byte;
   const APayload: RawByteString): RawByteString;
@@ -112,17 +158,40 @@ begin
   Mode := AMode;
   FFd := -1;
   StepEvent := TEvent.Create(nil, True, False, '');
+  StepEvent2 := TEvent.Create(nil, True, False, '');
   DoneEvent := TEvent.Create(nil, True, False, '');
   PeerOk := False;
   PeerCount := 0;
+  BackpressureObserved := False;
   PeerNote := '';
 end;
 
 destructor TTlsBoundedPeer.Destroy;
 begin
   StepEvent.Free;
+  StepEvent2.Free;
   DoneEvent.Free;
   inherited;
+end;
+
+function TTlsBoundedPeer.AcceptCancellable(ATimeoutMs: Integer): Tsocket;
+var
+  StopAt: QWord;
+  WaitLeft, Ready: Integer;
+begin
+  Result := -1;
+  StopAt := WSMonotonicMs + QWord(ATimeoutMs);
+  while not Terminated do
+  begin
+    WaitLeft := RemainingMs(StopAt);
+    if WaitLeft <= 0 then Exit;
+    if WaitLeft > 50 then WaitLeft := 50;
+    Ready := WaitSocket(Listener, False, WaitLeft);
+    if Ready < 0 then Exit;
+    if Ready = 0 then Continue;
+    Result := fpAccept(Listener, nil, nil);
+    Exit;
+  end;
 end;
 
 function TTlsBoundedPeer.DrainCiphertext(AFd: Tsocket): Boolean;
@@ -179,6 +248,69 @@ begin
   Result := SendAllRaw(FFd, @Wire[1], Length(Wire));
 end;
 
+function TTlsBoundedPeer.DrainServerPlaintext: Boolean;
+var
+  Buf: array[0..4095] of Byte;
+  R: TTransportSecurityIOResult;
+  Chunk: RawByteString;
+begin
+  repeat
+    R := TransportSecurityServerRead(FConn, Buf, SizeOf(Buf));
+    if R.BytesProcessed > 0 then
+    begin
+      SetString(Chunk, PAnsiChar(@Buf[0]), R.BytesProcessed);
+      FClientPlain := FClientPlain + Chunk;
+      Continue;
+    end;
+    if (R.State = tssPeerClosed) or (R.State = tssError) then Exit(False);
+    Break;
+  until False;
+  Result := True;
+end;
+
+function TTlsBoundedPeer.TryPopClientFrame(out AOpcode: Byte;
+  out APayload: RawByteString; out AError: Boolean): Boolean;
+var
+  Hdr: TWSFrameHeader;
+  ParseRes: TWSParseResult;
+  TotalLen, I: Integer;
+  MaskBytes: array[0..3] of Byte;
+begin
+  AOpcode := 0;
+  APayload := '';
+  AError := False;
+  if Length(FClientPlain) = 0 then Exit(False);
+  ParseRes := ParseFrameHeader(PByte(@FClientPlain[1]),
+    Length(FClientPlain), Hdr);
+  if ParseRes = wprProtocolError then
+  begin
+    AError := True;
+    Exit(False);
+  end;
+  if ParseRes <> wprOK then Exit(False);
+  TotalLen := Hdr.HeaderLen + Integer(Hdr.PayloadLen);
+  if Length(FClientPlain) < TotalLen then Exit(False);
+  AOpcode := Hdr.Opcode;
+  SetLength(APayload, Integer(Hdr.PayloadLen));
+  if Hdr.PayloadLen > 0 then
+  begin
+    Move(FClientPlain[Hdr.HeaderLen + 1], APayload[1],
+      Integer(Hdr.PayloadLen));
+    if Hdr.Masked then
+    begin
+      MaskBytes[0] := Byte(Hdr.MaskKey and $FF);
+      MaskBytes[1] := Byte((Hdr.MaskKey shr 8) and $FF);
+      MaskBytes[2] := Byte((Hdr.MaskKey shr 16) and $FF);
+      MaskBytes[3] := Byte((Hdr.MaskKey shr 24) and $FF);
+      for I := 0 to Integer(Hdr.PayloadLen) - 1 do
+        APayload[I + 1] := AnsiChar(Byte(APayload[I + 1]) xor
+          MaskBytes[I and 3]);
+    end;
+  end;
+  Delete(FClientPlain, 1, TotalLen);
+  Result := True;
+end;
+
 function TTlsBoundedPeer.ReadPlainUntil(ATargetLen: Integer;
   ATimeoutMs: Integer): Boolean;
 var
@@ -225,53 +357,16 @@ end;
 function TTlsBoundedPeer.ReadClientFrame(out AOpcode: Byte;
   out APayload: RawByteString; ATimeoutMs: Integer): Boolean;
 var
-  Hdr: TWSFrameHeader;
-  ParseRes: TWSParseResult;
-  TotalLen, I: Integer;
-  MaskBytes: array[0..3] of Byte;
   StopAt: QWord;
   WaitLeft: Integer;
+  FrameErr: Boolean;
 begin
   AOpcode := 0;
   APayload := '';
   StopAt := WSMonotonicMs + QWord(ATimeoutMs);
   repeat
-    if Length(FClientPlain) > 0 then
-      ParseRes := ParseFrameHeader(PByte(@FClientPlain[1]),
-        Length(FClientPlain), Hdr)
-    else
-      ParseRes := wprNeedMore;
-    if ParseRes = wprProtocolError then Exit(False);
-    if ParseRes = wprOK then
-    begin
-      TotalLen := Hdr.HeaderLen + Integer(Hdr.PayloadLen);
-      if Length(FClientPlain) >= TotalLen then
-      begin
-        AOpcode := Hdr.Opcode;
-        SetLength(APayload, Integer(Hdr.PayloadLen));
-        if Hdr.PayloadLen > 0 then
-        begin
-          Move(FClientPlain[Hdr.HeaderLen + 1], APayload[1],
-            Integer(Hdr.PayloadLen));
-          if Hdr.Masked then
-          begin
-            MaskBytes[0] := Byte(Hdr.MaskKey and $FF);
-            MaskBytes[1] := Byte((Hdr.MaskKey shr 8) and $FF);
-            MaskBytes[2] := Byte((Hdr.MaskKey shr 16) and $FF);
-            MaskBytes[3] := Byte((Hdr.MaskKey shr 24) and $FF);
-            for I := 0 to Integer(Hdr.PayloadLen) - 1 do
-              APayload[I + 1] := AnsiChar(Byte(APayload[I + 1]) xor
-                MaskBytes[I and 3]);
-          end;
-        end;
-        Delete(FClientPlain, 1, TotalLen);
-        Exit(True);
-      end;
-      WaitLeft := RemainingMs(StopAt);
-      if (WaitLeft <= 0) or not ReadPlainUntil(TotalLen, WaitLeft) then
-        Exit(False);
-      Continue;
-    end;
+    if TryPopClientFrame(AOpcode, APayload, FrameErr) then Exit(True);
+    if FrameErr then Exit(False);
     WaitLeft := RemainingMs(StopAt);
     if (WaitLeft <= 0) or not ReadPlainUntil(Length(FClientPlain) + 1, WaitLeft) then
       Exit(False);
@@ -314,7 +409,7 @@ begin
     end;
   until Terminated;
 
-  while (not Terminated) do
+  while not Terminated do
   begin
     HdrEnd := 0;
     if Length(FClientPlain) > 0 then
@@ -333,12 +428,16 @@ end;
 procedure TTlsBoundedPeer.Execute;
 var
   Parsed: TWSServerHandshake;
-  Resp, Frame1, Frame2, Frame3, Wire1, Wire2, Wire, Payload, Junk: RawByteString;
+  Resp, Frame1, Frame2, Frame3, Wire1, Wire2, Wire, PendingWire, Payload, Junk: RawByteString;
   Opcode: Byte;
-  I, Sent: Integer;
+  I, Sent, Got, Off, Accepted, PingsSent, Ready: Integer;
+  SndBuf: LongInt;
+  Buf: array[0..8191] of Byte;
+  StopAt: QWord;
+  FrameErr: Boolean;
   CloseSt: TTransportSecurityState;
 begin
-  FFd := fpAccept(Listener, nil, nil);
+  FFd := AcceptCancellable(5000);
   if FFd < 0 then Exit;
   BeginTransportSecurityServer(FConn, FCtx);
   try
@@ -376,10 +475,12 @@ begin
           if StepEvent.WaitFor(5000) <> wrSignaled then Exit;
           // Release remaining ciphertext bytes of the same record.
           if not SendAllRaw(FFd, @Wire[3], Length(Wire) - 2) then Exit;
-          // Wait longer than the earlier 200 ms timeout before sending the
-          // next message, proving the unbounded ReadMessage has no stale
-          // deadline left over.
-          Sleep(350);
+          // Wait until client finishes its short 200 ms bounded read and
+          // signals StepEvent2 right before entering unbounded ReadMessage.
+          if StepEvent2.WaitFor(5000) <> wrSignaled then Exit;
+          // Delay 450 ms (> 2x the immediately preceding 200 ms bounded read)
+          // so any leaked per-read deadline fails the unbounded read.
+          Sleep(450);
           if not SendEncrypted(MakeTlsServerFrame(True, WS_OP_TEXT,
             'after-unbounded-wait')) then Exit;
           // Confirm bidirectional session state still works after recovery.
@@ -410,23 +511,99 @@ begin
         tbmPingBackpressure:
         begin
           if not SendEncrypted(Resp) then Exit;
-          // Send 64 125-byte Pings (~8.2 KiB, safely below client SO_RCVBUF)
-          // while holding reads on our 8192-byte SO_RCVBUF for 80 ms so the
-          // client's Pong flushes encounter real backpressure on the socket.
+          // Shrink our send buffer (SO_RCVBUF was already shrunk to 4096 on
+          // the listener) and send 128-Ping (~16 KiB) batches without reading
+          // Pongs until our send socket blocks. That happens only once the
+          // client's Pong FlushOut genuinely blocks on send backpressure and
+          // stops draining Pings.
+          SndBuf := 8192;
+          fpSetSockOpt(FFd, SOL_SOCKET, SO_SNDBUF, @SndBuf, SizeOf(SndBuf));
+          if not SetTlsPeerNonBlocking(FFd, True) then Exit;
           Wire := '';
-          for I := 1 to 64 do
+          for I := 1 to 128 do
             Wire := Wire + MakeTlsServerFrame(True, WS_OP_PING,
               StringOfChar(AnsiChar(Ord('0') + (I mod 10)), 125));
-          if not SendEncrypted(Wire) then Exit;
-          Sleep(80);
-          PeerCount := 0;
-          for I := 1 to 64 do
+          PingsSent := 0;
+          PendingWire := '';
+          BackpressureObserved := False;
+          StopAt := WSMonotonicMs + 6000;
+          while (not Terminated) and (WSMonotonicMs < StopAt) and
+                (PingsSent < 65536) do
           begin
-            if not ReadClientFrame(Opcode, Payload, 5000) then Exit;
-            if (Opcode <> WS_OP_PONG) or (Length(Payload) <> 125) then Exit;
-            Inc(PeerCount);
+            if Length(PendingWire) = 0 then
+            begin
+              PendingWire := EncryptToString(Wire);
+              Inc(PingsSent, 128);
+            end;
+            Ready := WaitSocket(FFd, True, 150);
+            if Ready = 0 then
+            begin
+              BackpressureObserved := True;
+              Break;
+            end;
+            if Ready < 0 then Exit;
+            Sent := fpSend(FFd, @PendingWire[1], Length(PendingWire), 0);
+            if Sent > 0 then
+              Delete(PendingWire, 1, Sent)
+            else if IsTlsPeerWouldBlock then
+            begin
+              BackpressureObserved := True;
+              Break;
+            end
+            else
+              Exit;
           end;
-          PeerOk := (PeerCount = 64) and
+          if not BackpressureObserved then Exit;
+          // Keep backpressure applied briefly while the client is blocked in
+          // FlushOut, then finish sending the tail while draining every Pong.
+          Sleep(50);
+          PeerCount := 0;
+          StopAt := WSMonotonicMs + 10000;
+          while (not Terminated) and (WSMonotonicMs < StopAt) and
+                ((Length(PendingWire) > 0) or (PeerCount < PingsSent)) do
+          begin
+            if (Length(PendingWire) > 0) and (WaitSocket(FFd, True, 0) > 0) then
+            begin
+              Sent := fpSend(FFd, @PendingWire[1], Length(PendingWire), 0);
+              if Sent > 0 then
+                Delete(PendingWire, 1, Sent)
+              else if not IsTlsPeerWouldBlock then
+                Exit;
+            end;
+            if WaitSocket(FFd, False, 10) > 0 then
+            begin
+              Got := fpRecv(FFd, @Buf[0], SizeOf(Buf), 0);
+              if Got = 0 then Exit;
+              if Got < 0 then
+              begin
+                if not IsTlsPeerWouldBlock then Exit;
+              end
+              else
+              begin
+                Off := 0;
+                while Off < Got do
+                begin
+                  Accepted := TransportSecurityFeedCiphertext(FConn, @Buf[Off], Got - Off);
+                  if Accepted > 0 then Inc(Off, Accepted);
+                  if not DrainServerPlaintext then Exit;
+                  if Accepted <= 0 then
+                  begin
+                    if not DrainServerPlaintext then Exit;
+                    Sleep(1);
+                  end;
+                end;
+              end;
+            end;
+            while TryPopClientFrame(Opcode, Payload, FrameErr) do
+            begin
+              if (Opcode <> WS_OP_PONG) or (Length(Payload) <> 125) then Exit;
+              Inc(PeerCount);
+            end;
+            if FrameErr then Exit;
+          end;
+          if not SetTlsPeerNonBlocking(FFd, False) then Exit;
+          PeerOk := BackpressureObserved and (Length(PendingWire) = 0) and
+            (PeerCount = PingsSent) and (PingsSent > 0) and
             SendEncrypted(MakeTlsServerFrame(True, WS_OP_TEXT, 'after-bp-pings'));
           DoneEvent.WaitFor(5000);
         end;
@@ -434,13 +611,11 @@ begin
         tbmCallbacks:
         begin
           if not SendEncrypted(Resp) then Exit;
-          // First: fragmented delivery across a timeout for OnFragment.
           if not SendEncrypted(MakeTlsServerFrame(False, WS_OP_TEXT,
             'cb-part1-')) then Exit;
           if StepEvent.WaitFor(5000) <> wrSignaled then Exit;
           if not SendEncrypted(MakeTlsServerFrame(True, WS_OP_CONT,
             'cb-part2')) then Exit;
-          // Wait for client signal (or reply from OnMessage test).
           if ReadClientFrame(Opcode, Payload, 3000) and
              (Opcode = WS_OP_TEXT) and (Payload = 'reply-from-handler') then
             PeerOk := True
@@ -463,13 +638,19 @@ begin
 
         tbmBufferedCloseEcho:
         begin
-          if not SendEncrypted(Resp) then Exit;
-          if not ReadClientFrame(Opcode, Payload, 3000) then Exit;
-          if Opcode <> WS_OP_CLOSE then Exit;
-          // Pipeline a data message and the Close echo inside ONE TLS record.
-          Wire := MakeTlsServerFrame(True, WS_OP_TEXT, 'before-close-echo') +
-            MakeTlsServerFrame(True, WS_OP_CLOSE, #$03#$E8'echo-ok');
-          PeerOk := SendEncrypted(Wire);
+          // Pipeline 101 + Frame1 (exact 8192 bytes) + Close(1000, 'echo-ok')
+          // in ONE TLS record and send nothing else afterward. Connect's
+          // 8192-byte ReadUpgradeResponse consumes 101 + Frame1 and leaves
+          // the Close frame buffered inside TLS with an EMPTY kernel socket,
+          // so Client.Close's AwaitCloseEcho must drain TLS state directly.
+          Frame1 := MakeTlsServerFrame(True, WS_OP_BINARY,
+            StringOfChar('c', 8192 - Length(Resp) - 4));
+          Frame2 := MakeTlsServerFrame(True, WS_OP_CLOSE, #$03#$E8'echo-ok');
+          if not SendEncrypted(Resp + Frame1 + Frame2) then Exit;
+          // Confirm the client still sent its own Close frame cleanly.
+          if ReadClientFrame(Opcode, Payload, 3000) and
+             (Opcode = WS_OP_CLOSE) then
+            PeerOk := True;
           DoneEvent.WaitFor(2000);
         end;
 
@@ -536,32 +717,36 @@ begin
   if APeer <> nil then
   begin
     APeer.StepEvent.SetEvent;
+    APeer.StepEvent2.SetEvent;
     APeer.DoneEvent.SetEvent;
     APeer.Terminate;
-  end;
-  if AListener >= 0 then
-  begin
-    CloseSocket(AListener);
-    AListener := -1;
   end;
   if APeer <> nil then
   begin
     APeer.WaitFor;
     FreeAndNil(APeer);
   end;
+  if AListener >= 0 then
+  begin
+    CloseSocket(AListener);
+    AListener := -1;
+  end;
 end;
 
 procedure FinishTlsBoundedPeer(var APeer: TTlsBoundedPeer;
-  var AListener: Tsocket; out APeerOk: Boolean; out APeerCount: Integer);
+  var AListener: Tsocket; out APeerOk: Boolean; out APeerCount: Integer;
+  out APeerBp: Boolean); overload;
 begin
   APeerOk := False;
   APeerCount := 0;
+  APeerBp := False;
   if APeer <> nil then
   begin
     APeer.DoneEvent.SetEvent;
     APeer.WaitFor;
     APeerOk := APeer.PeerOk;
     APeerCount := APeer.PeerCount;
+    APeerBp := APeer.BackpressureObserved;
     FreeAndNil(APeer);
   end;
   if AListener >= 0 then
@@ -569,6 +754,14 @@ begin
     CloseSocket(AListener);
     AListener := -1;
   end;
+end;
+
+procedure FinishTlsBoundedPeer(var APeer: TTlsBoundedPeer;
+  var AListener: Tsocket; out APeerOk: Boolean; out APeerCount: Integer); overload;
+var
+  IgnoredBp: Boolean;
+begin
+  FinishTlsBoundedPeer(APeer, AListener, APeerOk, APeerCount, IgnoredBp);
 end;
 
 function LoadTlsBoundedBytes(const APath: string): TBytes;
@@ -596,7 +789,7 @@ var
   Cli: TWSClient;
   Host: TTlsBoundedCallbackHost;
   SrvT: TServerThread;
-  IsText, IsText1, Ok, PeerOk: Boolean;
+  IsText, IsText1, Ok, PeerOk, ObservedBp: Boolean;
   PeerCount: Integer;
   Data: TBytes;
   Raw1: RawByteString;
@@ -650,7 +843,8 @@ begin
     end;
 
     // 2. Partial TLS record stall -> successive timeouts & polls -> exact recovery
-    //    -> cleared deadline on unbounded ReadMessage -> bidirectional send/echo
+    //    -> short 200 ms bounded read -> synchronized 450 ms unbounded ReadMessage
+    //    -> bidirectional send/echo
     Listener := OpenLoopbackListener(PeerPort);
     Peer := TTlsBoundedPeer.Create(Ctx, Listener, tbmPartialRecover);
     Peer.Start;
@@ -685,18 +879,23 @@ begin
       Check(Ok,
         'tls bounded read: retry after partial-record timeouts recovers exact message with intact TLS state');
 
+      // Arm a short 200 ms bounded read immediately before the unbounded read,
+      // then synchronize a 450 ms peer delay (> 2x the 200 ms budget) so any
+      // leaked deadline would time out the unbounded ReadMessage.
+      Res3 := Cli.ReadMessage(IsText, Data, 200);
       T0 := WSMonotonicMs;
-      Ok := Cli.ReadMessage(IsText, Data) and IsText and
+      Peer.StepEvent2.SetEvent;
+      Ok := (Res3 = wrrTimeout) and Cli.ReadMessage(IsText, Data) and IsText and
         (AsRaw(Data) = 'after-unbounded-wait');
       Elapsed := Integer(WSMonotonicMs - T0);
       Cli.SendText('post-recovery-send');
       Res2 := Cli.ReadMessage(IsText, Data, 2000);
-      Ok := Ok and (Elapsed >= 250) and (Res2 = wrrMessage) and IsText and
+      Ok := Ok and (Elapsed >= 400) and (Res2 = wrrMessage) and IsText and
         (AsRaw(Data) = 'echo:post-recovery-send');
       Cli.Close(1000, '');
       FinishTlsBoundedPeer(Peer, Listener, PeerOk, PeerCount);
       Check(Ok and PeerOk,
-        Format('tls bounded read: per-read deadline clears for unbounded ReadMessage (%d ms) and bidirectional send/echo',
+        Format('tls bounded read: 200 ms read deadline clears for unbounded ReadMessage (%d ms) and bidirectional send/echo',
           [Elapsed]));
     finally
       FreeAndNil(Cli);
@@ -729,8 +928,8 @@ begin
       StopTlsBoundedPeer(Peer, Listener);
     end;
 
-    // 3b. Interleaved Ping/Pong replies under peer socket backpressure
-    Listener := OpenLoopbackListener(PeerPort, 8192);
+    // 3b. Interleaved Ping/Pong replies under observed peer socket backpressure
+    Listener := OpenLoopbackListener(PeerPort, 4096);
     Peer := TTlsBoundedPeer.Create(Ctx, Listener, tbmPingBackpressure);
     Peer.Start;
     Cli := TWSClient.Create;
@@ -738,12 +937,14 @@ begin
       Cli.TlsOptions := CliTls;
       Cli.CloseTimeoutMs := 0;
       Cli.Connect(Format('wss://127.0.0.1:%d/', [PeerPort]));
-      Res := Cli.ReadMessage(IsText, Data, 5000);
+      Res := Cli.ReadMessage(IsText, Data, 12000);
       Cli.Close(1000, '');
-      FinishTlsBoundedPeer(Peer, Listener, PeerOk, PeerCount);
+      FinishTlsBoundedPeer(Peer, Listener, PeerOk, PeerCount, ObservedBp);
       Check((Res = wrrMessage) and IsText and
-        (AsRaw(Data) = 'after-bp-pings') and PeerOk and (PeerCount = 64),
-        'tls bounded read: 64 interleaved Ping/Pong replies flush cleanly under peer backpressure');
+        (AsRaw(Data) = 'after-bp-pings') and ObservedBp and PeerOk and
+        (PeerCount > 0),
+        Format('tls bounded read: %d interleaved Ping/Pong replies survive observed send backpressure',
+          [PeerCount]));
     finally
       FreeAndNil(Cli);
       StopTlsBoundedPeer(Peer, Listener);
@@ -823,15 +1024,19 @@ begin
       StopTlsBoundedPeer(Peer, Listener);
     end;
 
-    // 4b. Buffered data + Close echo drained cleanly by CloseTimeoutMs over wss://
+    // 4b. Close echo buffered inside TLS (empty kernel socket) drained by Close
     Listener := OpenLoopbackListener(PeerPort);
     Peer := TTlsBoundedPeer.Create(Ctx, Listener, tbmBufferedCloseEcho);
     Peer.Start;
     Cli := TWSClient.Create;
     try
       Cli.TlsOptions := CliTls;
-      Cli.CloseTimeoutMs := 2000;
+      Cli.CloseTimeoutMs := 500;
       Cli.Connect(Format('wss://127.0.0.1:%d/', [PeerPort]));
+      Sleep(50);
+      // Connect read 8192 bytes (101 + Frame1); Close sits buffered inside TLS
+      // with an empty kernel socket, so Cli.Open is still True before Close.
+      Ok := Cli.Open and (not Cli.CloseReceived);
       T0 := WSMonotonicMs;
       Cli.Close(1000, 'bye');
       Elapsed := Integer(WSMonotonicMs - T0);
@@ -839,11 +1044,11 @@ begin
       Raw1 := AsRaw(Data);
       Res2 := Cli.ReadMessage(IsText, Data, 0);
       FinishTlsBoundedPeer(Peer, Listener, PeerOk, PeerCount);
-      Check((not Cli.Open) and Cli.CloseReceived and (Cli.PeerCloseCode = 1000) and
-        (Cli.PeerCloseReason = 'echo-ok') and (Elapsed < 1000) and
-        (Res = wrrMessage) and IsText1 and (Raw1 = 'before-close-echo') and
-        (Res2 = wrrClosed) and PeerOk,
-        Format('tls bounded read: Close drains buffered message + Close echo over wss:// (%d ms)',
+      Check(Ok and (not Cli.Open) and Cli.CloseReceived and
+        (Cli.PeerCloseCode = 1000) and (Cli.PeerCloseReason = 'echo-ok') and
+        (Elapsed < 200) and (Res = wrrMessage) and (not IsText1) and
+        (Length(Raw1) > 7000) and (Res2 = wrrClosed) and PeerOk,
+        Format('tls bounded read: Close drains TLS-buffered Close echo without extra socket input (%d ms)',
           [Elapsed]));
     finally
       FreeAndNil(Cli);
