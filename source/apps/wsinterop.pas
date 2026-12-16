@@ -2454,7 +2454,7 @@ var
   Raw: RawByteString;
   HS: TWSServerHandshake;
   Buf: array[0..4095] of Byte;
-  Got, Sent: Integer;
+  Got, Sent, SplitEnd: Integer;
   Eof: Boolean;
 begin
   Fd := fpAccept(Listener, nil, nil);
@@ -2504,7 +2504,26 @@ begin
     RequestHost := HS.Host;
     RequestTarget := HS.Path;
     Raw := UpgradeBytes(HS);
-    Sent := 0;
+    // Split just before CRLFCRLF so the completing RawRead pulls trailing
+    // greeting bytes past 65536 total while the header block stays <= 65536.
+    if Mode in [rpmGreeting, rpmHeaderLimit] then
+    begin
+      SplitEnd := HandshakeFindEnd(Raw) - 4;
+      Sent := 0;
+      while Sent < SplitEnd do
+      begin
+        Got := fpSend(Fd, @Raw[Sent + 1], SplitEnd - Sent, 0);
+        if Got <= 0 then
+        begin
+          Failure := 'upgrade response lost';
+          Exit;
+        end;
+        Inc(Sent, Got);
+      end;
+      Sleep(40);
+    end
+    else
+      Sent := 0;
     while Sent < Length(Raw) do
     begin
       Got := fpSend(Fd, @Raw[Sent + 1], Length(Raw) - Sent, 0);
@@ -3303,13 +3322,16 @@ var
   Port: Word;
   Peer: TRobustPeer;
   Client: TWSClient;
-  IsText, Closed, Raised, Queued: Boolean;
+  IsText, Closed, ClosedInConnect, Raised, Queued: Boolean;
   Data: TBytes;
 begin
   Peer := StartRobustPeer(AMode, Listener, Port);
   Client := TWSClient.Create;
   try
     Client.Connect(Format('ws://127.0.0.1:%d/', [Port]));
+    // Pipelined Close behind 101 must close Open inside Connect, before ReadMessage.
+    ClosedInConnect := (not Client.Open) and Client.CloseReceived and
+      (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye');
     if AMode = rpmOtherClose then Client.Close(1000, 'done');
     Queued := (AMode = rpmBufferedClose) and
       (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
@@ -3325,8 +3347,9 @@ begin
           except
             on EWSClient do Raised := True;
           end;
-          Check(Queued and Raised and Closed and Client.CloseReceived and
-            (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye'),
+          Check(ClosedInConnect and Queued and Raised and Closed and
+            Client.CloseReceived and (Client.PeerCloseCode = 1000) and
+            (Client.PeerCloseReason = 'bye'),
             'client: greeting before Close survives, echo ends the pump before TCP EOF');
         end;
       rpmEmptyClose:
