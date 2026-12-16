@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-- Delphi mode, `{$H+}`, and all project-wide directives live in `source/units/Shared.inc` — every unit pulls `{$I Shared.inc}`, directives are never repeated per file.
+- Delphi mode, `{$H+}`, and all project-wide directives live in `source/units/WS.Shared.inc` — every unit pulls `{$I WS.Shared.inc}`, directives are never repeated per file.
 - Naming follows the native-nostalgia-stack conventions: `T`/`I`/`E` type prefixes, `F` fields, `A` parameters, PascalCase everywhere, no abbreviations beyond standard acronyms.
 - `lwpt format` is the canonical formatter; `--check` is the CI form (the Lefthook pre-commit hook runs the rewriting form and re-stages).
 - Units are namespaced in the filename (`WS.<Name>.pas`) and flat under `source/units/`; tests are co-located as `WS.<Name>.Test.pas`.
@@ -10,7 +10,7 @@
 
 ## Compiler directives
 
-`source/units/Shared.inc` holds the single source of truth: Delphi mode,
+`source/units/WS.Shared.inc` holds the single source of truth: Delphi mode,
 `{$H+}`, `{$M+}`, `advancedrecords`, and the dev/production check matrix
 (range/overflow/stack/object checks on in dev, off under `-dPRODUCTION`).
 Changing a project-wide flag means editing the include, not every file.

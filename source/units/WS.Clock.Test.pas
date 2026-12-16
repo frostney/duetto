@@ -5,7 +5,7 @@
 
 program WS.Clock.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -24,8 +24,8 @@ type
 const
   Reads = 100000;
   SleepMs = 200;
-  // Windows' native tick advances in ~15.6 ms steps, so an exact sleep
-  // can read up to one step short.
+  // Sleep can wake slightly early on a coarse OS timer tick, so allow
+  // small scheduling slack below the requested sleep duration.
   TickGranularityMs = 20;
   // Generous upper bound: a loaded CI runner can oversleep, but not by
   // a factor that a nanosecond or microsecond scaling slip would hide in.

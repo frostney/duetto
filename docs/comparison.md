@@ -1,8 +1,8 @@
 # duetto vs Rust, Python, C++ — measured where possible, honest where not
 
-Everything in the **measured** sections ran on one machine on
-2026-09-25. Everything in the **analytical** section is from
-documentation and published benchmarks, clearly labelled.
+The 2026-09-25 Linux runs compare echo servers. The later component
+measurements name their own hosts. Compare rows within one experiment.
+The analytical section draws on documentation and published benchmarks.
 
 ## Environment (read this first)
 
@@ -36,39 +36,60 @@ windows that follow it.
 
 ## Component benchmarks (duetto internals, `wsbench`)
 
-Median of three release runs.
+The 2026-09 Linux and 0.8.0 macOS component tables retain unaffected
+medians from three release runs. The old decoder replayed the last block
+of a context-takeover stream without its history. All 200 replies had
+the right length, but none matched the input. The old round trip counted
+callbacks and echoed the original buffer. Use the
+[checked measurements](#compression-on-linux-arm64) below for these
+operations. The tables label rates computed with powers of 1024 in
+binary units.
 
 | Subject | Result |
 |---|---|
-| Masking — naive byte loop | 3.3 GB/s |
-| Masking — UInt64 XOR (the portable path) | 57.7 GB/s |
-| Masking — SSE2 | 92.0 GB/s |
-| Payload copy, 16 KiB — RTL `Move` / `MovePayload` (libc `memcpy`) | 45.3 / 185.9 GB/s |
-| Payload copy, 256 KiB — RTL `Move` / `MovePayload` | 43.3 / 150.5 GB/s |
-| Masked chunk into a buffer, 16 KiB — copy then unmask / `ApplyMaskCopy` | 61.4 / 90.2 GB/s |
-| Masked chunk into a buffer, 256 KiB — copy then unmask / `ApplyMaskCopy` | 59.7 / 97.5 GB/s |
+| Masking — naive byte loop | 3.3 GiB/s |
+| Masking — UInt64 XOR (the portable path) | 57.7 GiB/s |
+| Masking — SSE2 | 92.0 GiB/s |
+| Payload copy, 16 KiB — RTL `Move` / `MovePayload` (libc `memcpy`) | 45.3 / 185.9 GiB/s |
+| Payload copy, 256 KiB — RTL `Move` / `MovePayload` | 43.3 / 150.5 GiB/s |
+| Masked chunk into a buffer, 16 KiB — copy then unmask / `ApplyMaskCopy` | 61.4 / 90.2 GiB/s |
+| Masked chunk into a buffer, 256 KiB — copy then unmask / `ApplyMaskCopy` | 59.7 / 97.5 GiB/s |
 | Frame header parse (mixed 7/16-bit lengths) | 174 M frames/s |
-| UTF-8 — ASCII fast path | 6.0 GB/s |
-| UTF-8 — pure Höhrmann DFA | 0.95 GB/s |
-| UTF-8 — mixed CJK/ASCII | 0.75 GB/s |
+| UTF-8 — ASCII fast path | 6.0 GiB/s |
+| UTF-8 — pure Höhrmann DFA | 0.95 GiB/s |
+| UTF-8 — mixed CJK/ASCII | 0.75 GiB/s |
 | Opening handshake (parse + respond) | 773 k/s (1.3 µs each) |
-| Deflate compress (JSON-ish, ratio 6.2%) | 267 MB/s |
-| Inflate | 1.83 GB/s |
 
-The UInt64 loop is the only unmask path on aarch64, macOS and Windows.
-Its previous form counted a length down in 32-byte passes, and its speed
-on this CPU depended on things outside its code: where it was placed (a
-static harness shifting it through eight 8-byte offsets read 35.6–52.5
-GB/s) and how the binary was linked (the same bytes at the same address
-read ~52 GB/s static and ~36 with libc linked). The current loop runs 64
-bytes per pass up to an end pointer and read 52–58 GB/s in every one of
-those configurations. The main build before the series happens to read
-36.8 GB/s with the old loop.
+The 2026-09 table above preceded the `0.8.0` kernel series (64-byte unrolled
+ASCII UTF-8 validation, paired AArch64 `ldp`/`stp` masking, Windows x86_64
+SSE2 + `msvcrt.dll` `memcpy`, and gather sends on macOS Network.framework
+and Windows IOCP).
 
-Full in-process round trip — two `TWSProtocol` machines piped
-back-to-back, so every message is masked, parsed, validated and
-unmasked twice, no sockets. Median of three, before and after the
-2026-09 optimisation series:
+### 0.8.0 component benchmarks (2026-12-01, Apple M5 Max)
+
+Median of three release runs (`lwpt build --mode=release wsbench && ./build/wsbench`)
+on Apple M5 Max (`aarch64-Darwin`, FPC 3.2.4, `0.8.0` commit `682492a` —
+different hardware from the Zen 5 Linux tables above, reported separately):
+
+| Subject | Result (median of 3) |
+|---|---|
+| Masking — naive byte loop | 1.78 GiB/s |
+| Masking — UInt64 XOR | 51.52 GiB/s |
+| Masking — AArch64 `ldp`/`stp` | **69.47 GiB/s** |
+| Payload copy, 16 KiB — RTL `Move` / `MovePayload` | 94.8 / 87.8 GiB/s |
+| Masked chunk into a buffer, 16 KiB — copy+unmask / `ApplyMaskCopy` | 54.1 / **95.9 GiB/s** |
+| Masked chunk into a buffer, 256 KiB — copy+unmask / `ApplyMaskCopy` | 37.1 / **85.2 GiB/s** |
+| Frame header parse (mixed 7/16-bit lengths) | 137.4 M frames/s |
+| UTF-8 — 64-byte unrolled ASCII fast path | **77.81 GiB/s** |
+| UTF-8 — pure Höhrmann DFA | 2.06 GiB/s |
+| UTF-8 — mixed CJK/ASCII | 0.84 GiB/s |
+| Opening handshake (parse + respond) | 829 k/s (1.2 µs each) |
+
+### Historical protocol loop
+
+The 2026-09 series below used the old callback-counting loop. These
+medians describe the change in that loop only. They cannot establish
+the cost of echoing the received bytes.
 
 | Payload | Before | After | Change |
 |---|---|---|---|
@@ -85,6 +106,64 @@ when read every iteration, because FPC's `clock_gettime` is a raw
 syscall: back to back on one core, reading it every iteration gave
 7.1 M/s at 64 B and reading it once per 256 iterations (what the loop
 now does) 12.1 M/s — about 40% of each iteration had been the clock.
+
+### Compression on Linux ARM64
+
+These measurements used FPC 3.2.2 release builds on a shared Linux
+ARM64 VM. Treat them as a local baseline. The VM cannot resolve the
+2% throughput budget in [#4](https://github.com/frostney/duetto/issues/4).
+
+`wsbench` verified all 201 messages of 677,022 bytes in order in both
+modes. The timed decoder started with the first block already decoded.
+Both protocol machines checked their received bytes before timing.
+Medians of eight runs pinned to one virtual CPU follow.
+
+| Ordered stream | Compress, MiB/s in | Inflate, MiB/s out |
+| --- | ---: | ---: |
+| Context takeover | 206.7 | 682.5 |
+| No context takeover | 219.5 | 767.4 |
+
+| Full protocol echo | 64 B | 1 KiB | 16 KiB | 256 KiB | 1 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Round trips/s | 11.94 M | 5.28 M | 575 k | 30.0 k | 7.5 k |
+
+The same harness on the old buffer policy gave 688.0 and 809.3 MiB/s
+for the two decode modes. Across eight alternating pairs the context
+takeover change ranged from −7.8% to +9.9%. The median paired change
+without takeover was −7.0% (range −12.6% to +8.0%). Reuse avoids
+repeated growth, but these runs do not establish a throughput gain.
+
+#### First use and idle recovery
+
+The [connection benchmark](tooling.md#benchmarks) held 10,000 local
+connections open with the server and Python client on separate virtual
+CPUs. The client negotiated compression on every connection in the
+first two rows. Server resident memory comes from `smaps_rollup`.
+An active connection has completed one 23-byte binary echo.
+
+| Server RSS (MiB) | After upgrade | 100 active | 1,000 active | 10,000 active |
+| --- | ---: | ---: | ---: | ---: |
+| Eager (default) | 1,749 | 1,752 | 1,780 | 2,063 |
+| Lazy | 18 | 38 | 222 | 2,060 |
+| Compression off | 18 | 18 | 18 | 18 |
+
+| Echo latency (µs) | First p50 | First p99 | Second p50 | Second p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Eager | 55 | 172 | 48 | 146 |
+| Lazy | 888 | 3,492 | 47 | 140 |
+| Compression off | 40 | 73 | 39 | 71 |
+
+Each sweep measured one complete send and receive per connection,
+sequentially, including Python client overhead. Values are medians of
+four alternating pairs and two uncompressed control runs. Lazy setup
+saves memory on quiet connections but moves allocation into the first
+message. The allocator and workload affect that cost.
+
+In three more pairs, 32 peers each echoed a 2 MiB message. After six
+idle seconds server RSS fell from 208 to 18 MiB with eager setup and
+from 207 to 80 MiB with lazy setup. Every subsequent 4 KiB message
+decoded correctly with context takeover. Releasing a scratch buffer
+does not guarantee that the allocator returns those pages to the OS.
 
 ## End-to-end echo (uWebSockets `load_test`, 100 connections)
 
@@ -210,18 +289,19 @@ These are server throughputs as seen by one Python client, whose own
 capacity was not measured separately. On separate cores the two servers
 land within 2% of each other, which suggests the client limits both; on
 a shared core duetto is 11% ahead, with the client competing for the
-same core. The server-side deflate ceiling is the component number
-above.
+same core. The component benchmark times compression in memory on a
+different workload. It cannot establish a server throughput ceiling.
 
 ## Correctness, cross-checked
 
-- Every co-located unit suite green — eight at the time of measurement:
+- Every co-located unit suite green (12 suites as of `0.8.0`):
   frame (RFC §5.7 vectors, strictness, masking and copy equivalence),
   UTF-8 (16.8 M-case exhaustive differential), handshake, deflate
-  (including the bomb cap), protocol (conformance with wire close codes
-  in both roles, payload delivery, direct send), transport (bind
-  literals, gather default), TLS server flow control, and the post
-  queue.
+  (including the bomb cap and buffer shrink), protocol (conformance with
+  wire close codes in both roles, payload delivery, direct send,
+  fragmented send/receive), transport (bind literals, `PeerAddress`
+  normalization, gather default), TLS server flow control, post queue,
+  connection map, IOCP buffer pool, URL, and monotonic clock.
 - `wsinterop` over real TCP, including raw-socket violations (unmasked
   frame → 1002, invalid close code → 1002, fragmented ping → 1002,
   invalid UTF-8 → 1007) and an egress-backpressure probe.
@@ -243,7 +323,7 @@ above.
 
 | Library | Language | I/O shape | Masking | Spec posture |
 |---|---|---|---|---|
-| **duetto** | FreePascal | sans-I/O core; epoll / IOCP / Network.framework server, blocking client | SSE2 / UInt64, in place or fused with the copy | strict; violations close with correct codes |
+| **duetto** | FreePascal | sans-I/O core; epoll / IOCP / Network.framework server (gather send on all three), blocking Happy Eyeballs v2 client | SSE2 (Linux & Windows x86_64) / AArch64 `ldp`/`stp` / UInt64, in place or fused with the copy | strict; violations close with correct codes |
 | tokio-websockets | Rust | tokio reactor | SIMD (AVX2/SSE2/NEON) | strict, passes Autobahn without relaxations |
 | fastwebsockets | Rust | hyper/tokio | SIMD UTF-8 via simdutf8 | non-strict per tokio-websockets' bench notes, which also flag soundness caveats |
 | tungstenite | Rust | sync (or tokio via wrapper) | scalar | popular baseline; non-strict per the same notes |
@@ -267,10 +347,16 @@ here at 20 B and 1 KiB on separate cores (5× at 16 KiB).
 
 ## What I'd measure next
 
-p50/p99 latency rather than throughput alone, RSS at 10 k idle
-connections, TLS (`wss://`) throughput, tokio-websockets as the
-reactor-shaped Rust peer, and the macOS / Windows transports (every
-socket number above is epoll; the gather send is epoll-only and
-`MovePayload` is RTL `Move` on Windows). Also the portable UInt64 loop
-on aarch64, and whether the shared-core large-payload cost of the read
-bound shows up anywhere outside a loopback benchmark.
+Repeat the transport comparison on dedicated Linux cores. On the ARM64
+VM, six of eight separate-core pairs differed by more than 2% even when
+both runs used the same binary. Switching to a shared core reversed
+the apparent direction between 0.1.0 and 0.3.0. Publish a same-binary
+control alongside any claim about that difference.
+
+Other useful measurements include p50/p99 latency under concurrent load,
+RSS at 10 k idle connections on IOCP with and without its slab pool,
+TLS (`wss://`) throughput,
+tokio-websockets as the reactor-shaped Rust peer, and end-to-end socket
+throughput on macOS Network.framework and Windows IOCP. Also whether the
+shared-core large-payload cost of the epoll read bound shows up anywhere
+outside a loopback benchmark.

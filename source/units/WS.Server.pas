@@ -32,7 +32,7 @@ unit WS.Server;
 // OnClientClose, a Post proc) is caught where this unit called it and
 // costs only that connection — see TWSServer.OnError.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -46,7 +46,9 @@ uses
   WS.Clock,
   WS.Handshake,
   WS.Protocol,
-  WS.Transport;
+  WS.Server.Upgrade,
+  WS.Transport,
+  WS.Transport.ConnMap;
 
 type
   TWSServer = class;
@@ -74,7 +76,7 @@ type
     // die) and by the successful single-shot plain-HTTP response (write
     // the body, then close — there is no keep-alive).
     FDropPending: Boolean;
-    FInDelivery: Boolean;      // inside Ingest/OnOpen/Post delivery — drops defer
+    FDeliveryDepth: Integer;   // nested Ingest/OnOpen/Post delivery depth — drops defer while > 0
     FDropping: Boolean;        // teardown running; re-entrant drops no-op
     FDropDeferred: Boolean;    // dropped mid-delivery; freed on unwind
     // A handler raised on this connection: 1011 is queued, the drop
@@ -88,28 +90,55 @@ type
     // the handshake, answered a close, read a draining response, sent
     // any byte at all when idle timing is on); FPingDue is when the
     // keepalive ping goes out; 0 = not armed. FSweepAt is the earlier
-    // of the two and the one field the sweeper thread reads — racily,
-    // by design: a torn or stale read only costs a spare post, because
-    // the posted check re-judges against the authoritative values on
-    // this context. FSweepPosted keeps the sweeper from re-posting an
-    // already queued check; it is set right before each post and
-    // cleared by that post's proc before it judges anything.
+    // of the two and the one field the sweeper thread reads without
+    // synchronizing with this context: a stale earlier read costs a
+    // spare post, and a stale later one defers the check to a later
+    // sweep (the posted check re-judges against the authoritative
+    // values on this context). FSweepPosted keeps the sweeper from
+    // re-posting an already queued check; it is set right before each
+    // post and cleared by that post's proc before it judges anything.
+    // FClockArmed tracks whether this connection currently contributes
+    // to FServer.FArmedClocks so the sweeper sleeps without waking when
+    // no connection carries an armed clock.
     FDeadline: QWord;
     FPingDue: QWord;
+    FTrimDue: QWord;
     FSweepAt: QWord;
     FSweepPosted: Boolean;
+    FClockArmed: Boolean;
     // Own slot in FServer.FRegistry, or -1 when unregistered (set at
     // construction, before the object is reachable). Once registered,
     // written and read only under FServer.FLock; makes the Post
     // rendezvous O(1) instead of a scan of every live connection.
     FRegistryIndex: Integer;
+    // Atomic latch for TWSServer.Wake: 1 while a coalesced wake is
+    // queued for this connection, cleared just before AProc runs so a
+    // concurrent producer event schedules a fresh wake and never misses.
+    FWakePending: LongInt;
+    FDrainProc: TWSConnProc;
+    FDrainThreshold: NativeInt;
+    FDrainPosted: Boolean;
+    FCorked: Boolean;
+    FHandshake: TWSServerHandshake;
+    FPeerAddress: string;
+    FPeerPort: Word;
+    function CanNotifyDrain: Boolean;
+    procedure CheckDrain;
+    procedure DeliverDrain(AConn: TWSConnection);
     procedure Reschedule;
     procedure ArmDeadline(AMs: Integer);
     procedure BeginDrain;
     procedure NoteActivity;
+    procedure UpdateTrimClock;
     procedure CheckClock(AConn: TWSConnection);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure ProtoFragment(AText, AFirst, AFinal: Boolean; P: PByte;
+      ALen: NativeInt);
     function GetId: NativeUInt;
+    function GetPath: string;
+    function GetHost: string;
+    function GetOrigin: string;
+    function GetSubprotocol: string;
     // SendText/SendBinary. Where the transport can gather and the
     // protocol allows it, header + the caller's payload go out in one
     // write and only what the transport did not take is queued — no copy
@@ -134,20 +163,42 @@ type
     // True is a liveness signal, NOT a delivery or queueing one: it is
     // also what you get when the call did nothing at all (state is not
     // wcsOpen — still handshaking, or already closing) and when the
-    // protocol layer discarded the message for its own reasons. The
-    // only thing this result reports is False = dropped; if you need to
-    // know that bytes were actually queued, track it at the protocol
-    // layer, not here. Inside your own OnClientClose handler the
-    // connection is already being dropped, so these return False
-    // without queueing anything.
+    // protocol layer discarded the message after a close was queued or
+    // the permessage-deflate compressor failed. The only thing this result
+    // reports is False = dropped; if you need to know that bytes were
+    // actually queued, track it at the protocol layer, not here. Inside
+    // your own OnClientClose handler the connection is already being
+    // dropped, so these return False without queueing anything.
+    //
+    // Caller misuse never drops silently: calling SendText/SendBinary
+    // while the connection is open and a fragmented BeginMessage stream is
+    // active, or passing ALen < 0 whenever the connection is not dropping,
+    // raises EWSProtocol (which TWSServer's handler fault containment
+    // turns into a 1011 close + OnError unless caught).
     function SendText(P: PByte; ALen: NativeInt): Boolean;
     function SendBinary(P: PByte; ALen: NativeInt): Boolean;
+    // Queue and flush an application-initiated WebSocket Ping frame (#41).
+    // Follows the same Boolean liveness contract as SendText/SendBinary;
+    // raises EWSProtocol if ALen < 0 or ALen > WS_MAX_CONTROL_PAYLOAD
+    // (RFC 6455 §5.5) whenever the connection is not dropping.
+    function Ping(P: PByte; ALen: NativeInt): Boolean; overload;
+    function Ping(const APayload: RawByteString = ''): Boolean; overload;
+    // Fragmented / streamed send (#42). Control frames (Ping/Close) may
+    // interleave between fragments.
+    function BeginMessage(AText: Boolean): Boolean;
+    function SendFragment(P: PByte; ALen: NativeInt;
+      AFinal: Boolean = False): Boolean;
+    function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
     // Same contract as SendText/SendBinary: False = the transport
     // declared the connection dead while the close frame flushed and
     // the connection was dropped (freed before Close returns, or right
     // after the current OnMessage/OnOpen/Post delivery unwinds) — do not
     // touch the reference again. True = still alive, including the
-    // no-op case where the connection was not open to begin with.
+    // no-op case where the connection is already closing or not open.
+    // AReason must be valid UTF-8 (trimmed to a complete UTF-8 prefix
+    // within 123 bytes on the wire); invalid UTF-8 raises EWSProtocol
+    // without altering connection state on open and already-closing
+    // connections alike.
     function Close(ACode: Word = 1000; const AReason: string = ''): Boolean;
     // Runs AProc on this connection's callback context with the same
     // guarantees as OnMessage (ADR-0003): serialized with the
@@ -171,8 +222,32 @@ type
     // exception escaping AProc is contained like one from OnMessage
     // (see TWSServer.OnError): the connection closes with 1011.
     procedure Post(AProc: TWSConnProc);
+    // Outbound bytes currently buffered in the protocol queue plus any
+    // bytes held in flight by the transport. TLS includes the remaining
+    // plaintext of an unfinished write until the backend credits it,
+    // even when it has already produced some of the ciphertext.
+    // Callable from this
+    // connection's callback context so streaming hosts (e.g. live video)
+    // can drop or coalesce frames under backpressure before hitting
+    // MaxPendingOutput.
+    function PendingOutput: NativeInt;
+    // On this connection's callback context, arm one later call when
+    // PendingOutput falls to ALowWaterBytes or below. True means pause.
+    // False means already low, closing, or explicitly cancelled (nil).
+    // Replaces a previous request. Keep the handler alive until delivery,
+    // replacement, cancellation or OnClientClose. Post containment applies.
+    // A negative threshold raises EArgumentOutOfRangeException before
+    // changing a previous request.
+    function NotifyWhenDrained(ALowWaterBytes: NativeInt; AProc: TWSConnProc): Boolean;
     property Proto: TWSProtocol read FProto;
     property Id: NativeUInt read GetId;
+    property PeerAddress: string read FPeerAddress;
+    property PeerPort: Word read FPeerPort;
+    property Handshake: TWSServerHandshake read FHandshake;
+    property Path: string read GetPath;
+    property Host: string read GetHost;
+    property Origin: string read GetOrigin;
+    property Subprotocol: string read GetSubprotocol;
   end;
 
   // P/Len are valid only for the duration of the callback: they may point
@@ -181,6 +256,8 @@ type
   // including before handing them to Post.
   TWSServerMessage = procedure(AConn: TWSConnection; AText: Boolean;
     P: PByte; Len: NativeInt) of object;
+  TWSServerFragment = procedure(AConn: TWSConnection;
+    AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt) of object;
   TWSServerNotify = procedure(AConn: TWSConnection) of object;
   // See TWSServer.OnError. AError is the exception that escaped a
   // handler on AConn, or nil when the raised object is not an Exception.
@@ -219,27 +296,7 @@ type
     const ARawRequest: RawByteString;
     out AResponse: RawByteString): Boolean of object;
 
-  // What OnUpgradeRequest sees and may fill in for one upgrade. A record
-  // so later fields extend it without breaking existing handlers.
-  // Request is the request as parsed by WS.Handshake — Path, Host,
-  // Origin, Protocols and the negotiated Deflate are filled. It is
-  // read-only by contract: the 101 is built from the server's own copy,
-  // so writing to it changes nothing. RawRequest is exactly this
-  // request's header block (request line through the terminating blank
-  // line) and nothing pipelined behind it, so any other header can be
-  // read with WS.Handshake.HeaderValue. Reason is the 403 body on
-  // refusal ('forbidden' when left empty). UserData starts nil; on
-  // accept it is copied to TWSConnection.UserData before OnOpen fires,
-  // so state computed here (an authentication result, say) lands on
-  // its own connection. On refusal it is discarded, and so it is when
-  // the peer is gone before the 101 goes out — neither OnOpen nor
-  // OnClientClose fires then, so nothing hands it back to the host.
-  TWSUpgradeContext = record
-    Request: TWSServerHandshake;
-    RawRequest: RawByteString;
-    Reason: string;
-    UserData: Pointer;
-  end;
+  TWSUpgradeContext = WS.Server.Upgrade.TWSUpgradeContext;
 
   // Veto point on the opening handshake (see TWSServer.OnUpgradeRequest).
   // Return True to accept: the 101 follows and OnOpen fires as usual.
@@ -255,23 +312,29 @@ type
   private
     FTransport: TWSTransport;
     FAllowDeflate: Boolean;
+    FLazyDeflate: Boolean;
     FMaxMessage: NativeInt;
     FRegistry: array of TWSConnection;
     FRegistryCount: Integer;
+    FById: TWSConnMap;
     FLock: TCriticalSection;
     FOnMessage: TWSServerMessage;
+    FOnFragment: TWSServerFragment;
     FOnOpen, FOnClose: TWSServerNotify;
     FOnError: TWSServerError;
     FOnPlainRequest: TWSPlainRequestEvent;
     FOnUpgradeRequest: TWSUpgradeRequestEvent;
+    FProtocols: array of string;
     FMaxPendingOutput: NativeInt;
     FMaxConnections: Integer;
     FHandshakeTimeoutMs: Integer;
     FCloseTimeoutMs: Integer;
     FIdleTimeoutMs: Integer;
     FPingIntervalMs: Integer;
+    FBufferTrimIdleMs: Integer;
     FSweeper: TThread;
     FSweepWake: TEvent;
+    FArmedClocks: LongInt;
     FStarted: Boolean;
 
     procedure RegistryAdd(AConn: TWSConnection);
@@ -318,6 +381,7 @@ type
     procedure HandleClosed(ATConn: TWSTransportConn);
     procedure HandlePost(ATConn: TWSTransportConn; AData: Pointer);
     function GetPort: Word;
+    function GetStopped: Boolean;
   public
     // ABindAddress selects the listening interface: '' (the default)
     // binds every interface exactly as before; an IPv4 dotted-quad
@@ -336,7 +400,8 @@ type
     destructor Destroy; override;
 
     // Blocks. ATimeoutMs >= 0 returns after one completion round (test
-    // use); -1 loops until Stop.
+    // use); -1 loops until Stop. Raises EWSTransport (from WS.Transport)
+    // on a fatal transport failure (sticky across subsequent Run calls).
     // Open the transport. Create binds and resolves Port but serves no
     // connection: assign the handlers, then Start (or just Run, which
     // starts first). Idempotent. Handlers assigned after Start race
@@ -344,10 +409,45 @@ type
     // refuses a peer; IOCP leaves it in the kernel backlog until Start
     // arms accepts, and epoll until Run processes the listener event.
     procedure Start;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    property TestTransport: TWSTransport read FTransport;
+    {$endif}
     procedure Run(ATimeoutMs: Integer = -1);
     procedure Stop;
+    // Thread-safe TLS certificate rotation (#82): affects new handshakes
+    // after this call returns while keeping open connections alive.
+    procedure ReloadTls(const APkcs12Path, APassphrase: string);
+    // Configure server-supported Sec-WebSocket-Protocol allow-list (#37).
+    // The first client-offered token present in AProtocols is selected
+    // automatically (OnUpgradeRequest may override SelectedProtocol).
+    procedure SetProtocols(const AProtocols: array of string);
+    // Set before Start for mostly idle connections. The first compressed
+    // message in each direction pays the setup cost. Default False.
+    property LazyDeflate: Boolean read FLazyDeflate write FLazyDeflate;
+
+    // Thread-safe ID-addressed cross-thread hand-off. Unlike Conn.Post,
+    // callers need only store the NativeUInt Conn.Id (no raw pointer
+    // synchronization against OnClientClose is needed): if the
+    // connection is gone, the call is a safe no-op.
+    procedure Post(AConnId: NativeUInt; AProc: TWSConnProc);
+    // Coalesced wake-once variant of Post(AConnId, AProc): guarantees at
+    // most one pending wake per connection regardless of producer rate
+    // (e.g. 120 fps frame producers). The latch clears immediately
+    // before AProc runs so a producer event arriving mid-callback
+    // schedules a fresh wake and never misses.
+    //
+    // Wake keeps a single proc per connection: calling Wake(id, ProcB)
+    // while ProcA is still pending drops ProcB (ProcA runs once). Use
+    // Wake with one stable drain callback per connection, and Post when
+    // distinct procs must all execute.
+    procedure Wake(AConnId: NativeUInt; AProc: TWSConnProc);
+    // Fan-out helper: posts AProc to every currently open connection
+    // under a single registry-lock snapshot.
+    procedure PostAll(AProc: TWSConnProc);
 
     property Port: Word read GetPort;
+    // True once Stop has been called or the transport stopped after a fatal error.
+    property Stopped: Boolean read GetStopped;
 
     // Resource bounds. Every one of these is judged on the connection's
     // own execution context, so a change takes effect for connections
@@ -402,29 +502,39 @@ type
     // queued: a server running behind its own schedule (a handler
     // holding the connection's context, a late sweep) pings before it
     // closes as idle, and the idle close moves back by as much as the
-    // ping was late. A pong is credited when the connection's context
-    // processes it, so a context still held past that later deadline
-    // can close a peer that answered in time.
+    // ping was late. Before closing an open connection as idle, the
+    // server also polls the transport non-blockingly so a pong already
+    // waiting at the OS boundary after another handler held the reactor
+    // thread is credited first (#101).
     property PingIntervalMs: Integer
       read FPingIntervalMs write FPingIntervalMs;
+    // Milliseconds of quiet after which a connection holding >512 KiB
+    // protocol buffers releases them via TWSProtocol.TrimBuffers (default
+    // 5 s; 0 = count-only hysteresis). Only armed for connections whose
+    // buffers currently exceed the shrink floor, so idle servers with
+    // small traffic still incur zero sweeper wakeups.
+    property BufferTrimIdleMs: Integer
+      read FBufferTrimIdleMs write FBufferTrimIdleMs;
 
     property OnMessage: TWSServerMessage read FOnMessage write FOnMessage;
+    // Opt-in streaming receive callback (#42). When assigned, uncompressed
+    // frames are delivered as fragments without copying into a full-message
+    // assembly buffer; MaxMessage and streaming UTF-8 remain enforced.
+    property OnFragment: TWSServerFragment read FOnFragment write FOnFragment;
     property OnOpen: TWSServerNotify read FOnOpen write FOnOpen;
     // Fires exactly once for every connection that saw OnOpen: when the
     // peer goes away, when the server drops it, and — for connections
     // still open at the time — from TWSServer.Destroy, on the thread
-    // calling Destroy once the transport is quiesced (there, sends and
-    // Close on any connection report False and Post is discarded). On
-    // Network.framework the transport's Shutdown cancels the connections
-    // and they arrive earlier, as ordinary remote closes on their own
-    // queues. Sends inside the handler report False (the connection is
-    // already being torn down). An exception escaping the handler is
-    // contained like one from any other handler (see OnError): the
-    // connection is still released and closed at the transport, and the
-    // server keeps serving every other connection — Destroy included,
-    // which always finishes. This reverses the 0.5 contract, under which
-    // it propagated out of Run on epoll and IOCP and terminated the
-    // process on Network.framework.
+    // calling Destroy once the transport is quiesced (Shutdown is silent
+    // on all three transports; there, sends and Close on any connection
+    // report False and Post is discarded). Sends inside the handler
+    // report False (the connection is already being torn down). An
+    // exception escaping the handler is contained like one from any other
+    // handler (see OnError): the connection is still released and closed
+    // at the transport, and the server keeps serving every other
+    // connection — Destroy included, which always finishes. This reverses
+    // the 0.5 contract, under which it propagated out of Run on epoll and
+    // IOCP and terminated the process on Network.framework.
     property OnClientClose: TWSServerNotify read FOnClose write FOnClose;
     // Handler containment. An exception escaping OnOpen, OnMessage,
     // OnClientClose or a Post proc is caught where the server called
@@ -513,9 +623,11 @@ const
   // two-element sendmsg ran ~2% behind copy + send at 20 B, and the two
   // were level at 1 KiB.
   DirectSendMin = 1024;
+  CorkFlushThreshold = 32 * 1024;
   RegistryGrowth = 64;
   DefaultHandshakeTimeoutMs = 10000;
   DefaultCloseTimeoutMs = 10000;
+  DefaultBufferTrimIdleMs = 5000;
   MinPendingOutput = 1024 * 1024;
   PendingOutputFactor = 4;
   // How often the sweeper looks for lapsed clocks. Coarse on purpose:
@@ -524,12 +636,12 @@ const
   SweepIntervalMs = 100;
 
 type
-  // The one thread the session layer owns. It never touches a
-  // connection: it reads each one's FSweepAt under the registry lock
-  // and, for any that has lapsed, Posts CheckClock onto that
-  // connection's execution context — the seam's cross-thread hook —
-  // where the real judgement and any drop happen with the ordinary
-  // per-connection serialization (ADR-0003).
+  // The one thread the session layer owns. Under the registry lock it
+  // reads each connection's FSweepAt, checks/sets FSweepPosted to avoid
+  // duplicate posts, and Posts CheckClock onto that connection's
+  // execution context — the seam's cross-thread hook — where all real
+  // state changes, pings and drops happen with ordinary per-connection
+  // serialization (ADR-0003).
   TWSSweeper = class(TThread)
   private
     FServer: TWSServer;
@@ -542,12 +654,15 @@ type
   PWSPostEnvelope = ^TWSPostEnvelope;
   TWSPostEnvelope = record
     Proc: TWSConnProc;
+    Coalesced: Boolean;
   end;
 
-function NewEnvelope(AProc: TWSConnProc): PWSPostEnvelope;
+function NewEnvelope(AProc: TWSConnProc;
+  ACoalesced: Boolean = False): PWSPostEnvelope;
 begin
   New(Result);
   Result^.Proc := AProc;
+  Result^.Coalesced := ACoalesced;
 end;
 
 { TWSConnection }
@@ -563,6 +678,11 @@ end;
 
 destructor TWSConnection.Destroy;
 begin
+  if FClockArmed and (FServer <> nil) then
+  begin
+    FClockArmed := False;
+    InterLockedDecrement(FServer.FArmedClocks);
+  end;
   FProto.Free;
   inherited;
 end;
@@ -573,11 +693,29 @@ begin
 end;
 
 procedure TWSConnection.Reschedule;
+var
+  Armed: Boolean;
 begin
-  if (FDeadline = 0) or ((FPingDue <> 0) and (FPingDue < FDeadline)) then
-    FSweepAt := FPingDue
-  else
-    FSweepAt := FDeadline;
+  FSweepAt := FDeadline;
+  if (FPingDue <> 0) and ((FSweepAt = 0) or (FPingDue < FSweepAt)) then
+    FSweepAt := FPingDue;
+  if (FTrimDue <> 0) and ((FSweepAt = 0) or (FTrimDue < FSweepAt)) then
+    FSweepAt := FTrimDue;
+  Armed := FSweepAt <> 0;
+  if Armed <> FClockArmed then
+  begin
+    FClockArmed := Armed;
+    if FServer <> nil then
+    begin
+      if Armed then
+      begin
+        if InterLockedIncrement(FServer.FArmedClocks) = 1 then
+          FServer.FSweepWake.SetEvent;
+      end
+      else
+        InterLockedDecrement(FServer.FArmedClocks);
+    end;
+  end;
 end;
 
 procedure TWSConnection.ArmDeadline(AMs: Integer);
@@ -598,6 +736,7 @@ begin
   if FDropPending then Exit;
   FDropPending := True;
   FPingDue := 0;
+  FTrimDue := 0;
   ArmDeadline(FServer.FCloseTimeoutMs);
 end;
 
@@ -636,6 +775,20 @@ begin
   Reschedule;
 end;
 
+procedure TWSConnection.UpdateTrimClock;
+var
+  Oversize: Boolean;
+begin
+  Oversize := FProto.HasOversizeBuffers;
+  if (FTrimDue = 0) and (not Oversize) then Exit;
+  if (FState = wcsOpen) and (not FDropPending) and
+     (FServer.FBufferTrimIdleMs > 0) and Oversize then
+    FTrimDue := WSMonotonicMs + QWord(FServer.FBufferTrimIdleMs)
+  else
+    FTrimDue := 0;
+  Reschedule;
+end;
+
 // Posted by the sweeper; runs on this connection's execution context.
 // AConn is Self (the Post signature), kept for the method-pointer shape.
 procedure TWSConnection.CheckClock(AConn: TWSConnection);
@@ -645,6 +798,13 @@ begin
   FSweepPosted := False;
   if FDropping then Exit;
   Now_ := WSMonotonicMs;
+  if (FTrimDue <> 0) and (Now_ >= FTrimDue) then
+  begin
+    FTrimDue := 0;
+    if (FState = wcsOpen) and (FProto <> nil) then
+      FProto.TrimBuffers;
+    Reschedule;
+  end;
   if (FPingDue <> 0) and (Now_ >= FPingDue) then
   begin
     // One ping per quiet period: the next is scheduled by the peer's
@@ -674,6 +834,18 @@ begin
   end;
   if (FDeadline <> 0) and (Now_ >= FDeadline) then
   begin
+    // #101: on shared-thread transports (epoll, IOCP), a peer's pong may
+    // already be waiting at the OS boundary after another connection's
+    // handler held Run past FDeadline. Poll non-blockingly before closing
+    // a live peer with 1001.
+    if (FState = wcsOpen) and (FTConn <> nil) then
+    begin
+      FTConn.PollInbound;
+      if FDropping or FDropDeferred or FFaulted or (FState <> wcsOpen) then
+        Exit;
+      Now_ := WSMonotonicMs;
+      if (FDeadline = 0) or (Now_ < FDeadline) then Exit;
+    end;
     FDeadline := 0;
     case FState of
       wcsHandshake:
@@ -703,6 +875,34 @@ begin
     FServer.FOnMessage(Self, AText, P, ALen);
 end;
 
+procedure TWSConnection.ProtoFragment(AText, AFirst, AFinal: Boolean;
+  P: PByte; ALen: NativeInt);
+begin
+  if FDropDeferred then Exit;
+  if Assigned(FServer.FOnFragment) then
+    FServer.FOnFragment(Self, AText, AFirst, AFinal, P, ALen);
+end;
+
+function TWSConnection.GetPath: string;
+begin
+  Result := FHandshake.Path;
+end;
+
+function TWSConnection.GetHost: string;
+begin
+  Result := FHandshake.Host;
+end;
+
+function TWSConnection.GetOrigin: string;
+begin
+  Result := FHandshake.Origin;
+end;
+
+function TWSConnection.GetSubprotocol: string;
+begin
+  Result := FHandshake.SelectedProtocol;
+end;
+
 function TWSConnection.SendData(AText: Boolean; P: PByte;
   ALen: NativeInt): Boolean;
 var
@@ -715,6 +915,7 @@ begin
   // report the drop without touching it — a flush here would re-enter
   // DropConn and free the object a second time.
   if FDropping then Exit(False);
+  WSValidateDataLength(ALen);
   Result := True;
   if FState <> wcsOpen then Exit;
   HLen := 0;
@@ -726,6 +927,13 @@ begin
       FProto.SendText(P, ALen)
     else
       FProto.SendBinary(P, ALen);
+    // Inside IngestAndFlush, coalesce small replies into the single
+    // FlushConn at the end of the read (unless buffered bytes reach the
+    // flush threshold or output cap; MaxPendingOutput <= 0 means unbounded).
+    if FCorked and (FProto.OutPending < CorkFlushThreshold) and
+       ((FServer.FMaxPendingOutput <= 0) or
+        (FProto.OutPending < FServer.FMaxPendingOutput)) then
+      Exit(True);
     Exit(FServer.FlushConn(Self));
   end;
   // Same drop contract as FlushConn: -1 = dead, dropped here.
@@ -749,6 +957,101 @@ begin
   Result := SendData(False, P, ALen);
 end;
 
+function TWSConnection.Ping(P: PByte; ALen: NativeInt): Boolean;
+begin
+  if FDropping then Exit(False);
+  WSValidateControlLength(ALen);
+  Result := True;
+  if FState <> wcsOpen then Exit;
+  FProto.SendPing(P, ALen);
+  Result := FServer.FlushConn(Self);
+end;
+
+function TWSConnection.Ping(const APayload: RawByteString): Boolean;
+begin
+  if APayload <> '' then
+    Result := Ping(PByte(@APayload[1]), Length(APayload))
+  else
+    Result := Ping(nil, 0);
+end;
+
+function TWSConnection.BeginMessage(AText: Boolean): Boolean;
+begin
+  if FDropping then Exit(False);
+  if FState <> wcsOpen then Exit(False);
+  Result := FProto.BeginMessage(AText);
+end;
+
+function TWSConnection.SendFragment(P: PByte; ALen: NativeInt;
+  AFinal: Boolean): Boolean;
+begin
+  if FDropping then Exit(False);
+  if FState <> wcsOpen then Exit(True);
+  if not FProto.SendFragment(P, ALen, AFinal) then Exit(False);
+  Result := FServer.FlushConn(Self);
+end;
+
+function TWSConnection.EndMessage(P: PByte; ALen: NativeInt): Boolean;
+begin
+  Result := SendFragment(P, ALen, True);
+end;
+
+function TWSConnection.PendingOutput: NativeInt;
+begin
+  Result := 0;
+  if FProto <> nil then
+    Inc(Result, FProto.OutPending);
+  if (FTConn <> nil) and (not FDropping) then
+    Inc(Result, FTConn.PendingBytes);
+end;
+
+function TWSConnection.CanNotifyDrain: Boolean;
+begin
+  Result := (FState = wcsOpen) and (not FDropping) and (not FDropDeferred)
+    and (not FDropPending) and (not FFaulted) and (not FProto.CloseSent);
+end;
+
+function TWSConnection.NotifyWhenDrained(ALowWaterBytes: NativeInt;
+  AProc: TWSConnProc): Boolean;
+begin
+  if ALowWaterBytes < 0 then
+    raise EArgumentOutOfRangeException.Create('negative output threshold');
+  FDrainProc := nil;
+  if FTConn <> nil then FTConn.ObserveDrain := False;
+  if not CanNotifyDrain then Exit(False);
+  Result := Assigned(AProc) and (PendingOutput > ALowWaterBytes);
+  FTConn.ObserveDrain := Result;
+  if Result then
+  begin
+    FDrainThreshold := ALowWaterBytes;
+    FDrainProc := AProc;
+  end;
+end;
+
+procedure TWSConnection.CheckDrain;
+begin
+  if FDrainPosted or (not CanNotifyDrain) or
+     (PendingOutput > FDrainThreshold) then Exit;
+  // Never re-enter a producer from inside its own send or a read flush.
+  FDrainPosted := True;
+  Post(DeliverDrain);
+end;
+
+procedure TWSConnection.DeliverDrain(AConn: TWSConnection);
+var
+  Proc: TWSConnProc;
+begin
+  FDrainPosted := False;
+  // A post ahead of us could refill the queue, replace or cancel the
+  // request, or start closing. Disarm before allowing a fresh burst.
+  if (not Assigned(FDrainProc)) or (not CanNotifyDrain) or
+     (PendingOutput > FDrainThreshold) then Exit;
+  Proc := FDrainProc;
+  FDrainProc := nil;
+  FTConn.ObserveDrain := False;
+  Proc(AConn);
+end;
+
 procedure TWSConnection.Post(AProc: TWSConnProc);
 begin
   FServer.PostToConn(Self, AProc);
@@ -763,9 +1066,12 @@ begin
     FProto.SendClose(ACode, AReason);
     FState := wcsClosing;
     FPingDue := 0;
+    FTrimDue := 0;
     ArmDeadline(FServer.FCloseTimeoutMs);
     Result := FServer.FlushConn(Self);
-  end;
+  end
+  else if (FProto <> nil) and FProto.CloseSent then
+    FProto.SendClose(ACode, AReason);
 end;
 
 { TWSServer }
@@ -787,6 +1093,7 @@ begin
     FMaxPendingOutput := MinPendingOutput;
   FHandshakeTimeoutMs := DefaultHandshakeTimeoutMs;
   FCloseTimeoutMs := DefaultCloseTimeoutMs;
+  FBufferTrimIdleMs := DefaultBufferTrimIdleMs;
   FLock := TCriticalSection.Create;
   FSweepWake := TEvent.Create(nil, False, False, '');
   {$ifdef LINUX}
@@ -847,6 +1154,7 @@ begin
     try
       Open := Copy(FRegistry, 0, FRegistryCount);
       FRegistryCount := 0;
+      FById.Clear;
     finally
       FLock.Release;
     end;
@@ -873,6 +1181,11 @@ procedure TWSSweeper.Execute;
 begin
   while not Terminated do
   begin
+    if InterLockedExchangeAdd(FServer.FArmedClocks, 0) <= 0 then
+    begin
+      FServer.FSweepWake.WaitFor(INFINITE);
+      Continue;
+    end;
     FServer.FSweepWake.WaitFor(SweepIntervalMs);
     if Terminated then Break;
     FServer.SweepClocks;
@@ -893,6 +1206,10 @@ begin
       Conn := FRegistry[I];
       if (Conn.FSweepAt = 0) or (Now_ < Conn.FSweepAt) or
         Conn.FSweepPosted then Continue;
+      // On Network.framework a due handshake may still be in OnAccept.
+      // Leave its original absolute deadline due until SubmitPost can
+      // reach its queue. A dropped post would never clear FSweepPosted.
+      if not FTransport.PostTargetReady(Conn.FId) then Continue;
       Conn.FSweepPosted := True;
       // Same rendezvous PostToConn performs, done inline because the
       // lock is already held: only the transport-neutral id crosses to
@@ -913,6 +1230,7 @@ begin
     FRegistry[FRegistryCount] := AConn;
     AConn.FRegistryIndex := FRegistryCount;
     Inc(FRegistryCount);
+    FById.Put(AConn.FId, AConn);
   finally
     FLock.Release;
   end;
@@ -928,6 +1246,7 @@ begin
     // Not registered (already removed, or never added): nothing to do —
     // the same no-op the old full scan produced on a miss.
     if (I < 0) or (I >= FRegistryCount) or (FRegistry[I] <> AConn) then Exit;
+    FById.Remove(AConn.FId);
     // Swap-remove; the connection moved into the hole learns its new
     // slot, or the hole WAS the tail and nothing moved.
     FRegistry[I] := FRegistry[FRegistryCount - 1];
@@ -1017,23 +1336,29 @@ end;
 function TWSServer.DeliverContained(AConn: TWSConnection;
   AProc: TWSConnProc): Boolean;
 begin
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
   try
     AProc(AConn);
   except
     HandlerRaised(AConn);
   end;
-  AConn.FInDelivery := False;
+  Dec(AConn.FDeliveryDepth);
   Result := SettleDelivery(AConn);
 end;
 
 function TWSServer.SettleDelivery(AConn: TWSConnection): Boolean;
 begin
+  if AConn.FDeliveryDepth > 0 then
+    Exit((not AConn.FDropDeferred) and (not AConn.FDropping) and
+      (not AConn.FFaulted));
   Result := False;
   if AConn.FDropDeferred then
   begin
     AConn.FDropDeferred := False;
-    DropConn(AConn);
+    if AConn.FTConn = nil then
+      ReleaseConn(AConn) // transport already closed and freed ATConn in HandleClosed
+    else
+      DropConn(AConn);
   end
   else if AConn.FFaulted then
     DrainThenDrop(AConn) // the 1011 out, then the drop
@@ -1089,6 +1414,63 @@ begin
   FTransport.SubmitPost(TransportId, NewEnvelope(AProc));
 end;
 
+procedure TWSServer.Post(AConnId: NativeUInt; AProc: TWSConnProc);
+var
+  Live: Boolean;
+begin
+  if (AConnId = 0) or (not Assigned(AProc)) then Exit;
+  FLock.Acquire;
+  try
+    Live := FById.Find(AConnId) <> nil;
+  finally
+    FLock.Release;
+  end;
+  if not Live then Exit;
+  FTransport.SubmitPost(AConnId, NewEnvelope(AProc));
+end;
+
+procedure TWSServer.Wake(AConnId: NativeUInt; AProc: TWSConnProc);
+var
+  Conn: TWSConnection;
+  ShouldPost: Boolean;
+begin
+  if (AConnId = 0) or (not Assigned(AProc)) then Exit;
+  ShouldPost := False;
+  FLock.Acquire;
+  try
+    Conn := TWSConnection(FById.Find(AConnId));
+    if Conn <> nil then
+      ShouldPost := InterLockedExchange(Conn.FWakePending, 1) = 0;
+  finally
+    FLock.Release;
+  end;
+  if not ShouldPost then Exit;
+  FTransport.SubmitPost(AConnId, NewEnvelope(AProc, True));
+end;
+
+procedure TWSServer.PostAll(AProc: TWSConnProc);
+var
+  Ids: array of NativeUInt;
+  I, N: Integer;
+begin
+  if not Assigned(AProc) then Exit;
+  N := 0;
+  FLock.Acquire;
+  try
+    SetLength(Ids, FRegistryCount);
+    for I := 0 to FRegistryCount - 1 do
+      if FRegistry[I].FState = wcsOpen then
+      begin
+        Ids[N] := FRegistry[I].FId;
+        Inc(N);
+      end;
+  finally
+    FLock.Release;
+  end;
+  for I := 0 to N - 1 do
+    FTransport.SubmitPost(Ids[I], NewEnvelope(AProc));
+end;
+
 function TWSServer.DropConn(AConn: TWSConnection): Boolean;
 var
   TConn: TWSTransportConn;
@@ -1101,7 +1483,7 @@ begin
   // caught. Defer: the callers' contract (False = do not touch the
   // reference again) already covers it, and the delivery site performs
   // the real teardown as soon as it unwinds.
-  if AConn.FInDelivery then
+  if AConn.FDeliveryDepth > 0 then
   begin
     AConn.FDropDeferred := True;
     Exit;
@@ -1124,7 +1506,11 @@ var
   W: NativeInt;
 begin
   Result := True;
-  if AConn.FProto.OutPending = 0 then Exit;
+  if AConn.FProto.OutPending = 0 then
+  begin
+    if Assigned(AConn.FDrainProc) then AConn.CheckDrain;
+    Exit;
+  end;
   W := AConn.FTConn.SubmitSend(AConn.FProto.OutPtr, AConn.FProto.OutPending);
   if W < 0 then Exit(DropConn(AConn));
   AConn.FProto.OutConsume(W);
@@ -1137,6 +1523,8 @@ begin
   if (FMaxPendingOutput > 0) and not AConn.FDropPending
     and (AConn.FProto.OutPending > FMaxPendingOutput) then
     Exit(DropConn(AConn));
+  AConn.UpdateTrimClock;
+  if Assigned(AConn.FDrainProc) then AConn.CheckDrain;
 end;
 
 function TWSServer.FinishHandshake(AConn: TWSConnection;
@@ -1145,6 +1533,7 @@ var
   HS: TWSServerHandshake;
   Resp, HdrBlock: RawByteString;
   Ctx: TWSUpgradeContext;
+  ProtocolsSnap: array of string;
   Answered, Accepted: Boolean;
 begin
   Result := False;
@@ -1183,16 +1572,25 @@ begin
       // non-upgrade path — ServerParseRequest negotiates only for a
       // validated upgrade — so this throwaway protocol object
       // allocates no deflater; it is here purely for the out queue.
-      AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+      AConn.FProto := TWSProtocol.Create(wsrServer, Default(TWSDeflateParams), FMaxMessage);
       AConn.FProto.QueueRaw(@Resp[1], Length(Resp));
       AConn.FHsBuf := '';
       DrainThenDrop(AConn); // drop as soon as the response drains
       Exit;
     end;
-    Resp := ServerBuildReject(400, HS.Failure);
+    Resp := ServerBuildReject(400, HS.Failure, HS.UnsupportedVersion);
     AConn.FTConn.SubmitSend(@Resp[1], Length(Resp)); // best effort
     Exit(DropConn(AConn));
   end;
+
+  FLock.Acquire;
+  try
+    ProtocolsSnap := FProtocols;
+  finally
+    FLock.Release;
+  end;
+  if Length(ProtocolsSnap) > 0 then
+    HS.SelectedProtocol := HandshakeMatchProtocol(HS.Protocols, ProtocolsSnap);
 
   if Assigned(FOnUpgradeRequest) then
   begin
@@ -1201,6 +1599,9 @@ begin
     Ctx := Default(TWSUpgradeContext);
     Ctx.Request := HS;
     Ctx.RawRequest := HdrBlock;
+    Ctx.PeerAddress := AConn.FPeerAddress;
+    Ctx.PeerPort := AConn.FPeerPort;
+    Ctx.SelectedProtocol := HS.SelectedProtocol;
     try
       Accepted := FOnUpgradeRequest(Ctx);
     except
@@ -1209,6 +1610,14 @@ begin
       // connection half-built and take the execution context with it.
       Accepted := False;
     end;
+    // RFC 6455 §4.2.2: SelectedProtocol must be one of the offered tokens,
+    // and ResponseHeaders must carry no CR/LF injection.
+    if Accepted and (Ctx.SelectedProtocol <> '') then
+      if (not HandshakeHasProtocol(HS.Protocols, Ctx.SelectedProtocol)) or
+         (not HandshakeValidHeaderValue(Ctx.SelectedProtocol)) then
+        Accepted := False;
+    if Accepted and (not ValidateResponseHeaders(Ctx.ResponseHeaders)) then
+      Accepted := False;
     if not Accepted then
     begin
       if Ctx.Reason = '' then Ctx.Reason := 'forbidden';
@@ -1216,18 +1625,23 @@ begin
       // Same backpressure path as OnPlainRequest answers: queue the 403
       // through the protocol out buffer and drop once it drains. A bare
       // SubmitSend + DropConn can truncate under OnSendReady deferral.
-      AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+      AConn.FProto := TWSProtocol.Create(wsrServer, Default(TWSDeflateParams), FMaxMessage);
       AConn.FProto.QueueRaw(@Resp[1], Length(Resp));
       AConn.FHsBuf := '';
       DrainThenDrop(AConn);
       // Still wcsHandshake: no OnOpen ever fired, so no OnClientClose.
       Exit;
     end;
+    HS.SelectedProtocol := Ctx.SelectedProtocol;
+    HS.ExtraHeaders := Ctx.ResponseHeaders;
     AConn.UserData := Ctx.UserData;
   end;
 
-  AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage);
+  AConn.FHandshake := HS;
+  AConn.FProto := TWSProtocol.Create(wsrServer, HS.Deflate, FMaxMessage, FLazyDeflate);
   AConn.FProto.OnMessage := AConn.ProtoMessage;
+  if Assigned(FOnFragment) then
+    AConn.FProto.OnFragment := AConn.ProtoFragment;
 
   // Hand the 101 to the protocol's out queue so a partial send shares
   // the one backpressure path (ordered before any frame the open
@@ -1261,7 +1675,8 @@ begin
   // live (a send inside OnMessage may find the peer dead with more
   // pipelined frames still unparsed); the deferred teardown runs here,
   // with Ingest unwound and the object safe to free.
-  AConn.FInDelivery := True;
+  Inc(AConn.FDeliveryDepth);
+  AConn.FCorked := True;
   // One exception frame per read, not one per message: a raising
   // OnMessage abandons the rest of this run mid-loop, and FFaulted keeps
   // the abandoned machine from ever being fed again (HandleData).
@@ -1271,7 +1686,8 @@ begin
     HandlerRaised(AConn);
     IngestOk := False;
   end;
-  AConn.FInDelivery := False;
+  AConn.FCorked := False;
+  Dec(AConn.FDeliveryDepth);
   // A handler fault settles here; a protocol failure below — both get
   // their close frame out, then die.
   if not SettleDelivery(AConn) then Exit;
@@ -1281,6 +1697,7 @@ begin
     Exit;
   end;
   if not FlushConn(AConn) then Exit;
+  AConn.UpdateTrimClock;
   if AConn.FProto.CloseDone then
   begin
     if AConn.FProto.OutPending = 0 then
@@ -1317,6 +1734,8 @@ begin
   Conn.FServer := Self;
   Conn.FTConn := ATConn;
   Conn.FId := ATConn.Id;
+  Conn.FPeerAddress := ATConn.PeerAddress;
+  Conn.FPeerPort := ATConn.PeerPort;
   Conn.FState := wcsHandshake;
   Conn.ArmDeadline(FHandshakeTimeoutMs);
   ATConn.UserData := Conn;
@@ -1413,11 +1832,15 @@ begin
   Conn := TWSConnection(ATConn.UserData);
   if Conn = nil then Exit;
   ATConn.UserData := nil;
+  Conn.FTConn := nil;
   // Same teardown marker DropConn sets: a send or Close inside the
   // OnClientClose handler must return False, not flush into the dead
   // transport connection and release the session object a second time.
   Conn.FDropping := True;
-  ReleaseConn(Conn);
+  if Conn.FDeliveryDepth > 0 then
+    Conn.FDropDeferred := True
+  else
+    ReleaseConn(Conn);
   // The transport frees ATConn after this callback returns.
 end;
 
@@ -1434,6 +1857,10 @@ begin
     // PostToConn already refuses a nil proc; re-check here so a stray
     // envelope can never turn into a call through a nil code pointer.
     if not Assigned(Env^.Proc) then Exit;
+    // Clear the Wake latch BEFORE invoking AProc so any producer event
+    // arriving while AProc drains schedules a fresh wake and never misses.
+    if Env^.Coalesced then
+      InterLockedExchange(Conn.FWakePending, 0);
     // Delivered like OnMessage: a drop inside AProc (a Send returning
     // False) is deferred until it returns, so Conn is still allocated
     // for the containment and is freed only after it.
@@ -1446,6 +1873,11 @@ end;
 function TWSServer.GetPort: Word;
 begin
   Result := FTransport.Port;
+end;
+
+function TWSServer.GetStopped: Boolean;
+begin
+  Result := FTransport.IsStopped;
 end;
 
 procedure TWSServer.Start;
@@ -1464,6 +1896,27 @@ end;
 procedure TWSServer.Stop;
 begin
   FTransport.Stop;
+end;
+
+procedure TWSServer.ReloadTls(const APkcs12Path, APassphrase: string);
+begin
+  FTransport.ReloadTls(APkcs12Path, APassphrase);
+end;
+
+procedure TWSServer.SetProtocols(const AProtocols: array of string);
+var
+  Next: array of string;
+  I: Integer;
+begin
+  SetLength(Next, Length(AProtocols));
+  for I := 0 to High(AProtocols) do
+    Next[I] := AProtocols[I];
+  FLock.Acquire;
+  try
+    FProtocols := Next;
+  finally
+    FLock.Release;
+  end;
 end;
 
 {$endif}

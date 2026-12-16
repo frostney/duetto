@@ -16,7 +16,7 @@
 
 program WS.Protocol.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -51,6 +51,14 @@ type
   TReplySink = class
   public
     Proto: TWSProtocol;
+    procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+  end;
+
+  TFaultReplySink = class
+  public
+    Proto: TWSProtocol;
+    Delivered: Integer;
+    AfterFaultSeen: Integer;
     procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
   end;
 
@@ -89,6 +97,9 @@ type
   public
     procedure SetupTests; override;
     procedure TestCleanClose;
+    procedure TestPeerCloseAtEveryCut;
+    procedure TestOutboundReason;
+    procedure TestPingAfterLocalClose;
     procedure TestCloseCodeMatrix;
     procedure TestOneByteClosePayload;
     procedure TestBadUtf8CloseReason;
@@ -111,6 +122,7 @@ type
     procedure TestClientWholeFrameInPlace;
     procedure TestEmptyFirstFragment;
     procedure TestReplyBeforeFailClose;
+    procedure TestPipelinedFaultUnwindsIngest;
   end;
 
   TProtoDirect = class(TTestSuite)
@@ -121,6 +133,27 @@ type
     procedure TestRemainderForEveryTakenCount;
   end;
 
+  TFragSink = class
+  public
+    Calls: Integer;
+    FirstFlags: array of Boolean;
+    FinalFlags: array of Boolean;
+    Collected: RawByteString;
+    LastText: Boolean;
+    procedure OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
+  end;
+
+  TProtoStreaming = class(TTestSuite)
+  public
+    procedure SetupTests; override;
+    procedure TestFragmentedSendWithPingInterleave;
+    procedure TestOnFragmentStreamingReceive;
+    procedure TestOnFragmentOversizeRejected;
+    procedure TestNoSilentSendDrops;
+    procedure TestBufferShrinkHysteresis;
+    procedure TestTrimBuffersIdleRelease;
+  end;
+
   TProtoDeflate = class(TTestSuite)
   public
     procedure SetupTests; override;
@@ -128,8 +161,22 @@ type
     procedure TestCompressedBitOnWire;
     procedure TestLargeCompressible;
     procedure TestByteByByteCompressed;
+    procedure TestFinalBlock;
+    procedure TestFinalBlockBoundaries;
     procedure TestCompressedExactCap;
     procedure TestCompressedContinuationOverCapWire;
+    procedure TestTrimCompressed;
+    procedure TestLazyDirections;
+  end;
+
+  TTrimSink = class
+  public
+    Proto: TWSProtocol;
+    Payload: TBytes;
+    Calls: Integer;
+    Intact: Boolean;
+    procedure OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
   end;
 
 const
@@ -630,6 +677,98 @@ end;
 
 { ───────── close handshake ───────── }
 
+procedure TProtoClose.TestOutboundReason;
+var
+  Role: TWSRole;
+  P, Peer: TWSProtocol;
+  Sink: TSink;
+  Cut, Width: Integer;
+  Prefix, Reason, CodePoint: string;
+  Refused: Boolean;
+begin
+  for Role := Low(TWSRole) to High(TWSRole) do
+    for Width := 2 to 4 do
+      for Cut := 1 to Width do
+      begin
+        case Width of
+          2: CodePoint := #$C3#$A9;
+          3: CodePoint := #$E2#$82#$AC;
+          4: CodePoint := #$F0#$9F#$8C#$80;
+        end;
+        Prefix := StringOfChar('x', 123 - Cut);
+        Reason := Prefix + CodePoint + 'end';
+        P := TWSProtocol.Create(Role, NoDeflate);
+        Sink := TSink.Create;
+        if Role = wsrClient then Peer := NewServer(Sink)
+        else Peer := Hook(TWSProtocol.Create(wsrClient, NoDeflate), Sink);
+        try
+          Refused := False;
+          try
+            P.SendClose(1001, Reason + #$C0);
+          except
+            on EWSProtocol do Refused := True;
+          end;
+          Expect<Boolean>(Refused).ToBe(True);
+          Expect<Boolean>(P.CloseSent).ToBe(False);
+          Expect<Integer>(P.CloseCode).ToBe(1005);
+          Expect<Integer>(P.OutPending).ToBe(0);
+          P.SendClose(1000, Reason);
+          Expect<string>(P.CloseReason).ToBe(Reason);
+          Refused := False;
+          try
+            P.SendClose(1001, #$C0);
+          except
+            on EWSProtocol do Refused := True;
+          end;
+          Expect<Boolean>(Refused).ToBe(True);
+          Wire(P, Peer);
+          Expect<Integer>(Sink.CloseCode).ToBe(1000);
+          if Cut = Width then Prefix := Prefix + CodePoint;
+          Expect<string>(Sink.CloseReason).ToBe(Prefix);
+        finally
+          Peer.Free;
+          Sink.Free;
+          P.Free;
+        end;
+      end;
+end;
+
+procedure TProtoClose.TestPingAfterLocalClose;
+var
+  Role: TWSRole;
+  P: TWSProtocol;
+  Payload: TBytes;
+  H: TWSFrameHeader;
+begin
+  Payload := Bytes('hi');
+  for Role := Low(TWSRole) to High(TWSRole) do
+  begin
+    P := TWSProtocol.Create(Role, NoDeflate);
+    try
+      P.SendClose(1000);
+      P.OutConsume(P.OutPending);
+      P.SendPong(@Payload[0], Length(Payload));
+      Expect<Integer>(P.OutPending).ToBe(0);
+      Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_PING, True, False,
+        False, Role = wsrServer, Payload, $01020304)])).ToBe(True);
+      Expect<Boolean>(ParseFrameHeader(P.OutPtr, P.OutPending, H) = wprOK).ToBe(True);
+      Expect<Integer>(H.Opcode).ToBe(WS_OP_PONG);
+      Expect<Boolean>(H.Masked).ToBe(Role = wsrClient);
+      Expect<Integer>(H.PayloadLen).ToBe(2);
+      if H.Masked then ApplyMask(P.OutPtr + H.HeaderLen, 2, H.MaskKey, 0);
+      Expect<Boolean>(CompareMem(P.OutPtr + H.HeaderLen, @Payload[0], 2)).ToBe(True);
+      P.OutConsume(P.OutPending);
+      IngestAll(P, [BuildFrame(WS_OP_CLOSE, True, False, False,
+        Role = wsrServer, nil, $01020304), BuildFrame(WS_OP_PING, True,
+        False, False, Role = wsrServer, Payload, $05060708)]);
+      Expect<Boolean>(P.CloseReceived).ToBe(True);
+      Expect<Integer>(P.OutPending).ToBe(0);
+    finally
+      P.Free;
+    end;
+  end;
+end;
+
 procedure TProtoClose.TestCleanClose;
 var
   C, S: TWSProtocol;
@@ -640,15 +779,56 @@ begin
   S := Hook(TWSProtocol.Create(wsrServer, NoDeflate), SS);
   try
     C.SendClose(1000, 'bye');
+    Expect<Boolean>(C.CloseReceived).ToBe(False);
+    Expect<Integer>(C.PeerCloseCode).ToBe(1006);
     Pump(C, S);
     Expect<Boolean>(SS.CloseFired).ToBe(True);
     Expect<Integer>(Integer(SS.CloseCode)).ToBe(1000);
     Expect<string>(SS.CloseReason).ToBe('bye');
     Expect<Boolean>(S.CloseDone).ToBe(True);
     Expect<Boolean>(C.CloseDone).ToBe(True);
+    Expect<Boolean>(C.CloseReceived and S.CloseReceived).ToBe(True);
+    Expect<Integer>(C.PeerCloseCode).ToBe(1000);
+    Expect<string>(C.CloseReason).ToBe('bye');
+    Expect<string>(C.PeerCloseReason).ToBe('');
+    Expect<string>(S.PeerCloseReason).ToBe('bye');
     Expect<Boolean>(C.Failed or S.Failed).ToBe(False);
   finally
     C.Free; S.Free; CS.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoClose.TestPeerCloseAtEveryCut;
+var
+  C: TWSProtocol;
+  Sink: TSink;
+  Wire: TBytes;
+  Cut: Integer;
+begin
+  Wire := Concat(
+    BuildFrame(WS_OP_TEXT, True, False, False, False, Bytes('OK'), 0),
+    BuildFrame(WS_OP_CLOSE, True, False, False, False, Bytes(#$03#$E8'bye'), 0));
+  for Cut := 0 to Length(Wire) do
+  begin
+    Sink := TSink.Create;
+    C := Hook(TWSProtocol.Create(wsrClient, NoDeflate), Sink);
+    try
+      if Cut > 0 then Expect<Boolean>(C.Ingest(@Wire[0], Cut)).ToBe(True);
+      if Cut < Length(Wire) then
+      begin
+        Expect<Boolean>(C.CloseReceived).ToBe(False);
+        Expect<Boolean>(C.Ingest(@Wire[Cut], Length(Wire) - Cut)).ToBe(True);
+      end;
+      Expect<Integer>(Sink.MsgCount).ToBe(1);
+      Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('OK'))).ToBe(True);
+      Expect<Boolean>(C.CloseReceived and C.CloseDone).ToBe(True);
+      Expect<Integer>(C.PeerCloseCode).ToBe(1000);
+      Expect<string>(C.PeerCloseReason).ToBe('bye');
+      Expect<Integer>(WireCloseCode(C)).ToBe(1000);
+    finally
+      C.Free;
+      Sink.Free;
+    end;
   end;
 end;
 
@@ -867,7 +1047,7 @@ end;
 // Run the REAL handshake to get both sides' negotiated params, then build
 // the two protocols from them — no hand-assembled TWSDeflateParams.
 procedure NegotiatedPair(out C, S: TWSProtocol;
-  AServerMax: NativeInt = 16 * 1024 * 1024);
+  AServerMax: NativeInt = 16 * 1024 * 1024; ALazy: Boolean = False);
 var
   Key, Req, Resp, Err: string;
   HS: TWSServerHandshake;
@@ -880,8 +1060,8 @@ begin
   Resp := ServerBuildResponse(HS);
   if not ClientParseResponse(Resp, Key, True, CD, Err) then
     raise Exception.Create('client parse failed: ' + Err);
-  C := TWSProtocol.Create(wsrClient, CD);
-  S := TWSProtocol.Create(wsrServer, HS.Deflate, AServerMax);
+  C := TWSProtocol.Create(wsrClient, CD, WS_DEFAULT_MAX_MESSAGE, ALazy);
+  S := TWSProtocol.Create(wsrServer, HS.Deflate, AServerMax, ALazy);
 end;
 
 procedure TProtoDeflate.TestNegotiatedRoundTrip;
@@ -947,6 +1127,105 @@ begin
   end;
 end;
 
+const
+  // RFC 7692 §7.2.3.4. A stored-block header follows the padded end.
+  FinalHello: RawByteString = #$F3#$48#$CD#$C9#$C9#$07#$00;
+  // The length/distance pair refers back to the preceding Hello.
+  WithHistory: RawByteString = #$F2#$00#$11#$00#$00;
+
+procedure TProtoDeflate.TestFinalBlock;
+var
+  Role: TWSRole;
+  Params: TWSDeflateParams;
+  P: TWSProtocol;
+  Sink: TSink;
+  NoContext, Split: Boolean;
+  Frame: TBytes;
+  I: Integer;
+begin
+  for Role := Low(TWSRole) to High(TWSRole) do
+    for NoContext := False to True do
+      for Split := False to True do
+      begin
+        Params.Reset;
+        Params.Enabled := True;
+        Params.ServerNoTakeover := NoContext;
+        Params.ClientNoTakeover := NoContext;
+        Sink := TSink.Create;
+        P := Hook(TWSProtocol.Create(Role, Params), Sink);
+        try
+          Frame := BuildFrame(WS_OP_TEXT, True, True, False, Role = wsrServer,
+            Bytes(FinalHello + #0), $01020304);
+          if Split then
+          begin
+            for I := 0 to High(Frame) do
+              Expect<Boolean>(P.Ingest(@Frame[I], 1)).ToBe(True);
+          end
+          else
+            Expect<Boolean>(P.Ingest(@Frame[0], Length(Frame))).ToBe(True);
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('Hello'))).ToBe(True);
+          if NoContext then Frame := Bytes(FinalHello + #0)
+          else Frame := Bytes(WithHistory);
+          Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_TEXT, True, True, False,
+            Role = wsrServer, Frame, $05060708)])).ToBe(True);
+          Expect<Integer>(Sink.MsgCount).ToBe(2);
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('Hello'))).ToBe(True);
+        finally
+          P.Free;
+          Sink.Free;
+        end;
+      end;
+end;
+
+procedure TProtoDeflate.TestFinalBlockBoundaries;
+var
+  Role: TWSRole;
+  Params: TWSDeflateParams;
+  P: TWSProtocol;
+  Sink: TSink;
+  Cap, N: Integer;
+  OK: Boolean;
+begin
+  Params.Reset;
+  Params.Enabled := True;
+  for Role := Low(TWSRole) to High(TWSRole) do
+  begin
+    for Cap := 9 to 11 do
+    begin
+      Sink := TSink.Create;
+      P := Hook(TWSProtocol.Create(Role, Params, Cap), Sink);
+      try
+        OK := IngestAll(P, [BuildFrame(WS_OP_TEXT, False, True, False,
+          Role = wsrServer, Bytes(FinalHello), $01020304),
+          BuildFrame(WS_OP_CONT, True, False, False, Role = wsrServer,
+          Bytes(WithHistory), $05060708)]);
+        Expect<Boolean>(OK).ToBe(Cap >= 10);
+        if OK then
+          Expect<Boolean>(SameBytes(Sink.LastMsg, Bytes('HelloHello'))).ToBe(True)
+        else
+        begin
+          Expect<Integer>(Sink.MsgCount).ToBe(0);
+          Expect<Integer>(WireCloseCode(P)).ToBe(1009);
+        end;
+      finally
+        P.Free;
+        Sink.Free;
+      end;
+    end;
+    for N := 1 to Length(FinalHello) do
+    begin
+      P := TWSProtocol.Create(Role, Params);
+      try
+        Expect<Boolean>(IngestAll(P, [BuildFrame(WS_OP_TEXT, True, True,
+          False, Role = wsrServer, Bytes(Copy(FinalHello, 1, N)), $01020304)])).ToBe(False);
+        Expect<Integer>(WireCloseCode(P)).ToBe(1007);
+      finally
+        P.Free;
+      end;
+    end;
+  end;
+end;
+
 procedure TProtoDeflate.TestByteByByteCompressed;
 var
   C, S: TWSProtocol;
@@ -1006,7 +1285,10 @@ end;
 
 procedure TProtoClose.SetupTests;
 begin
+  Test('valid UTF-8 close prefix and rejected invalid input', TestOutboundReason);
+  Test('automatic Pong until peer Close', TestPingAfterLocalClose);
   Test('clean close handshake completes',      TestCleanClose);
+  Test('a final message and peer Close survive every cut', TestPeerCloseAtEveryCut);
   Test('close-code wire matrix',               TestCloseCodeMatrix);
   Test('one-byte close payload -> 1002',       TestOneByteClosePayload);
   Test('bad UTF-8 close reason -> 1007',       TestBadUtf8CloseReason);
@@ -1281,6 +1563,78 @@ begin
   end;
 end;
 
+procedure TFaultReplySink.OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+var
+  S: RawByteString;
+begin
+  Inc(Delivered);
+  SetLength(S, ALen);
+  if ALen > 0 then Move(P^, S[1], ALen);
+  if S = 'fault' then
+    raise Exception.Create('pipelined fault');
+  if S = 'after-fault' then
+    Inc(AfterFaultSeen);
+  if AText then
+    Proto.SendText(P, ALen)
+  else
+    Proto.SendBinary(P, ALen);
+end;
+
+// Three masked frames supplied in a single Ingest call: frame 1 echoes,
+// frame 2 raises from OnMessage, frame 3 must never be dispatched (#102).
+procedure TProtoDelivery.TestPipelinedFaultUnwindsIngest;
+var
+  S: TWSProtocol;
+  FS: TFaultReplySink;
+  Before, FaultMsg, AfterMsg, Wire_, Out_: TBytes;
+  H: TWSFrameHeader;
+  N, Off: NativeInt;
+  Raised: Boolean;
+begin
+  FS := TFaultReplySink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate);
+  FS.Proto := S;
+  S.OnMessage := FS.OnMsg;
+  try
+    Before := Bytes('before-fault');
+    FaultMsg := Bytes('fault');
+    AfterMsg := Bytes('after-fault');
+    Wire_ := Concat(
+      BuildFrame(WS_OP_TEXT, True, False, False, True, Before, $01020304),
+      BuildFrame(WS_OP_TEXT, True, False, False, True, FaultMsg, $05060708),
+      BuildFrame(WS_OP_TEXT, True, False, False, True, AfterMsg, $090A0B0C));
+    Raised := False;
+    try
+      S.Ingest(@Wire_[0], Length(Wire_));
+    except
+      on E: Exception do
+      begin
+        Raised := True;
+        S.SendClose(1011, '');
+      end;
+    end;
+    Expect<Boolean>(Raised).ToBe(True);
+    Expect<Integer>(FS.Delivered).ToBe(2);
+    Expect<Integer>(FS.AfterFaultSeen).ToBe(0);
+
+    N := S.OutPending;
+    SetLength(Out_, N);
+    if N > 0 then Move(S.OutPtr^, Out_[0], N);
+    Expect<Boolean>(ParseFrameHeader(@Out_[0], N, H) = wprOK).ToBe(True);
+    Expect<Integer>(Integer(H.Opcode)).ToBe(WS_OP_TEXT);
+    Expect<Integer>(Integer(H.PayloadLen)).ToBe(Length(Before));
+    Expect<Boolean>(CompareMem(@Out_[H.HeaderLen], @Before[0], Length(Before))).ToBe(True);
+
+    Off := H.HeaderLen + NativeInt(H.PayloadLen);
+    Expect<Boolean>(ParseFrameHeader(@Out_[Off], N - Off, H) = wprOK).ToBe(True);
+    Expect<Integer>(Integer(H.Opcode)).ToBe(WS_OP_CLOSE);
+    Expect<Integer>(Integer(Off + H.HeaderLen + NativeInt(H.PayloadLen))).ToBe(Integer(N));
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1011);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
 procedure TProtoDelivery.SetupTests;
 begin
   Test('whole frame delivered from the ingested buffer', TestWholeFrameInPlace);
@@ -1293,16 +1647,22 @@ begin
   Test('empty first fragment, final continuation',  TestEmptyFirstFragment);
   Test('client role: reply from OnMessage precedes the fail close',
                                                    TestReplyBeforeFailClose);
+  Test('pipelined handler fault unwinds Ingest before frame 3',
+                                                   TestPipelinedFaultUnwindsIngest);
 end;
 
 procedure TProtoDeflate.SetupTests;
 begin
+  Test('BFINAL, byte splits and context takeover', TestFinalBlock);
+  Test('BFINAL between fragments, cap and truncation', TestFinalBlockBoundaries);
   Test('negotiated round trip both ways',      TestNegotiatedRoundTrip);
   Test('RSV1 + mask verified on the wire',     TestCompressedBitOnWire);
   Test('512 KB compressible shrinks and echoes', TestLargeCompressible);
   Test('byte-by-byte compressed ingest',       TestByteByByteCompressed);
   Test('inflated size exactly at cap ok, +1 -> 1009', TestCompressedExactCap);
   Test('compressed CONT frame longer than the cap still inflates', TestCompressedContinuationOverCapWire);
+  Test('idle trim keeps borrowed and incomplete inflate output intact', TestTrimCompressed);
+  Test('lazy codecs honor RSV1, masking, gather exclusion and the message cap', TestLazyDirections);
 end;
 
 // AIncompressible: xorshift bytes, which deflate cannot shrink, so the
@@ -1324,6 +1684,129 @@ begin
     end
     else
       Result[I] := Byte(Ord('A') + (I mod 7));
+end;
+
+procedure TTrimSink.OnMsg(AText: Boolean; P: PByte; ALen: NativeInt);
+begin
+  Inc(Calls);
+  Proto.TrimBuffers;
+  Intact := Proto.HasOversizeBuffers and (not AText) and
+    (ALen = Length(Payload)) and CompareMem(P, @Payload[0], ALen);
+end;
+
+procedure TTrimSink.OnFrag(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
+begin
+  OnMsg(AText, P, ALen);
+  Intact := Intact and AFirst and AFinal;
+end;
+
+procedure TProtoDeflate.TestTrimCompressed;
+const
+  Size = 600 * 1024;
+var
+  C, S: TWSProtocol;
+  Sink: TTrimSink;
+  Buf: TBytes;
+  Fragments: Boolean;
+  N: NativeInt;
+begin
+  for Fragments := False to True do
+  begin
+    NegotiatedPair(C, S, Size, True);
+    Sink := TTrimSink.Create;
+    Sink.Proto := S;
+    Sink.Payload := CapPayload(Size, False);
+    try
+      if Fragments then S.OnFragment := Sink.OnFrag else S.OnMessage := Sink.OnMsg;
+      C.SendBinary(@Sink.Payload[0], Size);
+      N := C.OutPending;
+      SetLength(Buf, N);
+      Move(C.OutPtr^, Buf[0], N);
+      C.OutConsume(N);
+      // Only the two codecs are large. The compressed wire is tiny.
+      Expect<Boolean>((N < 8192) and C.HasOversizeBuffers).ToBe(True);
+      C.TrimBuffers;
+      Expect<Boolean>(C.HasOversizeBuffers).ToBe(False);
+      Expect<Boolean>(S.Ingest(@Buf[0], N - 1)).ToBe(True);
+      S.TrimBuffers;
+      Expect<Boolean>(S.HasOversizeBuffers).ToBe(True);
+      Expect<Boolean>(S.Ingest(@Buf[N - 1], 1)).ToBe(True);
+      Expect<Boolean>(Sink.Intact and (Sink.Calls = 1)).ToBe(True);
+      S.TrimBuffers;
+      Expect<Boolean>(S.HasOversizeBuffers).ToBe(False);
+      // A takeover reference after both peers trim still resolves.
+      C.SendBinary(@Sink.Payload[0], Size);
+      Wire(C, S);
+      Expect<Boolean>(Sink.Intact and (Sink.Calls = 2)).ToBe(True);
+    finally
+      C.Free;
+      S.Free;
+      Sink.Free;
+    end;
+  end;
+end;
+
+procedure TProtoDeflate.TestLazyDirections;
+var
+  C, S: TWSProtocol;
+  CS, SS: TSink;
+  Hdr: TWSFrameHeaderBuf;
+  Msg: TBytes;
+begin
+  // Eager mode remains the default: both directions allocate on Create.
+  NegotiatedPair(C, S, 256);
+  try
+    Expect<Boolean>(C.HasDeflater and C.HasInflater).ToBe(True);
+    Expect<Boolean>(S.HasDeflater and S.HasInflater).ToBe(True);
+  finally
+    C.Free;
+    S.Free;
+  end;
+
+  NegotiatedPair(C, S, 256, True);
+  CS := TSink.Create;
+  SS := TSink.Create;
+  try
+    Hook(C, CS);
+    Hook(S, SS);
+    // Lazy mode starts with neither codec allocated on either peer.
+    Expect<Boolean>(C.HasDeflater or C.HasInflater).ToBe(False);
+    Expect<Boolean>(S.HasDeflater or S.HasInflater).ToBe(False);
+    Expect<Integer>(S.DirectHeader(False, 2048, Hdr)).ToBe(0);
+    Msg := CapPayload(2048, False);
+    // Server send allocates only the server deflater.
+    S.SendBinary(@Msg[0], Length(Msg));
+    Expect<Boolean>(S.HasDeflater).ToBe(True);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
+    Expect<Boolean>(C.HasDeflater or C.HasInflater).ToBe(False);
+    Expect<Boolean>((S.OutPtr^ and $40) <> 0).ToBe(True);
+    // Client receive allocates only the client inflater.
+    Wire(S, C);
+    Expect<Boolean>(C.HasInflater).ToBe(True);
+    Expect<Boolean>(C.HasDeflater).ToBe(False);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
+    Expect<Boolean>(SameBytes(CS.LastMsg, Msg)).ToBe(True);
+    // Client send allocates only the client deflater.
+    C.SendBinary(@Msg[0], 256);
+    Expect<Boolean>(C.HasDeflater).ToBe(True);
+    Expect<Boolean>(S.HasInflater).ToBe(False);
+    Expect<Boolean>(((C.OutPtr^ and $40) <> 0) and
+      ((C.OutPtr[1] and $80) <> 0)).ToBe(True);
+    // Server receive allocates the server inflater.
+    Wire(C, S);
+    Expect<Boolean>(S.HasInflater).ToBe(True);
+    Expect<Boolean>((Length(SS.LastMsg) = 256) and
+      CompareMem(@SS.LastMsg[0], @Msg[0], 256)).ToBe(True);
+    C.SendBinary(@Msg[0], 257);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed and (SS.MsgCount = 1)).ToBe(True);
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1009);
+  finally
+    CS.Free;
+    SS.Free;
+    C.Free;
+    S.Free;
+  end;
 end;
 
 procedure TProtoDeflate.TestCompressedExactCap;
@@ -1538,6 +2021,396 @@ begin
   Test('untaken tail queued for every taken count', TestRemainderForEveryTakenCount);
 end;
 
+procedure TFragSink.OnFrag(AText, AFirst, AFinal: Boolean; P: PByte;
+  ALen: NativeInt);
+var
+  S: RawByteString;
+begin
+  LastText := AText;
+  SetLength(FirstFlags, Calls + 1);
+  SetLength(FinalFlags, Calls + 1);
+  FirstFlags[Calls] := AFirst;
+  FinalFlags[Calls] := AFinal;
+  Inc(Calls);
+  if ALen > 0 then
+  begin
+    SetLength(S, ALen);
+    Move(P^, S[1], ALen);
+    Collected := Collected + S;
+  end;
+end;
+
+procedure TProtoStreaming.TestFragmentedSendWithPingInterleave;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  P1, P2, PingB: TBytes;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    P1 := Bytes('hello ');
+    P2 := Bytes('world');
+    PingB := Bytes('hb');
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
+    // Double BeginMessage rejected.
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(False);
+    Expect<Boolean>(C.SendFragment(@P1[0], Length(P1), False)).ToBe(True);
+    // Control frame interleaved mid-message (§5.4).
+    C.SendPing(@PingB[0], Length(PingB));
+    Expect<Boolean>(C.EndMessage(@P2[0], Length(P2))).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.Pings).ToBe(1);
+    Expect<Integer>(SS.MsgCount).ToBe(1);
+    Expect<Boolean>(SS.LastText).ToBe(True);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('hello world'))).ToBe(True);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestOnFragmentStreamingReceive;
+var
+  S: TWSProtocol;
+  FS: TFragSink;
+  Wire_: TBytes;
+  Euro1, Euro2: TBytes;
+begin
+  FS := TFragSink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate);
+  S.OnFragment := FS.OnFrag;
+  try
+    // Split UTF-8 euro sign ($E2 $82 $AC) across two masked fragments.
+    SetLength(Euro1, 2); Euro1[0] := $E2; Euro1[1] := $82;
+    SetLength(Euro2, 1); Euro2[0] := $AC;
+    Wire_ := Concat(
+      BuildFrame(WS_OP_TEXT, False, False, False, True, Euro1, $11223344),
+      BuildFrame(WS_OP_CONT, True, False, False, True, Euro2, $55667788));
+    Expect<Boolean>(S.Ingest(@Wire_[0], Length(Wire_))).ToBe(True);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Boolean>(FS.LastText).ToBe(True);
+    Expect<Boolean>(FS.Calls >= 2).ToBe(True);
+    Expect<Boolean>(FS.FirstFlags[0]).ToBe(True);
+    Expect<Boolean>(FS.FinalFlags[FS.Calls - 1]).ToBe(True);
+    Expect<Integer>(Length(FS.Collected)).ToBe(3);
+    Expect<Integer>(Ord(FS.Collected[1])).ToBe($E2);
+    Expect<Integer>(Ord(FS.Collected[2])).ToBe($82);
+    Expect<Integer>(Ord(FS.Collected[3])).ToBe($AC);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestOnFragmentOversizeRejected;
+var
+  S: TWSProtocol;
+  FS: TFragSink;
+  P1, P2, Wire_: TBytes;
+begin
+  FS := TFragSink.Create;
+  S := TWSProtocol.Create(wsrServer, NoDeflate, 10);
+  S.OnFragment := FS.OnFrag;
+  try
+    P1 := Bytes('123456');
+    P2 := Bytes('78901'); // total 11 > cap 10
+    Wire_ := Concat(
+      BuildFrame(WS_OP_BINARY, False, False, False, True, P1, $01020304),
+      BuildFrame(WS_OP_CONT, True, False, False, True, P2, $05060708));
+    Expect<Boolean>(S.Ingest(@Wire_[0], Length(Wire_))).ToBe(False);
+    Expect<Boolean>(S.Failed).ToBe(True);
+    Expect<Integer>(Integer(WireCloseCode(S))).ToBe(1009);
+  finally
+    S.Free; FS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestNoSilentSendDrops;
+var
+  C, S: TWSProtocol;
+  CS, SS: TSink;
+  P1, P2, MaxCtrl, Oversize: TBytes;
+  RaisedText, RaisedBin, RaisedPing, RaisedPong: Boolean;
+begin
+  CS := TSink.Create;
+  SS := TSink.Create;
+  C := Hook(TWSProtocol.Create(wsrClient, NoDeflate), CS);
+  S := NewServer(SS);
+  try
+    P1 := Bytes('a');
+    P2 := Bytes('b');
+    SetLength(MaxCtrl, WS_MAX_CONTROL_PAYLOAD);
+    FillChar(MaxCtrl[0], Length(MaxCtrl), $50);
+    SetLength(Oversize, WS_MAX_CONTROL_PAYLOAD + 1);
+    FillChar(Oversize[0], Length(Oversize), $58);
+
+    Expect<Boolean>(C.BeginMessage(True)).ToBe(True);
+    Expect<Boolean>(C.SendFragment(@P1[0], Length(P1), False)).ToBe(True);
+
+    // Whole data sends while a fragmented stream is open must fail loudly,
+    // not silently drop while leaving the caller believing they succeeded.
+    RaisedText := False;
+    try
+      C.SendText('x');
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], Length(P1));
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    // The open fragmented stream itself remains usable after the rejected calls.
+    Expect<Boolean>(C.EndMessage(@P2[0], Length(P2))).ToBe(True);
+    Wire(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.MsgCount).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Bytes('ab'))).ToBe(True);
+
+    // Exactly 125-byte control frames sit on RFC 6455's inclusive boundary:
+    // both explicit SendPing/SendPong and the server's auto-pong must accept them.
+    C.SendPing(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Boolean>(C.Failed).ToBe(False);
+    Expect<Integer>(SS.Pings).ToBe(1);
+    Expect<Boolean>(SameBytes(SS.LastPing, MaxCtrl)).ToBe(True);
+    Expect<Integer>(CS.Pongs).ToBe(1);
+    C.SendPong(@MaxCtrl[0], Length(MaxCtrl));
+    Pump(C, S);
+    Expect<Boolean>(S.Failed).ToBe(False);
+    Expect<Integer>(SS.Pongs).ToBe(1);
+
+    // Control frames over RFC 6455's 125-byte cap must fail loudly too.
+    RaisedPing := False;
+    try
+      C.SendPing(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(@Oversize[0], Length(Oversize));
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
+
+    // Negative lengths must also raise EWSProtocol rather than wrapping to UInt64.
+    RaisedText := False;
+    try
+      C.SendText(nil, -1);
+    except
+      on EWSProtocol do RaisedText := True;
+    end;
+    Expect<Boolean>(RaisedText).ToBe(True);
+
+    RaisedBin := False;
+    try
+      C.SendBinary(@P1[0], -1);
+    except
+      on EWSProtocol do RaisedBin := True;
+    end;
+    Expect<Boolean>(RaisedBin).ToBe(True);
+
+    RaisedPing := False;
+    try
+      C.SendPing(nil, -1);
+    except
+      on EWSProtocol do RaisedPing := True;
+    end;
+    Expect<Boolean>(RaisedPing).ToBe(True);
+
+    RaisedPong := False;
+    try
+      C.SendPong(nil, -1);
+    except
+      on EWSProtocol do RaisedPong := True;
+    end;
+    Expect<Boolean>(RaisedPong).ToBe(True);
+  finally
+    C.Free; S.Free; CS.Free; SS.Free;
+  end;
+end;
+
+procedure IngestChunked(S: TWSProtocol; const AWire: TBytes;
+  AChunkSize: NativeInt);
+var
+  Off, Take: NativeInt;
+begin
+  Off := 0;
+  while Off < Length(AWire) do
+  begin
+    Take := Length(AWire) - Off;
+    if Take > AChunkSize then Take := AChunkSize;
+    Expect<Boolean>(S.Ingest(@AWire[Off], Take)).ToBe(True);
+    Inc(Off, Take);
+  end;
+end;
+
+procedure TProtoStreaming.TestBufferShrinkHysteresis;
+const
+  BigSize = 600 * 1024;
+  ChunkSize = 256 * 1024;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  Big, Small, WireBig, WireSmall: TBytes;
+  I: NativeInt;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    Big := Pattern(BigSize, 11);
+    Small := Bytes('small');
+
+    // Sustained >512 KiB traffic must keep FOut, FMsg, and FCarry warm
+    // instead of freeing and reallocating on every message.
+    for I := 1 to 3 do
+    begin
+      C.SendBinary(@Big[0], Length(Big));
+      WireBig := QueuedBytes(C);
+      C.OutConsume(C.OutPending);
+      Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+
+      // Feed in 256 KiB chunks so S assembles into FMsg.
+      IngestChunked(S, WireBig, ChunkSize);
+      Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    end;
+    Expect<Integer>(SS.MsgCount).ToBe(3);
+
+    // Split a 2-byte header prefix then feed a >512 KiB remainder so FCarry
+    // grows past the floor and stays warm immediately after the large frame.
+    C.SendBinary(@Big[0], Length(Big));
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // After 7 small cycles (still within the 8-cycle hysteresis window),
+    // all three spike buffers must remain warm above the 512 KiB floor.
+    for I := 1 to 7 do
+    begin
+      C.SendBinary(@Small[0], Length(Small));
+      WireSmall := QueuedBytes(C);
+      C.OutConsume(C.OutPending);
+      Expect<Boolean>(S.Ingest(@WireSmall[0], Length(WireSmall))).ToBe(True);
+    end;
+    Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // The 8th consecutive below-floor cycle must release all three buffers.
+    C.SendBinary(@Small[0], Length(Small));
+    WireSmall := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    Expect<Boolean>(S.Ingest(@WireSmall[0], Length(WireSmall))).ToBe(True);
+    Expect<Integer>(Integer(C.OutCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.TestTrimBuffersIdleRelease;
+const
+  BigSize = 600 * 1024;
+  ChunkSize = 256 * 1024;
+  InFlightChunk = 400 * 1024;
+var
+  C, S: TWSProtocol;
+  SS: TSink;
+  Big, Small, WireBig, WireSmall, Combined: TBytes;
+begin
+  SS := TSink.Create;
+  C := TWSProtocol.Create(wsrClient, NoDeflate);
+  S := NewServer(SS);
+  try
+    Big := Pattern(BigSize, 13);
+    Small := Bytes('after-carry');
+
+    // Spike FOut, FMsg, and FCarry above the 512 KiB floor, then go silent.
+    C.SendBinary(@Big[0], Length(Big));
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    IngestChunked(S, WireBig, ChunkSize);
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[2], Length(WireBig) - 2)).ToBe(True);
+    Expect<Boolean>(C.HasOversizeBuffers).ToBe(True);
+    Expect<Boolean>(S.HasOversizeBuffers).ToBe(True);
+    Expect<Boolean>(C.OutCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+
+    // TrimBuffers releases idle spike buffers without needing 8 small cycles.
+    C.TrimBuffers;
+    S.TrimBuffers;
+    Expect<Boolean>(C.HasOversizeBuffers).ToBe(False);
+    Expect<Boolean>(S.HasOversizeBuffers).ToBe(False);
+    Expect<Integer>(Integer(C.OutCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.MsgCapacity)).ToBe(0);
+    Expect<Integer>(Integer(S.CarryCapacity)).ToBe(0);
+
+    // TrimBuffers must never drop in-flight queued FOut, mid-message FMsg
+    // (exceeding 512 KiB capacity so the guard itself is exercised), or
+    // stashed FCarry bytes (exceeding 512 KiB capacity with 1 byte stashed).
+    C.SendBinary(@Big[0], Length(Big));
+    C.TrimBuffers;
+    Expect<Boolean>(C.OutPending > 512 * 1024).ToBe(True);
+    WireBig := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+
+    // 400 KiB chunk pushes FMsg capacity to ~600 KiB (> 512 KiB floor) mid-frame.
+    Expect<Boolean>(S.Ingest(@WireBig[0], InFlightChunk)).ToBe(True);
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    S.TrimBuffers;
+    Expect<Boolean>(S.MsgCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireBig[InFlightChunk], Length(WireBig) - InFlightChunk)).ToBe(True);
+    Expect<Integer>(SS.MsgCount).ToBe(3);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Big)).ToBe(True);
+
+    // Feed 2-byte prefix of WireBig, then the rest of WireBig PLUS the first
+    // byte of WireSmall so FCarry > 512 KiB and FCarryLen = 1 on return.
+    C.SendBinary(@Small[0], Length(Small));
+    WireSmall := QueuedBytes(C);
+    C.OutConsume(C.OutPending);
+    SetLength(Combined, Length(WireBig) - 2 + 1);
+    Move(WireBig[2], Combined[0], Length(WireBig) - 2);
+    Combined[High(Combined)] := WireSmall[0];
+    Expect<Boolean>(S.Ingest(@WireBig[0], 2)).ToBe(True);
+    Expect<Boolean>(S.Ingest(@Combined[0], Length(Combined))).ToBe(True);
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+    S.TrimBuffers;
+    Expect<Boolean>(S.CarryCapacity > 512 * 1024).ToBe(True);
+    Expect<Boolean>(S.Ingest(@WireSmall[1], Length(WireSmall) - 1)).ToBe(True);
+    Expect<Integer>(SS.MsgCount).ToBe(5);
+    Expect<Boolean>(SameBytes(SS.LastMsg, Small)).ToBe(True);
+  finally
+    C.Free; S.Free; SS.Free;
+  end;
+end;
+
+procedure TProtoStreaming.SetupTests;
+begin
+  Test('fragmented send with interleaved ping', TestFragmentedSendWithPingInterleave);
+  Test('OnFragment streams fragments and split UTF-8', TestOnFragmentStreamingReceive);
+  Test('OnFragment still enforces cumulative MaxMessage -> 1009', TestOnFragmentOversizeRejected);
+  Test('mid-fragment data sends and >125 B ping/pong fail loudly', TestNoSilentSendDrops);
+  Test('buffer shrink hysteresis keeps >512 KiB streams warm and frees spikes', TestBufferShrinkHysteresis);
+  Test('TrimBuffers releases idle >512 KiB spikes without harming in-flight data', TestTrimBuffersIdleRelease);
+end;
+
 begin
   NoDeflate.Reset;
   TestRunnerProgram.AddSuite(TProtoEcho.Create('Protocol: echo'));
@@ -1546,6 +2419,7 @@ begin
   TestRunnerProgram.AddSuite(TProtoClose.Create('Protocol: close handshake'));
   TestRunnerProgram.AddSuite(TProtoDelivery.Create('Protocol: payload delivery'));
   TestRunnerProgram.AddSuite(TProtoDirect.Create('Protocol: direct send'));
+  TestRunnerProgram.AddSuite(TProtoStreaming.Create('Protocol: streaming fragments'));
   TestRunnerProgram.AddSuite(TProtoDeflate.Create('Protocol: permessage-deflate'));
   TestRunnerProgram.Run;
   ExitCode := TestResultToExitCode;

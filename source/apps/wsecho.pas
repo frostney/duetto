@@ -4,7 +4,7 @@ program wsecho;
 // target shape (same contract as the Autobahn fuzzingclient peer and the
 // uWebSockets load_test server: echo every data message verbatim).
 //
-//   wsecho [--port=9001] [--bind=ADDRESS] [--no-deflate] [--quiet]
+//   wsecho [--port=9001] [--bind=ADDRESS] [--no-deflate|--lazy-deflate] [--quiet]
 //          [--pkcs12=FILE [--pkcs12-pass-file=PATH]]
 //   wsecho --pkcs12=FILE   (WSECHO_PKCS12_PASS set by a supervisor)
 //   wsecho --pkcs12=FILE --pkcs12-pass=SECRET   (insecure, see below)
@@ -47,10 +47,10 @@ program wsecho;
 // listener-tuning decision an echo/conformance target has no opinion
 // about; wsinterop is where the extremes are exercised.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
-  {$ifdef UNIX} cthreads, {$endif}
+  {$ifdef UNIX} BaseUnix, cthreads, {$endif}
   Classes, SysUtils,
 
   CLI.Help, CLI.Options, CLI.Parser,
@@ -58,7 +58,7 @@ uses
   WS.Protocol, WS.Server, WS.Transport;
 
 const
-  UsageLine = '[--port=N] [--bind=ADDRESS] [--no-deflate] [--quiet] ' +
+  UsageLine = '[--port=N] [--bind=ADDRESS] [--no-deflate|--lazy-deflate] [--quiet] ' +
     '[--pkcs12=FILE [--pkcs12-pass-file=PATH | --pkcs12-pass=SECRET]]';
   PassphraseEnvironmentName = 'WSECHO_PKCS12_PASS';
   // Upper bound on a passphrase file, in bytes. Real passphrases are far
@@ -209,10 +209,21 @@ begin
       [PassphraseSourceName(Result)]);
 end;
 
+{$ifdef UNIX}
+var
+  ReloadRequested: LongInt = 0;
+
+procedure HandleSighup(ASig: LongInt); cdecl;
+begin
+  if ASig = SIGHUP then
+    InterLockedExchange(ReloadRequested, 1);
+end;
+{$endif}
+
 var
   PortOpt: TIntegerOption;
   BindOpt, Pkcs12Opt, Pkcs12PassOpt, Pkcs12PassFileOpt: TStringOption;
-  NoDeflateOpt, QuietOpt, HelpOpt: TFlagOption;
+  NoDeflateOpt, LazyDeflateOpt, QuietOpt, HelpOpt: TFlagOption;
   Options: TOptionArray;
   Positionals: TStringList;
   Srv: TWSServer;
@@ -220,12 +231,14 @@ var
   Tls: TWSTransportTls;
   // Lives for the whole run so a reload (#82) can re-read the source.
   PassphraseSource: TPassphraseSource;
-  I: Integer;
+  I, ListenPort: Integer;
 begin
   PortOpt := TIntegerOption.Create('port',
-    'Listen port; 0 binds an ephemeral port (default 9001)');
+    'Listen port from 0 to 65535. 0 binds an ephemeral port (default 9001)');
   NoDeflateOpt := TFlagOption.Create('no-deflate',
     'Refuse permessage-deflate during negotiation');
+  LazyDeflateOpt := TFlagOption.Create('lazy-deflate',
+    'Allocate negotiated compression codecs on first use in each direction');
   QuietOpt := TFlagOption.Create('quiet',
     'Suppress per-connection logging');
   Pkcs12Opt := TStringOption.Create('pkcs12',
@@ -240,7 +253,7 @@ begin
     'Passphrase for --pkcs12 on the command line (insecure: visible ' +
     'in ps and shell history)');
   HelpOpt := TFlagOption.Create('help', 'Show this help and exit');
-  Options := TOptionArray.Create(PortOpt, BindOpt, NoDeflateOpt, QuietOpt,
+  Options := TOptionArray.Create(PortOpt, BindOpt, NoDeflateOpt, LazyDeflateOpt, QuietOpt,
     Pkcs12Opt, Pkcs12PassFileOpt, Pkcs12PassOpt, HelpOpt);
 
   Positionals := nil;
@@ -255,8 +268,13 @@ begin
       if Positionals.Count > 0 then
         raise TParseError.CreateFmt('unexpected argument: %s',
           [Positionals[0]]);
+      ListenPort := PortOpt.ValueOr(9001);
+      if (ListenPort < 0) or (ListenPort > High(Word)) then
+        raise TParseError.Create('--port must be between 0 and 65535');
       if BindOpt.Present and (BindOpt.ValueOr('') = '') then
         raise TParseError.Create('--bind needs an address');
+      if NoDeflateOpt.Present and LazyDeflateOpt.Present then
+        raise TParseError.Create('--no-deflate and --lazy-deflate are mutually exclusive');
       PassphraseSource := ResolvePassphraseSource(Pkcs12Opt, Pkcs12PassOpt,
         Pkcs12PassFileOpt);
       if Pkcs12Opt.Present and (Pkcs12Opt.ValueOr('') = '') then
@@ -282,7 +300,7 @@ begin
         Tls.Pkcs12Path := Pkcs12Opt.ValueOr('');
         Tls.Pkcs12Passphrase := ReadPassphrase(PassphraseSource);
       end;
-      Srv := TWSServer.Create(PortOpt.ValueOr(9001), Tls,
+      Srv := TWSServer.Create(Word(ListenPort), Tls,
         not NoDeflateOpt.Present, WS_DEFAULT_MAX_MESSAGE, BindOpt.ValueOr(''));
     except
       on E: Exception do
@@ -295,11 +313,48 @@ begin
     Echo.Quiet := QuietOpt.Present;
     try
       Srv.OnMessage := Echo.OnMsg;
+      Srv.LazyDeflate := LazyDeflateOpt.Present;
       if not QuietOpt.Present then
         Srv.OnOpen := Echo.OnOpen;
+      try
+        Srv.Start;
+      except
+        on E: Exception do
+        begin
+          WriteLn(ErrOutput, 'wsecho: ', E.Message);
+          ExitCode := 1;
+          Exit;
+        end;
+      end;
       WriteLn('listening on ', Srv.Port);
       Flush(Output);
-      Srv.Run;
+      {$ifdef UNIX}
+      if Pkcs12Opt.Present then
+      begin
+        FpSignal(SIGHUP, @HandleSighup);
+        while not Srv.Stopped do
+        begin
+          Srv.Run(250);
+          if InterLockedExchange(ReloadRequested, 0) <> 0 then
+            try
+              Srv.ReloadTls(Pkcs12Opt.ValueOr(''),
+                ReadPassphrase(PassphraseSource));
+              if not QuietOpt.Present then
+                WriteLn('wsecho: reloaded TLS identity');
+            except
+              on E: Exception do
+                WriteLn(ErrOutput, 'wsecho: TLS reload failed: ', E.Message);
+            end;
+        end;
+        // wsecho never calls Srv.Stop itself, so reaching Srv.Stopped means
+        // the listener failed (for example after a failed TLS reload rollback);
+        // exit non-zero so a supervisor restarts it.
+        if Srv.Stopped then
+          ExitCode := 1;
+      end
+      else
+      {$endif}
+        Srv.Run;
     finally
       Srv.Free;
       Echo.Free;

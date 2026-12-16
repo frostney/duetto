@@ -10,7 +10,7 @@ unit WS.Deflate;
 // as they arrive off the wire, output accumulates in an internal buffer
 // with a hard cap — that cap is the compression-bomb guard.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -25,14 +25,23 @@ type
     FStrm: z_stream;
     FNoTakeover: Boolean;
     FLive: Boolean;
+    FBuf: TBytes;
   public
     constructor Create(AWindowBits: Integer; ANoTakeover: Boolean;
       ALevel: Integer = 6);
     destructor Destroy; override;
-    // Compress one whole message. Output has the 4-byte tail already
-    // stripped and is never empty (an empty message becomes #$00, §7.2.3.6).
+    // Compress one whole message into a fresh TBytes. Output has the
+    // 4-byte tail already stripped and is never empty (an empty message
+    // becomes #$00, §7.2.3.6).
     function CompressMessage(P: PByte; ALen: NativeInt;
       out AOut: TBytes): Boolean;
+    // Compress into the deflater's reusable scratch buffer (zero
+    // steady-state heap allocation on the hot send path). AOutPtr is
+    // valid until the next compression, TrimScratch or Destroy call.
+    function CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
+      out AOutLen: NativeInt): Boolean;
+    function HasOversizeScratch: Boolean; inline;
+    procedure TrimScratch;
   end;
 
   TWSInflater = class
@@ -44,6 +53,9 @@ type
     FOutSize: NativeInt;
     FMaxOut: NativeInt;
     FOutLimit: NativeInt;
+    FPreviousLarge: Boolean;
+    FWindowStart: Cardinal;
+    function RestartBlocks: Boolean;
     function Pump(P: PByte; ALen: NativeInt): Boolean;
     procedure ClearWindow;
   public
@@ -56,6 +68,9 @@ type
     function Feed(P: PByte; ALen: NativeInt): Boolean;
     // Message complete: append the 0x00 0x00 0xFF 0xFF tail and flush.
     function Finish: Boolean;
+    // Call TrimScratch only between messages, after releasing OutData.
+    function HasOversizeScratch: Boolean; inline;
+    procedure TrimScratch;
     property OutData: TBytes read FOut;
     property OutSize: NativeInt read FOutSize;
   end;
@@ -68,6 +83,8 @@ uses
 
 const
   DeflateTail: array[0..3] of Byte = ($00, $00, $FF, $FF);
+  DeflateShrinkFloor = 512 * 1024;
+  InflaterInitialCap = 4096;
 
 { TWSDeflater }
 
@@ -86,13 +103,25 @@ begin
   inherited;
 end;
 
-function TWSDeflater.CompressMessage(P: PByte; ALen: NativeInt;
-  out AOut: TBytes): Boolean;
+function TWSDeflater.HasOversizeScratch: Boolean;
+begin
+  Result := Length(FBuf) > DeflateShrinkFloor;
+end;
+
+procedure TWSDeflater.TrimScratch;
+begin
+  if HasOversizeScratch then FBuf := nil;
+end;
+
+function TWSDeflater.CompressTo(P: PByte; ALen: NativeInt; out AOutPtr: PByte;
+  out AOutLen: NativeInt): Boolean;
 var
   Cap, Have: NativeInt;
   R: Integer;
 begin
   Result := False;
+  AOutPtr := nil;
+  AOutLen := 0;
   if not FLive then Exit;
 
   // §7.2.3.6: emit the canonical single 0x00 (empty stored block header,
@@ -103,21 +132,27 @@ begin
   // therefore context takeover — is unaffected by skipping zlib.
   if ALen = 0 then
   begin
-    SetLength(AOut, 1);
-    AOut[0] := $00;
-    Result := True;
-    Exit;
+    TrimScratch;
+    if Length(FBuf) = 0 then SetLength(FBuf, 64);
+    FBuf[0] := $00;
+    AOutPtr := @FBuf[0];
+    AOutLen := 1;
+    Exit(True);
   end;
 
   // deflateBound-ish: worst case for incompressible data plus flush tail.
   Cap := ALen + (ALen shr 8) + 64;
-  SetLength(AOut, Cap);
+  if Cap <= DeflateShrinkFloor then TrimScratch;
+  if Cap > Length(FBuf) then
+    SetLength(FBuf, Cap)
+  else
+    Cap := Length(FBuf);
   Have := 0;
 
   FStrm.next_in := P;
   FStrm.avail_in := ALen;
   repeat
-    FStrm.next_out := @AOut[Have];
+    FStrm.next_out := @FBuf[Have];
     FStrm.avail_out := Cap - Have;
     R := deflate(FStrm, Z_SYNC_FLUSH);
     if (R <> Z_OK) and (R <> Z_BUF_ERROR) then Exit;
@@ -126,29 +161,42 @@ begin
     if FStrm.avail_out = 0 then
     begin
       Cap := Cap * 2;
-      SetLength(AOut, Cap);
+      SetLength(FBuf, Cap);
     end;
   until False;
 
   // §7.2.1: a sync flush always terminates with an empty stored block —
   // 0x00 0x00 0xFF 0xFF — which the wire format strips.
-  if (Have < 4) or not CompareMem(@AOut[Have - 4], @DeflateTail, 4) then
+  if (Have < 4) or not CompareMem(@FBuf[Have - 4], @DeflateTail, 4) then
     Exit;
   Dec(Have, 4);
 
   if Have = 0 then
   begin
     // §7.2.3.6: an empty deflate block so the receiver's inflate has input.
-    SetLength(AOut, 1);
-    AOut[0] := $00;
-  end
-  else
-    SetLength(AOut, Have);
+    FBuf[0] := $00;
+    Have := 1;
+  end;
 
   if FNoTakeover then
     if deflateReset(FStrm) <> Z_OK then Exit;
 
+  AOutPtr := @FBuf[0];
+  AOutLen := Have;
   Result := True;
+end;
+
+function TWSDeflater.CompressMessage(P: PByte; ALen: NativeInt;
+  out AOut: TBytes): Boolean;
+var
+  OutPtr: PByte;
+  OutLen: NativeInt;
+begin
+  AOut := nil;
+  Result := CompressTo(P, ALen, OutPtr, OutLen);
+  if not Result then Exit;
+  SetLength(AOut, OutLen);
+  if OutLen > 0 then Move(OutPtr^, AOut[0], OutLen);
 end;
 
 { TWSInflater }
@@ -169,14 +217,14 @@ begin
     FOutLimit := AMaxOut;
   FillChar(FStrm, SizeOf(FStrm), 0);
   // Always inflate with the full 32 KB window. The negotiated
-  // *_max_window_bits (9..15) bounds the peer's compressor, not what a
+  // *_max_window_bits (8..15) bounds the peer's compressor, not what a
   // hostile stream may encode: deflate distances reach 32768 regardless,
   // and paszlib wraps a distance beyond a smaller window to memory before
   // the allocation. With 32 KB no distance can leave the window.
   // AWindowBits stays in the signature for the negotiated value.
   FLive := inflateInit2(FStrm, -15) = Z_OK;
   ClearWindow;
-  SetLength(FOut, 4096);
+  SetLength(FOut, InflaterInitialCap);
 end;
 
 // paszlib is zlib 1.1-era inflate: its sliding window is GetMem'd, never
@@ -189,10 +237,30 @@ procedure TWSInflater.ClearWindow;
 var
   B: pInflate_blocks_state;
 begin
+  FWindowStart := 0;
   if (not FLive) or (FStrm.state = nil) then Exit;
   B := FStrm.state^.blocks;
   if (B = nil) or (B^.window = nil) then Exit;
   FillChar(B^.window^, B^.zend - B^.window, 0);
+end;
+
+// RFC 7692 §7.2.1 permits another byte-aligned block after BFINAL.
+// FPC 3.2.2 zinflate drains the window, returns any unused input, and
+// rewinds both window pointers on Z_STREAM_END. The bytes remain in
+// the ring. Restart at the drained cursor so later back-references can
+// still reach them, including earlier messages with context takeover.
+function TWSInflater.RestartBlocks: Boolean;
+var
+  B: pInflate_blocks_state;
+  Size: Cardinal;
+begin
+  B := FStrm.state^.blocks;
+  Size := B^.zend - B^.window;
+  FWindowStart := (FWindowStart + FStrm.total_out mod Size) mod Size;
+  Result := inflateReset(FStrm) = Z_OK;
+  if not Result then Exit;
+  B^.write := B^.window + FWindowStart;
+  B^.read := B^.write;
 end;
 
 destructor TWSInflater.Destroy;
@@ -201,8 +269,29 @@ begin
   inherited;
 end;
 
-procedure TWSInflater.BeginMessage;
+function TWSInflater.HasOversizeScratch: Boolean;
 begin
+  Result := Length(FOut) > DeflateShrinkFloor;
+end;
+
+procedure TWSInflater.TrimScratch;
+begin
+  FPreviousLarge := False;
+  if not HasOversizeScratch then Exit;
+  FOutSize := 0;
+  FOut := nil;
+  SetLength(FOut, InflaterInitialCap);
+end;
+
+procedure TWSInflater.BeginMessage;
+var
+  Large: Boolean;
+begin
+  // Drop a one-off spike at the next message. Two consecutive large
+  // outputs establish a run worth keeping warm until small traffic or idle.
+  Large := FOutSize > DeflateShrinkFloor;
+  if not (Large and FPreviousLarge) then TrimScratch;
+  FPreviousLarge := Large;
   FOutSize := 0;
 end;
 
@@ -225,11 +314,10 @@ begin
     FStrm.next_out := @FOut[FOutSize];
     FStrm.avail_out := Length(FOut) - FOutSize;
     R := inflate(FStrm, Z_SYNC_FLUSH);
-    // Z_STREAM_END means the peer set BFINAL inside a permessage-deflate
-    // stream — out of contract, treat as corrupt.
-    if (R <> Z_OK) and (R <> Z_BUF_ERROR) then Exit;
+    if (R <> Z_OK) and (R <> Z_BUF_ERROR) and (R <> Z_STREAM_END) then Exit;
     FOutSize := Length(FOut) - FStrm.avail_out;
     if FOutSize > FMaxOut then Exit;
+    if (R = Z_STREAM_END) and not RestartBlocks then Exit;
     // Drive the loop on output space, never on input alone: inflate can
     // swallow every input byte into its 32 KB window while decoded bytes
     // are still queued behind a full output buffer. A full buffer means
@@ -252,7 +340,11 @@ function TWSInflater.Finish: Boolean;
 var
   Tail: array[0..3] of Byte;
 begin
-  if not FLive then Exit(False);
+  // The peer supplies the header of an empty stored block. Only its
+  // four length bytes may be missing. Never use the synthetic tail to
+  // finish a truncated Huffman stream or an incomplete final block.
+  if not FLive or (inflateSyncPoint(FStrm) <> 1) or
+     (FStrm.state^.blocks^.bitk <> 0) then Exit(False);
   Move(DeflateTail, Tail, 4);
   Result := Pump(@Tail[0], 4);
   if Result and FNoTakeover then

@@ -2,18 +2,20 @@
 # (see .agents/skills/maintain-project-skills/references/
 # project-skills-runbook.md). The refresh job runs read-only and regenerates
 # the AGENTS.md skills block (known-good-route:agents markers); the publish
-# job opens or updates a DRAFT pull request on the automation branch,
-# which then goes through ordinary review. Pin: KGR main at the SHA below;
+# job opens a DRAFT pull request on the automation branch, or adds a commit to the
+# open one and returns it to draft, and it then goes through ordinary review.
+# The report job opens one issue when a run is blocked and closes it on the next
+# run that finishes. Pin: KGR main at the SHA below;
 # bump it only after reading the KGR diff between the two pins. Dependabot
 # does not move it: it is a branch SHA, not a release tag.
 #
 # No timeout-minutes: a job that only calls a reusable workflow cannot
 # take one (the called jobs own their limits).
 #
-# The draft PR is opened with GITHUB_TOKEN, and events from that token do
-# not trigger pr.yml, so the required checks never start on their own:
-# run pr.yml on the automation branch (workflow_dispatch) or close and
-# reopen the PR before it can merge.
+# It publishes as the skills GitHub App (SKILLS_APP_ID, SKILLS_APP_PRIVATE_KEY), so the
+# pull request's runs start as for a person's push; with the workflow's own token GitHub
+# would hold them (`action_required`) until someone approved them. A refresh it cannot
+# finish opens one issue in this repository, which the next run that finishes closes.
 name: Update project Agent Skills
 
 on:
@@ -24,12 +26,16 @@ on:
 permissions:
   actions: read
   contents: write
+  issues: write
   pull-requests: write
 
 jobs:
   update:
-    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@c2c76e4fab6b4571018f5f75dd921542cc6629b7 # main 2026-10-02
+    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@a22f1ec0cc8f7a08d400f28154dd1ccc7c59db6b
     with:
       skills-root: "."
       skills-cli-version: "1.5.23"
       pr-branch: "automation/update-agent-skills"
+      app-id: ${{ vars.SKILLS_APP_ID }}
+    secrets:
+      app-private-key: ${{ secrets.SKILLS_APP_PRIVATE_KEY }}

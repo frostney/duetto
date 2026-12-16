@@ -29,28 +29,23 @@ program wsinterop;
 // abrupt raw-socket drops and server-initiated pushes, ended by a
 // Shutdown with connections still open.
 //
-// On Linux there is also a wss:// section (duetto#22): a third server
-// (after the echo and plain-request ones) with server TLS terminated by
-// the epoll transport itself, driven from a runtime-generated CA + leaf
-// identity. It is Linux-only because of what the CLIENT half needs, not
-// the server half — see the skip line at the section itself for why
-// macOS and Windows are excluded. The whole section is {$ifdef LINUX};
-// on Linux it skips with a clear line when the openssl CLI or the
-// libssl server backend is unavailable, so a bare container without them
-// stays green. Set WSINTEROP_REQUIRE_TLS to turn any such skip into a
-// hard failure (the CI knob that keeps the section from silently
-// vanishing).
+// The wss:// section creates an ephemeral CA and two server identities
+// with the openssl CLI. Windows and macOS exercise native TLS using
+// per-client trust anchors. WSINTEROP_REQUIRE_TLS makes coverage mandatory
+// on every native CI target.
 //
 // Exit 0 = every check passed.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
+  {$ifdef WINDOWS} WS.Transport.Iocp, WS.Transport.Iocp.Native, {$endif}
   syncobjs,
-  SysUtils, Classes, Sockets,
+  SysUtils, Classes, Sockets, Process,
   TransportSecurity,
-  WS.Client, WS.Frame, WS.Handshake, WS.Server, WS.Transport;
+  WS.Client, WS.Client.Connect, WS.Clock, WS.Frame, WS.Handshake,
+  WS.Protocol, WS.Server, WS.Transport, WS.Transport.TlsServer;
 
 {$ifdef WINDOWS}
 // Declared here rather than pulling the whole Windows unit into a file
@@ -182,7 +177,7 @@ type
   // only between checks.
   TFaultHost = class
   public
-    Opens, Closes, Errors, Matched: LongInt;
+    Opens, Closes, Errors, Matched, PipelinedAfterFault: LongInt;
     RaiseOnOpen: Boolean;
     // OnError rethrows the exception it was handed ("log and rethrow").
     ReraiseOnError: Boolean;
@@ -374,8 +369,8 @@ const
   LimitsCloseBudgetCase = {$if defined(LINUX) or defined(WINDOWS)}True
     {$else}False{$endif};
   // Sessions the limits section opens; each must see one OnClientClose.
-  // The keepalive section adds one on every platform (#80).
-  LimitsOpens = 8 + Ord(LimitsCloseBudgetCase);
+  // The keepalive cases add three on every platform (#80, #101).
+  LimitsOpens = 10 + Ord(LimitsCloseBudgetCase);
 
 const
   CloseCue = 'close-me';
@@ -559,6 +554,7 @@ begin
     AConn.Post(RaiseFromPost)
   else
   begin
+    if Cue = 'after-fault' then InterLockedIncrement(PipelinedAfterFault);
     if Cue = FaultCueClose then AConn.UserData := @CloseMark;
     AConn.SendText(P, Len); // echo; for the close cue, the go-ahead
   end;
@@ -984,13 +980,113 @@ begin
 end;
 
 // ---------------------------------------------------------------------------
-// Server TLS section helpers (Linux; duetto#22)
+// Server TLS section helpers (duetto#22, #82)
 // ---------------------------------------------------------------------------
+
+const
+  TlsPassphrase = 'duetto-interop';
+
+function BytesEqual(const A, B: TBytes): Boolean;
+begin
+  if Length(A) <> Length(B) then Exit(False);
+  if Length(A) = 0 then Exit(True);
+  Result := CompareMem(@A[0], @B[0], Length(A));
+end;
+
+// The external tool creates fixtures only. Client and server use the
+// platform's TLS implementation and never install a test root.
+function TlsOpenSsl: string;
+begin
+  Result := FileSearch({$ifdef WINDOWS}'openssl.exe'{$else}'openssl'{$endif},
+    GetEnvironmentVariable('PATH'), [sfoStripQuotes]);
+end;
+
+procedure RemoveTlsIdentity(const ADir: string);
+var
+  Entry: TSearchRec;
+begin
+  if FindFirst(ADir + '*', faAnyFile, Entry) = 0 then
+  try
+    repeat
+      if (Entry.Attr and faDirectory) = 0 then DeleteFile(ADir + Entry.Name);
+    until FindNext(Entry) <> 0;
+  finally
+    FindClose(Entry);
+  end;
+  RemoveDir(ADir);
+end;
+
+function TlsGenerateIdentity(out ADir: string): Boolean;
+var
+  ID: TGuid;
+  Cnf: TStringList;
+  OpenSsl: string;
+
+  function Run(const Args: array of string): Boolean;
+  var
+    Output: string;
+  begin
+    Result := RunCommandInDir(ADir, OpenSsl, Args, Output, [poStderrToOutput]);
+    if not Result then WriteLn('       openssl ', Args[0], ': ', Output);
+  end;
+
+  function NewRoot(const AName: string): Boolean;
+  begin
+    Result := Run(['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-days',
+      '2', '-nodes', '-keyout', AName + '.key', '-out', AName + '.crt',
+      '-subj', '/CN=duetto-' + AName, '-config', 'leaf.cnf', '-extensions', 'ca_ext']);
+  end;
+
+  function NewLeaf(const ASuffix: string): Boolean;
+  var
+    Leaf: string;
+  begin
+    Leaf := 'leaf' + ASuffix;
+    Result := Run(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout',
+      Leaf + '.key', '-out', Leaf + '.csr', '-subj', '/CN=localhost' + ASuffix]) and
+      Run(['x509', '-req', '-in', Leaf + '.csr', '-CA', 'ca.crt', '-CAkey',
+      'ca.key', '-CAcreateserial', '-out', Leaf + '.crt', '-days', '2',
+      '-sha256', '-extfile', 'leaf.cnf', '-extensions', 'ext']) and
+      Run(['pkcs12', '-export', '-out', 'identity' + ASuffix + '.p12', '-inkey',
+      Leaf + '.key', '-in', Leaf + '.crt', '-certfile', 'ca.crt',
+      '-passout', 'pass:' + TlsPassphrase]);
+  end;
+
+begin
+  Result := False;
+  OpenSsl := TlsOpenSsl;
+  if (OpenSsl = '') or (CreateGUID(ID) <> 0) then Exit;
+  ADir := IncludeTrailingPathDelimiter(GetTempDir) + 'duetto-' + GUIDToString(ID);
+  if not CreateDir(ADir) then Exit;
+  ADir := IncludeTrailingPathDelimiter(ADir);
+  try
+    Cnf := TStringList.Create;
+    try
+      Cnf.Add('[req]');
+      Cnf.Add('distinguished_name = req_dn');
+      Cnf.Add('[req_dn]');
+      Cnf.Add('[ca_ext]');
+      Cnf.Add('basicConstraints = critical, CA:TRUE');
+      Cnf.Add('keyUsage = critical, keyCertSign, cRLSign');
+      Cnf.Add('[ext]');
+      // Cover both hostname matching and literal IP verification.
+      Cnf.Add('subjectAltName = DNS:localhost, DNS:127.0.0.1, IP:127.0.0.1');
+      Cnf.Add('basicConstraints = CA:FALSE');
+      Cnf.Add('keyUsage = digitalSignature, keyEncipherment');
+      Cnf.Add('extendedKeyUsage = serverAuth');
+      Cnf.SaveToFile(ADir + 'leaf.cnf');
+    finally
+      Cnf.Free;
+    end;
+    Result := NewRoot('ca') and NewLeaf('') and NewLeaf('2') and NewRoot('other-ca');
+  finally
+    if not Result then RemoveTlsIdentity(ADir);
+  end;
+end;
 
 {$ifdef LINUX}
 
 const
-  TlsPassphrase = 'duetto-interop';
   // Deliberately at lwpt's floor so a 512 KiB message is chopped into
   // ~30 input windows: every one of them exercises the accepted-prefix
   // re-offer path, and a single lost, duplicated or reordered byte
@@ -1034,71 +1130,6 @@ function C_setenv(AName: PAnsiChar; AValue: PAnsiChar;
 function C_unsetenv(AName: PAnsiChar): Integer; cdecl;
   external name 'unsetenv';
 function C_getenv(AName: PAnsiChar): PAnsiChar; cdecl; external name 'getenv';
-
-function TlsOpenSslPresent: Boolean;
-begin
-  try
-    Result := ExecuteProcess('/bin/sh',
-      ['-c', 'command -v openssl >/dev/null 2>&1']) = 0;
-  except
-    Result := False;
-  end;
-end;
-
-// A throwaway CA and a leaf it signs, in ADir. Strict identity
-// validation in lwpt rejects self-signed leaves, so a real two-level
-// chain is required; the leaf carries serverAuth plus the localhost /
-// 127.0.0.1 names the client verifies against.
-function TlsGenerateIdentity(const ADir: string): Boolean;
-var
-  Cnf: TStringList;
-  Script: string;
-begin
-  Result := False;
-  if not ForceDirectories(ADir) then Exit;
-  Cnf := TStringList.Create;
-  try
-    Cnf.Add('[ext]');
-    // The literal-IP DNS entry is deliberate: OpenSSL's hostname check
-    // (the only one lwpt's client configures) matches DNS names by
-    // string, never IP SANs, and the battery must reach the listener
-    // without depending on a resolver that a bare container may not
-    // have. Test-certificate liberty, nothing a real identity would do.
-    Cnf.Add('subjectAltName = DNS:localhost, DNS:127.0.0.1, IP:127.0.0.1');
-    Cnf.Add('basicConstraints = CA:FALSE');
-    Cnf.Add('keyUsage = digitalSignature, keyEncipherment');
-    Cnf.Add('extendedKeyUsage = serverAuth');
-    try
-      Cnf.SaveToFile(ADir + 'leaf.cnf');
-    except
-      Exit;
-    end;
-  finally
-    Cnf.Free;
-  end;
-  Script :=
-    'set -e; cd "' + ADir + '"; ' +
-    'openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes ' +
-    '-keyout ca.key -out ca.crt -subj /CN=duetto-interop-ca ' +
-    '-addext basicConstraints=critical,CA:TRUE ' +
-    '-addext keyUsage=critical,keyCertSign,cRLSign; ' +
-    'openssl req -new -newkey rsa:2048 -nodes -keyout leaf.key ' +
-    '-out leaf.csr -subj /CN=localhost; ' +
-    'openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key ' +
-    '-CAcreateserial -out leaf.crt -days 2 -sha256 ' +
-    '-extfile leaf.cnf -extensions ext; ' +
-    'openssl pkcs12 -export -out identity.p12 -inkey leaf.key ' +
-    '-in leaf.crt -certfile ca.crt -passout pass:' + TlsPassphrase;
-  try
-    // Braces, not a trailing redirect: the redirect has to cover every
-    // command in the script, and openssl chatters on both streams.
-    ExecuteProcess('/bin/sh',
-      ['-c', '{ ' + Script + '; } >"' + ADir + 'openssl.log" 2>&1']);
-  except
-    Exit;
-  end;
-  Result := FileExists(ADir + 'identity.p12') and FileExists(ADir + 'ca.crt');
-end;
 
 // Raw TLS probe. TWSClient closes its socket as part of Close(), so an
 // orderly TLS shutdown is invisible from there; this speaks the
@@ -1726,9 +1757,9 @@ begin
         if Ok then
         begin
           Cli.Close(1000, '');
-          if Cli.CloseCode <> 1000 then
+          if not Cli.CloseReceived or (Cli.PeerCloseCode <> 1000) then
             MarkFailed(Format('clean close echoed %d, expected 1000',
-              [Cli.CloseCode]));
+              [Cli.PeerCloseCode]));
         end;
       finally
         Cli.Free;
@@ -2127,13 +2158,16 @@ end;
 
 // A listening socket on 127.0.0.1 at a kernel-assigned port; -1 when
 // any step fails (the socket is then already closed).
-function OpenLoopbackListener(out APort: Word): Tsocket;
+function OpenLoopbackListener(out APort: Word;
+  ARecvBuf: LongInt = 0): Tsocket;
 var
   SA: TInetSockAddr;
   Len: LongInt; // socklen_t on POSIX, int on WinSock: 32 bits on both
 begin
   Result := fpSocket(AF_INET, SOCK_STREAM, 0);
   if Result < 0 then Exit(-1);
+  if ARecvBuf > 0 then
+    fpSetSockOpt(Result, SOL_SOCKET, SO_RCVBUF, @ARecvBuf, SizeOf(ARecvBuf));
   FillChar(SA, SizeOf(SA), 0);
   SA.sin_family := AF_INET;
   SA.sin_addr.s_addr := htonl($7F000001);
@@ -2240,7 +2274,7 @@ begin
     Client.SendText('close from the handler');
     while Client.ReadMessage(IsText, Data) do ;
     Check((Handler.Calls = 1) and (not Client.Open) and
-      (Client.CloseCode = 1000),
+      Client.CloseReceived and (Client.PeerCloseCode = 1000),
       'client Close inside OnMessage completes through the pumping read');
   finally
     Client.Free;
@@ -2289,7 +2323,7 @@ end;
 // TWSClient against local peers that misbehave on purpose: one that hangs
 // up and resets while the client sends (with SIGPIPE back at its default
 // action, so a missing MSG_NOSIGNAL / SO_NOSIGPIPE kills the battery), a
-// listener whose accept backlog is full (connect timeout), one that
+// socket held pending for the connect timeout, one that
 // accepts and stays silent (handshake timeout), one that never echoes
 // the close (Close timeout), a plaintext peer behind wss:// (Connect
 // raises EWSClient), a signal landing in a blocking read (EINTR), and
@@ -2305,25 +2339,27 @@ const
   RobustSlackMs = 2500;
   RobustPeerMessage: RawByteString = 'from the first peer';
   RobustDelayMs = 300;
-  // Clients that may be needed to fill a listener's accept queue: Linux
-  // holds backlog + 1 there, macOS about one and a half times it.
-  RobustBacklogFillers = 16;
   RobustSendAttempts = 64;
   RobustPeerEndMs = 2000;
   RobustPeerReadMs = 5000;
 
 type
   // A one-shot raw peer. It accepts one connection and, except in
-  // rpmHangUpAtOnce, answers the upgrade; then rpmHangUp closes,
+  // rpmHangUpAtOnce and the TLS stalls, answers the upgrade. rpmHangUp closes,
   // rpmSilent says nothing more, rpmMessage sends one text message after
   // DelayMs (and, with Gate set, once Gate^ > 0), rpmAnswerClose sends
   // one when the client's close frame arrives instead of echoing it.
   // Every mode but the hang-ups then reads until the client goes away,
   // so Finished says the client released its socket.
   TRobustPeerMode = (rpmHangUpAtOnce, rpmHangUp, rpmSilent, rpmMessage,
-    rpmAnswerClose);
+    rpmAnswerClose, rpmSilentTls, rpmPartialTls, rpmGreeting, rpmHeaderLimit,
+    rpmHeaderOverflow, rpmBufferedClose, rpmEmptyClose, rpmOtherClose,
+    rpmFragments, rpmBadFragment, rpmTruncatedFragment);
 
   TRobustPeer = class(TThread)
+  private
+    function UpgradeBytes(const AHS: TWSServerHandshake): RawByteString;
+    procedure CheckAnswers(const AWire: RawByteString);
   public
     Listener: Tsocket;
     Mode: TRobustPeerMode;
@@ -2342,12 +2378,89 @@ type
   public
     procedure Fail(AClient: TWSClient; AText: Boolean; P: PByte;
       Len: NativeInt);
+    procedure FailFragment(AClient: TWSClient; AText, AFirst, AFinal: Boolean;
+      P: PByte; Len: NativeInt);
   end;
 
 procedure TRaisingHandler.Fail(AClient: TWSClient; AText: Boolean;
   P: PByte; Len: NativeInt);
 begin
   raise EInteropHandlerRaise.Create('handler raised on purpose');
+end;
+
+procedure TRaisingHandler.FailFragment(AClient: TWSClient;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+begin
+  Fail(AClient, AText, P, Len);
+end;
+
+// Send the 101 and the first frames together. Keep TCP open until the
+// client releases it, so an extra read after Close would have to time out.
+function TRobustPeer.UpgradeBytes(const AHS: TWSServerHandshake): RawByteString;
+const
+  Prefix = 'X-Pad: ';
+var
+  Size: Integer;
+begin
+  Result := ServerBuildResponse(AHS);
+  case Mode of
+    rpmGreeting, rpmHeaderLimit, rpmHeaderOverflow:
+      begin
+        Size := 64000;
+        if Mode = rpmHeaderLimit then Size := 65536;
+        if Mode = rpmHeaderOverflow then Size := 65537;
+        Insert(Prefix + StringOfChar('x', Size - Length(Result) -
+          Length(Prefix) - 2) + #13#10, Result, Length(Result) - 1);
+        if Mode <> rpmHeaderOverflow then
+          Result := Result + BuildFrameBytes(WS_OP_BINARY, StringOfChar('b', 4096), False);
+      end;
+    rpmBufferedClose:
+      Result := Result + BuildFrameBytes(WS_OP_TEXT, 'OK', False) +
+        BuildFrameBytes(WS_OP_CLOSE, #$03#$E8'bye', False);
+    rpmEmptyClose: Result := Result + BuildFrameBytes(WS_OP_CLOSE, '', False);
+    rpmFragments:
+      // U+00E9 across a Ping, then compressed "Hello" from RFC 7692.
+      Result := Result + #$01#1#$C3#$89#1'p'#$80#1#$A9 +
+        #$C1#7#$F2#$48#$CD#$C9#$C9#$07#$00 +
+        BuildFrameBytes(WS_OP_CLOSE, #$03#$E8, False);
+    rpmBadFragment: Result := Result + #$01#1#$C3#$80#1'x';
+    rpmTruncatedFragment: Result := Result + #$01#1#$C3#$80#0;
+  end;
+end;
+
+procedure TRobustPeer.CheckAnswers(const AWire: RawByteString);
+var
+  Ops: TBytes;
+  Payloads: array[0..1] of RawByteString;
+  N: Integer;
+begin
+  if not (Mode in [rpmBufferedClose, rpmFragments, rpmBadFragment,
+      rpmTruncatedFragment]) then Exit;
+  if not SplitClientFrames(AWire, Ops, Payloads, N) or (N = 0) or
+     (Ops[N - 1] <> WS_OP_CLOSE) then
+    Failure := 'missing client Close'
+  else if Mode in [rpmBadFragment, rpmTruncatedFragment] then
+  begin
+    if Copy(Payloads[N - 1], 1, 2) <> #$03#$EF then Failure := 'expected 1007';
+  end
+  else if Copy(Payloads[N - 1], 1, 2) <> #$03#$E8 then
+    Failure := 'expected Close echo 1000'
+  else if (Mode = rpmFragments) and ((N <> 2) or (Ops[0] <> WS_OP_PONG) or
+          (Payloads[0] <> 'p')) then Failure := 'missing interleaved Pong';
+end;
+
+function SendAllRaw(ASock: Tsocket; P: PByte; ALen: Integer): Boolean;
+var
+  Sent, W: Integer;
+begin
+  Sent := 0;
+  while Sent < ALen do
+  begin
+    W := fpSend(ASock, P + Sent, ALen - Sent, 0);
+    if W <= 0 then Exit(False);
+    Inc(Sent, W);
+  end;
+  Result := True;
 end;
 
 procedure TRobustPeer.Execute;
@@ -2370,6 +2483,22 @@ begin
   RawSetTimeout(Fd, SO_RCVTIMEO, RobustPeerReadMs);
   try
     if Mode = rpmHangUpAtOnce then Exit;
+    if Mode in [rpmSilentTls, rpmPartialTls] then
+    begin
+      // Observe an actual ClientHello before stalling. Even when the
+      // socket becomes readable it may lack the rest of the TLS record.
+      Got := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
+      if (Got <= 0) or (Buf[0] <> $16) then
+        Failure := 'expected a TLS ClientHello'
+      else if Mode = rpmPartialTls then
+      begin
+        Raw := #$16#$03;
+        if fpSend(Fd, @Raw[1], Length(Raw), 0) <> Length(Raw) then
+          Failure := 'could not send the partial TLS record';
+      end;
+      RawReadToEof(Fd, Eof);
+      Exit;
+    end;
     Raw := '';
     repeat
       Got := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
@@ -2382,15 +2511,19 @@ begin
       Move(Buf[0], Raw[Length(Raw) - Got + 1], Got);
     until HandshakeFindEnd(Raw) > 0;
     Request := Raw;
-    if not ServerParseRequest(Raw, False, HS) then
+    if not ServerParseRequest(Raw, Mode = rpmFragments, HS) then
     begin
       Failure := 'upgrade request rejected: ' + HS.Failure;
       Exit;
     end;
     RequestHost := HS.Host;
     RequestTarget := HS.Path;
-    Raw := ServerBuildResponse(HS);
-    fpSend(Fd, @Raw[1], Length(Raw), 0);
+    Raw := UpgradeBytes(HS);
+    if (Length(Raw) > 0) and not SendAllRaw(Fd, @Raw[1], Length(Raw)) then
+    begin
+      Failure := 'upgrade response lost';
+      Exit;
+    end;
     if Mode = rpmHangUp then Exit;
     if Mode = rpmMessage then
     begin
@@ -2406,7 +2539,10 @@ begin
     if (Mode = rpmAnswerClose) and
        (fpRecv(Fd, @Buf[0], SizeOf(Buf), 0) > 0) then
       RawSendFrame(Fd, WS_OP_TEXT, RobustPeerMessage, False);
-    RawReadToEof(Fd, Eof);
+    if (Mode = rpmOtherClose) and
+       (fpRecv(Fd, @Buf[0], SizeOf(Buf), 0) > 0) then
+      RawSendFrame(Fd, WS_OP_CLOSE, #$03#$E9'leaving', False);
+    CheckAnswers(RawReadToEof(Fd, Eof));
   finally
     CloseSocket(Fd);
   end;
@@ -2442,7 +2578,7 @@ begin
   Result.Start;
 end;
 
-// True when APeer ended within ABoundMs. Either way it is waited for and
+// True when APeer succeeded within ABoundMs. Either way it is waited for and
 // freed with its listener: a client that never reached it leaves it in
 // accept, and a throwaway connection releases it.
 function FinishRobustPeer(APeer: TRobustPeer; AListener: Tsocket;
@@ -2457,7 +2593,10 @@ begin
   end;
   APeer.WaitFor;
   if APeer.Failure <> '' then
+  begin
     WriteLn('       peer: ', APeer.Failure);
+    Result := False;
+  end;
   APeer.Free;
   CloseSocket(AListener);
 end;
@@ -2470,13 +2609,13 @@ var
   Start: QWord;
 begin
   AError := '';
-  Start := GetTickCount64;
+  Start := WSMonotonicMs;
   try
     AClient.Connect(AUrl);
   except
     on E: Exception do AError := E.ClassName + ': ' + E.Message;
   end;
-  Result := Integer(GetTickCount64 - Start);
+  Result := Integer(WSMonotonicMs - Start);
 end;
 
 function WithinTimeout(AElapsedMs, ATimeoutMs: Integer): Boolean;
@@ -2539,55 +2678,169 @@ begin
   FinishRobustPeer(Peer, Listener, PeerPort, 0);
 end;
 
-// A listener that never accepts: once its accept queue is full the
-// kernel drops further SYNs (Linux and macOS alike), so a connect hangs
-// until the client gives up. Clients that time out in the handshake
-// instead are the fillers: their connections stay queued.
+// Connect completion means writable or failed. A listening loopback
+// socket with no peers stays neither, independent of whether the local
+// kernel drops a SYN, resets a client or accepts past the backlog limit.
+// Verify that precondition before handing each descriptor to the real
+// poll/select loop. The last endpoint dials the live listener normally.
+type
+  TPendingRace = class(TWSConnectRace)
+  public
+    PendingCount, Started: Integer;
+    FailFirst: Boolean;
+    FirstLaunch, LastLaunch: QWord;
+  protected
+    function StartAttempt(AIndex, AFamily: Integer; AAddress: PWSConnectAddress;
+      ALength: Integer; out ASock: TWSPlatformSocket;
+      out AErr: string): TWSConnectAttempt; override;
+  end;
+
+function TPendingRace.StartAttempt(AIndex, AFamily: Integer;
+  AAddress: PWSConnectAddress; ALength: Integer; out ASock: TWSPlatformSocket;
+  out AErr: string): TWSConnectAttempt;
+var
+  Pending: Tsocket;
+  UnusedPort: Word;
+begin
+  Inc(Started);
+  LastLaunch := WSMonotonicMs;
+  if AIndex = 0 then FirstLaunch := LastLaunch;
+  if AIndex >= PendingCount then
+    Exit(inherited StartAttempt(AIndex, AFamily, AAddress, ALength, ASock, AErr));
+  ASock := WSSocketInvalid;
+  if FailFirst then
+  begin
+    AErr := 'immediate failure';
+    Exit(wcaFailed);
+  end;
+  Pending := OpenLoopbackListener(UnusedPort);
+  if Pending < 0 then raise Exception.Create('no pending socket');
+  if WaitSocket(Pending, True, 0) <> 0 then
+  begin
+    CloseSocket(Pending);
+    raise Exception.Create('pending socket already writable or failed');
+  end;
+  ASock := Pending;
+  Result := wcaPending;
+end;
+
 procedure RunClientConnectTimeoutCase;
 var
-  Listener: Tsocket;
-  ListenPort: Word;
-  Filler, Client: TWSClient;
-  Url, Error: string;
-  I, Elapsed: Integer;
-  Full: Boolean;
+  Race: TPendingRace;
+  Winner: TWSPlatformSocket;
+  Error: string;
+  Started: QWord;
+  Elapsed: Integer;
 begin
-  Listener := OpenLoopbackListener(ListenPort);
+  Race := TPendingRace.Create;
+  try
+    Race.PendingCount := 1;
+    Error := '';
+    Started := WSMonotonicMs;
+    try
+      Winner := Race.ConnectEndpoints(['127.0.0.1'], [1], RobustTimeoutMs);
+      CloseSocketHandle(Winner);
+    except
+      on E: EWSClientConnect do Error := E.Message;
+    end;
+    Elapsed := Integer(WSMonotonicMs - Started);
+    Check((Race.Started = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs),
+      Format('client: pending socket times out after %d ms (observed %d ms)',
+        [RobustTimeoutMs, Elapsed]));
+  finally
+    Race.Free;
+  end;
+end;
+
+procedure RunFallbackCase(APending, ABudget, AMinimum, AMaximum: Integer;
+  AFailFirst: Boolean; const ALabel: string);
+var
+  Race: TPendingRace;
+  Listener: Tsocket;
+  LivePort: Word;
+  Winner: TWSPlatformSocket;
+  Hosts: array of string;
+  Ports: array of Word;
+  I, Elapsed: Integer;
+  Ok: Boolean;
+begin
+  Listener := OpenLoopbackListener(LivePort);
   if Listener < 0 then
   begin
-    Check(False, 'client: connect timeout (no loopback listener)');
+    Check(False, ALabel + ' (no listener)');
     Exit;
   end;
-  Url := Format('ws://127.0.0.1:%d/', [ListenPort]);
-  Full := False;
-  for I := 1 to RobustBacklogFillers do
-  begin
-    Filler := TWSClient.Create;
-    try
-      Filler.ConnectTimeoutMs := RobustTimeoutMs;
-      Filler.HandshakeTimeoutMs := 1;
-      TimedConnect(Filler, Url, Error);
-    finally
-      Filler.Free;
+  Race := TPendingRace.Create;
+  try
+    Race.PendingCount := APending;
+    Race.FailFirst := AFailFirst;
+    SetLength(Hosts, APending + 1);
+    SetLength(Ports, APending + 1);
+    for I := 0 to APending do
+    begin
+      Hosts[I] := '127.0.0.1';
+      Ports[I] := LivePort;
     end;
-    Full := Pos('connect to', Error) > 0;
-    if Full then Break;
+    Ok := False;
+    try
+      Winner := Race.ConnectEndpoints(Hosts, Ports, ABudget);
+      try
+        Elapsed := Integer(Race.LastLaunch - Race.FirstLaunch);
+        Ok := (Race.Started = APending + 1) and
+          (Elapsed >= AMinimum) and (Elapsed < AMaximum) and
+          (WaitSocket(Listener, False, 200) > 0);
+        WriteLn('       fallback after ', Elapsed, ' ms, launches ', Race.Started);
+      finally
+        CloseSocketHandle(Winner);
+      end;
+    except
+      on E: Exception do WriteLn('       ', E.Message);
+    end;
+    Check(Ok, ALabel);
+  finally
+    Race.Free;
+    CloseSocket(Listener);
   end;
+end;
+
+{$ifdef LINUX}
+// Linux also drops new SYNs when the accept queue is full. Keep both
+// completed sockets open and check the real client against that stall.
+procedure RunBacklogTimeoutCase;
+var
+  Listener: Tsocket;
+  Port: Word;
+  Fillers: array[0..1] of TWSPlatformSocket;
+  I, Elapsed: Integer;
+  Client: TWSClient;
+  Error: string;
+begin
+  Listener := OpenLoopbackListener(Port);
+  if Listener < 0 then
+  begin
+    Check(False, 'client: no backlog listener');
+    Exit;
+  end;
+  for I := 0 to High(Fillers) do Fillers[I] := WSSocketInvalid;
   Client := TWSClient.Create;
   try
+    for I := 0 to High(Fillers) do
+      Fillers[I] := WSClientConnectEndpoints(['127.0.0.1'], [Port], RobustTimeoutMs);
     Client.ConnectTimeoutMs := RobustTimeoutMs;
-    Elapsed := TimedConnect(Client, Url, Error);
+    Client.HandshakeTimeoutMs := 1;
+    Elapsed := TimedConnect(Client, Format('ws://127.0.0.1:%d/', [Port]), Error);
+    Check((Pos('EWSClient: connect to', Error) = 1) and
+      (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
+      'client: ConnectTimeoutMs bounds a Linux backlog stall');
   finally
     Client.Free;
+    for I := 0 to High(Fillers) do
+      if Fillers[I] <> WSSocketInvalid then CloseSocketHandle(Fillers[I]);
+    CloseSocket(Listener);
   end;
-  CloseSocket(Listener);
-  WriteLn('       connect: ', Error, ' (', Elapsed, ' ms)');
-  Check(Full and (Pos('EWSClient', Error) = 1) and
-    (Pos('timed out', Error) > 0) and (Pos('connect to', Error) > 0) and
-    WithinTimeout(Elapsed, RobustTimeoutMs),
-    Format('client: ConnectTimeoutMs %d bounds a connect to a listener ' +
-    'whose backlog is full', [RobustTimeoutMs]));
 end;
+{$endif}
 
 // TCP completes from the listener's backlog; nobody ever answers.
 procedure RunClientHandshakeTimeoutCase;
@@ -2618,6 +2871,32 @@ begin
     WithinTimeout(Elapsed, RobustTimeoutMs),
     Format('client: HandshakeTimeoutMs %d bounds the wait for a 101 from a ' +
     'silent listener', [RobustTimeoutMs]));
+end;
+
+procedure RunTlsHandshakeStall(AMode: TRobustPeerMode; const ALabel: string);
+var
+  Peer: TRobustPeer;
+  Listener: Tsocket;
+  PeerPort: Word;
+  Client: TWSClient;
+  Error: string;
+  Elapsed: Integer;
+  Released: Boolean;
+begin
+  Peer := StartRobustPeer(AMode, Listener, PeerPort);
+  Client := TWSClient.Create;
+  try
+    Client.HandshakeTimeoutMs := RobustTimeoutMs;
+    Elapsed := TimedConnect(Client, Format('wss://127.0.0.1:%d/', [PeerPort]), Error);
+    // The failed Connect must release its socket before the client is freed.
+    Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
+    WriteLn('       connect: ', Error, ' (', Elapsed, ' ms)');
+    Check(Released and (not Client.Open) and
+      (Pos('EWSClient', Error) = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs), ALabel);
+  finally
+    Client.Free;
+  end;
 end;
 
 // lwpt's TLS handshake fails against a peer that hangs up instead of
@@ -2673,6 +2952,8 @@ begin
     Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
     WriteLn('       close: ', Elapsed, ' ms ', Error, Escaped);
     Check((Error = '') and (Escaped = '') and (not Client.Open) and
+      (Client.CloseCode = 1000) and (not Client.CloseReceived) and
+      (Client.PeerCloseCode = 1006) and
       WithinTimeout(Elapsed, RobustTimeoutMs) and Released,
       Format('client: CloseTimeoutMs %d bounds Close against a peer that ' +
       'never echoes, and the socket is released', [RobustTimeoutMs]));
@@ -2752,10 +3033,10 @@ begin
   end;
 end;
 
-// A raising OnMessage ends the connection inside ReadMessage and leaves
+// A raising callback ends the connection inside ReadMessage and leaves
 // its socket for the next Connect to release: the old peer must see the
 // client go away, and the new connection must work.
-procedure RunClientReconnectAfterRaiseCase(const AUrl: string);
+procedure RunClientReconnectAfterRaiseCase(const AUrl: string; AFragments: Boolean);
 var
   Peer: TRobustPeer;
   Listener: Tsocket;
@@ -2772,15 +3053,20 @@ begin
   Raised := False;
   Echoed := False;
   try
-    Client.OnMessage := Handler.Fail;
-    // The message trails the 101, so the raise comes out of ReadMessage.
+    if AFragments then Client.OnFragment := Handler.FailFragment
+    else Client.OnMessage := Handler.Fail;
+    // Usually delivered by ReadMessage, or by Connect if both reads coalesce.
     TimedConnect(Client, Format('ws://127.0.0.1:%d/', [PeerPort]), Error);
-    try
-      Client.ReadMessage(IsText, Data, RobustDelayMs + RobustSlackMs);
-    except
-      on EInteropHandlerRaise do Raised := True;
-    end;
-    Client.OnMessage := nil;
+    Raised := Pos('EInteropHandlerRaise:', Error) = 1;
+    if Error = '' then
+      try
+        Client.ReadMessage(IsText, Data, RobustDelayMs + RobustSlackMs);
+      except
+        on EInteropHandlerRaise do Raised := True;
+      end;
+    Raised := Raised and not Client.Open and not Client.CloseReceived;
+    if AFragments then Client.OnFragment := nil
+    else Client.OnMessage := nil;
     TimedConnect(Client, AUrl, Error);
     Released := FinishRobustPeer(Peer, Listener, PeerPort, RobustPeerEndMs);
     if Error = '' then
@@ -2792,9 +3078,12 @@ begin
     end
     else
       WriteLn('       reconnect: ', Error);
-    Check(Raised and Released and Echoed,
-      'client: a reconnect after a raising OnMessage releases the old ' +
-      'socket and works');
+    if AFragments then
+      Check(Raised and Released and Echoed,
+        'client: a reconnect after a raising OnFragment releases the old socket and works')
+    else
+      Check(Raised and Released and Echoed,
+        'client: a reconnect after a raising OnMessage releases the old socket and works');
   finally
     Client.Free;
     Handler.Free;
@@ -2884,18 +3173,223 @@ begin
 end;
 {$endif}
 
+type
+  TClientFragments = class
+  public
+    Starts, Ends, Calls, Guards: Integer;
+    Bytes: RawByteString;
+    CompressedOnce: Boolean;
+    procedure Receive(AClient: TWSClient; AText, AFirst, AFinal: Boolean;
+      P: PByte; Len: NativeInt);
+  end;
+
+procedure TClientFragments.Receive(AClient: TWSClient;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+var
+  IsText: Boolean;
+  Data: TBytes;
+  Old: Integer;
+begin
+  if not AText then raise Exception.Create('expected text fragment');
+  Inc(Calls);
+  if AFirst then Inc(Starts);
+  if Calls = 1 then
+  begin
+    try
+      AClient.ReadMessage(IsText, Data, 0);
+    except
+      on EWSClient do Inc(Guards);
+    end;
+    try
+      AClient.Connect('ws://127.0.0.1/');
+    except
+      on EWSClient do Inc(Guards);
+    end;
+    try
+      AClient.OnFragment := nil;
+    except
+      on EWSClient do Inc(Guards);
+    end;
+  end;
+  Old := Length(Bytes);
+  SetLength(Bytes, Old + Len);
+  if Len > 0 then Move(P^, Bytes[Old + 1], Len);
+  if AFinal then
+  begin
+    Inc(Ends);
+    if Ends = 2 then CompressedOnce := AFirst and (Len = 5);
+  end;
+end;
+
+procedure RunClientFragmentCase(AMode: TRobustPeerMode);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  Sink: TClientFragments;
+  Other: TRaisingHandler;
+  IsText, Closed, Released: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  Sink := TClientFragments.Create;
+  Other := TRaisingHandler.Create;
+  try
+    Client.OnMessage := Other.Fail;
+    try
+      Client.OnFragment := Sink.Receive;
+    except
+      on EWSClient do Inc(Sink.Guards);
+    end;
+    Client.OnMessage := nil;
+    Client.OnFragment := Sink.Receive;
+    try
+      Client.OnMessage := Other.Fail;
+    except
+      on EWSClient do Inc(Sink.Guards);
+    end;
+    Client.Connect(Format('ws://127.0.0.1:%d/', [Port]), True);
+    Closed := Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrClosed;
+    Client.Close;
+    if AMode = rpmFragments then
+      Check(Closed and (Sink.Guards = 5) and (Sink.Starts = 2) and
+        (Sink.Ends = 2) and (Sink.Calls >= 3) and Sink.CompressedOnce and
+        (Sink.Bytes = #$C3#$A9'Hello') and (Client.PeerCloseCode = 1000),
+        'client: pre-connect fragments, split UTF-8, Ping, compressed message and guards')
+    else if AMode = rpmBadFragment then
+      Check(Closed and (Sink.Starts = 1) and (Sink.Ends = 0) and
+        (Client.CloseCode = 1007) and not Client.CloseReceived and
+        (Client.PeerCloseCode = 1006),
+        'client: late invalid text never delivers a final fragment or a peer Close')
+    else
+      Check(Closed and (Sink.Starts = 1) and (Sink.Ends = 0) and
+        (Client.CloseCode = 1007) and not Client.CloseReceived and
+        (Client.PeerCloseCode = 1006),
+        'client: truncated UTF-8 at FIN fails terminal validation with 1007');
+  finally
+    Client.Free;
+    Sink.Free;
+    Other.Free;
+    Released := FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs);
+    Check(Released, 'client: raw peer received the expected control frames');
+  end;
+end;
+
+procedure RunClientGreetingCase(AMode: TRobustPeerMode; ASize: Integer);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  Error: string;
+  IsText: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  try
+    TimedConnect(Client, Format('ws://127.0.0.1:%d/', [Port]), Error);
+    if AMode = rpmHeaderOverflow then
+      Check(not Client.Open and (Pos('handshake response too large', Error) > 0),
+        'client: refuses a 65537-byte header')
+    else
+      Check((Error = '') and
+        (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
+        not IsText and (AsText(Data) = StringOfChar('b', 4096)),
+        Format('client: a %d-byte header excludes the binary greeting', [ASize]));
+  finally
+    Client.Free;
+    Check(FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs),
+      'client: released the greeting socket');
+  end;
+end;
+
+procedure RunClientPeerCloseCase(AMode: TRobustPeerMode);
+var
+  Listener: Tsocket;
+  Port: Word;
+  Peer: TRobustPeer;
+  Client: TWSClient;
+  IsText, Closed, Raised, Queued: Boolean;
+  Data: TBytes;
+begin
+  Peer := StartRobustPeer(AMode, Listener, Port);
+  Client := TWSClient.Create;
+  try
+    Client.Connect(Format('ws://127.0.0.1:%d/', [Port]));
+    if AMode = rpmOtherClose then Client.Close(1000, 'done');
+    Queued := (AMode = rpmBufferedClose) and
+      (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrMessage) and
+      IsText and (AsText(Data) = 'OK');
+    Closed := (Client.ReadMessage(IsText, Data, RobustPeerEndMs) = wrrClosed)
+      and not Client.Open;
+    case AMode of
+      rpmBufferedClose:
+        begin
+          Raised := False;
+          try
+            Client.SendText('too late');
+          except
+            on EWSClient do Raised := True;
+          end;
+          Check(Queued and Raised and Closed and Client.CloseReceived and
+            (Client.PeerCloseCode = 1000) and (Client.PeerCloseReason = 'bye'),
+            'client: greeting before Close survives, echo ends the pump before TCP EOF');
+        end;
+      rpmEmptyClose:
+        Check(Closed and Client.CloseReceived and (Client.PeerCloseCode = 1005)
+          and (Client.CloseCode = 1005), 'client: statusless Close is 1005');
+      rpmHangUp:
+        Check(Closed and not Client.CloseReceived and (Client.PeerCloseCode = 1006)
+          and (Client.CloseCode = 1006), 'client: EOF without Close is 1006');
+      rpmOtherClose:
+        Check(Closed and Client.CloseReceived and (Client.PeerCloseCode = 1001) and
+          (Client.PeerCloseReason = 'leaving') and (Client.CloseCode = 1000) and
+          (Client.CloseReason = 'done'), 'client: keeps local and peer close results apart');
+    end;
+  finally
+    Client.Free;
+    Check(FinishRobustPeer(Peer, Listener, Port, RobustPeerEndMs),
+      'client: peer verified closing exchange');
+  end;
+end;
+
 procedure RunClientRobustnessSection(const AUrl: string;
   var AStressPhase: ShortString);
 begin
   AStressPhase := 'client robustness';
+  RunClientGreetingCase(rpmGreeting, 64000);
+  RunClientGreetingCase(rpmHeaderLimit, 65536);
+  RunClientGreetingCase(rpmHeaderOverflow, 65537);
+  RunClientPeerCloseCase(rpmBufferedClose);
+  RunClientPeerCloseCase(rpmEmptyClose);
+  RunClientPeerCloseCase(rpmOtherClose);
+  RunClientPeerCloseCase(rpmHangUp);
+  RunClientFragmentCase(rpmFragments);
+  RunClientFragmentCase(rpmBadFragment);
+  RunClientFragmentCase(rpmTruncatedFragment);
   RunClientResetSendCase;
   RunClientConnectTimeoutCase;
+  {$ifdef LINUX}
+  RunBacklogTimeoutCase;
+  {$endif}
+  RunFallbackCase(1, 1200, 180, 900, False,
+    'client: Happy Eyeballs v2 races a pending address');
+  RunFallbackCase(1, 180, 60, 180, False,
+    'client: Happy Eyeballs v2 shortens the stagger within a 180 ms budget');
+  RunFallbackCase(9, 3500, 1800, 3500, False,
+    'client: Happy Eyeballs v2 connects past nine pending slots');
+  RunFallbackCase(1, 1000, 10, 250, True,
+    'client: immediate failure still leaves 10 ms between launches');
   RunClientHandshakeTimeoutCase;
   RunClientTlsHandshakeFailureCase;
   RunClientCloseTimeoutCase;
   RunClientCloseRaiseCase;
   RunClientReconnectQueueCase(AUrl);
-  RunClientReconnectAfterRaiseCase(AUrl);
+  RunClientReconnectAfterRaiseCase(AUrl, False);
+  RunClientReconnectAfterRaiseCase(AUrl, True);
   {$ifdef UNIX}
   RunClientInterruptedReadCase;
   {$endif}
@@ -3073,6 +3567,7 @@ begin
   Server.OnMessage := Echoer.OnMsg;
   Server.OnUpgradeRequest := Recorder.Accept;
   SrvPort := Server.Port;
+  Server.Start;
   SrvThread.Start;
 
   Client := TWSClient.Create;
@@ -3114,15 +3609,20 @@ end;
 
 {$ifdef LINUX}
 type
+  // How TTlsCutRelay breaks the client's TLS stream once Cut becomes True:
+  //   tcmGarbage:          send non-TLS bytes
+  //   tcmReset:            hard TCP reset via SO_LINGER {1, 0}
+  //   tcmCorruptThenReset: corrupt application-data record, FIN, then RST
+  TTlsCutMode = (tcmGarbage, tcmReset, tcmCorruptThenReset);
+
   // Sits between a wss client and the TLS server, copying bytes both ways
-  // until Cut; then breaks the client's TLS stream, with bytes that are
-  // no TLS record or (ResetOnCut) a hard reset of its TCP connection.
+  // until Cut; then breaks the client's TLS stream according to Mode.
   TTlsCutRelay = class(TThread)
   public
     Listener: Tsocket;
     UpstreamPort: Word;
     Cut: Boolean;
-    ResetOnCut: Boolean;
+    Mode: TTlsCutMode;
     procedure Execute; override;
   end;
 
@@ -3167,16 +3667,34 @@ begin
       if (PFD[0].revents <> 0) and not RelayCopy(Down, Up) then Exit;
       if (PFD[1].revents <> 0) and not RelayCopy(Up, Down) then Exit;
     end;
-    if ResetOnCut then
-    begin
-      Hard.OnOff := 1;
-      Hard.Seconds := 0;
-      fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
-    end
-    else
-    begin
-      Junk := 'this is no TLS record';
-      fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+    case Mode of
+      tcmCorruptThenReset:
+      begin
+        // Valid TLS application-data record header with 32 bytes of corrupt
+        // ciphertext so OpenSSL decrypts, fails the tag check, and tries to
+        // send a fatal alert inside SSL_read. First half-close with FIN so
+        // the client socket enters TCP_CLOSE_WAIT, then send RST: on Linux
+        // an RST in TCP_CLOSE_WAIT sets sk_err = EPIPE, so OpenSSL's very
+        // first alert write inside SSL_read raises SIGPIPE unless guarded.
+        Junk := #$17#$03#$03#$00#$20 + StringOfChar(#$AA, 32);
+        fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+        fpShutdown(Down, SHUT_WR);
+        Sleep(30);
+        Hard.OnOff := 1;
+        Hard.Seconds := 0;
+        fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
+      end;
+      tcmReset:
+      begin
+        Hard.OnOff := 1;
+        Hard.Seconds := 0;
+        fpSetSockOpt(Down, SOL_SOCKET, SO_LINGER, @Hard, SizeOf(Hard));
+      end;
+      tcmGarbage:
+      begin
+        Junk := 'this is no TLS record';
+        fpSend(Down, @Junk[1], Length(Junk), TlsSendFlags);
+      end;
     end;
   finally
     CloseSocket(Down);
@@ -3185,14 +3703,14 @@ begin
 end;
 
 // A wss session through the relay: one echo proves the path, then the
-// relay breaks the stream. Reading (garbage) or sending (reset) must end
-// the connection through the client's own contract — wrrClosed, Open
-// False — with no lwpt exception escaping ReadMessage, SendText or
-// Close. (The reset case writes into a reset TLS socket, which on Linux
-// still raises SIGPIPE inside OpenSSL — duetto#79 — so it relies on the
-// battery ignoring SIGPIPE.)
-procedure RunClientTlsFailureCase(ATlsPort: Word; AReset: Boolean;
-  const ALabel: string);
+// relay breaks the stream according to AMode. Reading (garbage or
+// corrupt+RST) or sending (reset) must end the connection through the
+// client's own contract — wrrClosed, Open False — with no lwpt exception
+// escaping ReadMessage, SendText or Close. When ADefaultSigPipe is True,
+// SIGPIPE is temporarily restored to SIG_DFL to verify the per-thread
+// TlsRead SIGPIPE shield (#79).
+procedure RunClientTlsFailureCase(ATlsPort: Word; AMode: TTlsCutMode;
+  const ALabel: string; ADefaultSigPipe: Boolean = False);
 var
   Relay: TTlsCutRelay;
   Listener: Tsocket;
@@ -3209,21 +3727,24 @@ begin
   Relay := TTlsCutRelay.Create(True);
   Relay.Listener := Listener;
   Relay.UpstreamPort := ATlsPort;
-  Relay.ResetOnCut := AReset;
+  Relay.Mode := AMode;
   Relay.Start;
   Client := TWSClient.Create;
   Escaped := '';
   Echoed := False;
   Res := wrrTimeout;
+  if ADefaultSigPipe then
+    fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
   try
     try
       Client.Connect(Format('wss://127.0.0.1:%d/', [RelayPort]));
       Client.SendText(RobustPeerMessage);
       Echoed := Client.ReadMessage(IsText, Data, 5000) = wrrMessage;
       Relay.Cut := True;
-      if AReset then
-      begin
+      if AMode <> tcmGarbage then
         WaitFinished(Relay, RobustPeerEndMs); // the reset has gone out
+      if AMode = tcmReset then
+      begin
         Sends := 0;
         while Client.Open and (Sends < RobustSendAttempts) do
         begin
@@ -3242,6 +3763,8 @@ begin
       (not Client.Open), ALabel);
   finally
     Client.Free;
+    if ADefaultSigPipe then
+      fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
   end;
   if not Relay.Finished then
   try
@@ -3304,6 +3827,7 @@ begin
   SrvT.Srv.OnClientClose := Host.HandleClose;
   SrvT.Srv.OnError := Host.HandleError;
   Port := SrvT.Srv.Port;
+  SrvT.Srv.Start;
   SrvT.Start;
 
   // The two raising-handler checks: the exception reaches OnError and
@@ -3388,11 +3912,108 @@ end;
 // afterwards, and nothing escapes Run — not even an OnError that
 // rethrows what it was handed.
 const
-  // OnMessage, OnMessage with OnError rethrowing, OnOpen, a Post proc,
-  // OnClientClose.
-  FaultSectionCases = 5;
+  // OnMessage, OnMessage with OnError rethrowing, OnOpen, OnOpen with
+  // pipelined frame (#102), a Post proc, pipelined 3-frame mid-read raise
+  // (#102), OnClientClose.
+  FaultSectionCases = 7;
   // The bystander plus one connection per case.
   FaultSectionOpens = FaultSectionCases + 1;
+
+// Send an HTTP WebSocket upgrade request with a masked text frame pipelined
+// in the same write against a server whose OnOpen raises (#102): the server
+// must return 101 + 1011 close frame and never deliver the pipelined frame.
+function PipelinedOpenFaultCase(AHost: TFaultHost; APort: Word): Boolean;
+var
+  Fd: Tsocket;
+  Req, Wire, Resp, Tail: RawByteString;
+  Before, HdrEnd, CloseCode: Integer;
+  R: TWSParseResult;
+  H: TWSFrameHeader;
+  Eof: Boolean;
+begin
+  Result := False;
+  Before := AHost.Matched;
+  Fd := RawConnect(APort);
+  if Fd < 0 then Exit;
+  try
+    Req := ClientBuildRequest(Format('127.0.0.1:%d', [APort]), '/',
+      ClientGenerateKey, False);
+    Wire := Req + BuildFrameBytes(WS_OP_TEXT, 'after-fault', True);
+    if fpSend(Fd, @Wire[1], Length(Wire), 0) <> Length(Wire) then Exit;
+    Resp := RawReadToEof(Fd, Eof);
+    HdrEnd := HandshakeFindEnd(Resp);
+    if (HdrEnd <= 0) or (Pos(' 101 ', Copy(Resp, 1, 16)) = 0) then Exit;
+    Tail := Copy(Resp, HdrEnd + 1, MaxInt);
+    if Length(Tail) < 4 then Exit;
+    R := ParseFrameHeader(PByte(@Tail[1]), Length(Tail), H);
+    if (R <> wprOK) or (H.Opcode <> WS_OP_CLOSE) or (H.PayloadLen < 2) or
+       (H.HeaderLen + NativeInt(H.PayloadLen) <> Length(Tail)) then
+      Exit;
+    CloseCode := (Ord(Tail[H.HeaderLen + 1]) shl 8) or Ord(Tail[H.HeaderLen + 2]);
+    Result := Eof and (CloseCode = 1011) and
+      (AHost.Matched = Before + 1) and (AHost.PipelinedAfterFault = 0);
+  finally
+    CloseSocket(Fd);
+  end;
+end;
+
+// Build three masked client text frames into one raw buffer so a single
+// socket send delivers them in one read: frame 1 echoes, frame 2 raises,
+// frame 3 ('after-fault') must never be delivered (#102).
+function PipelinedFaultCase(AHost: TFaultHost; APort: Word): Boolean;
+var
+  Fd: Tsocket;
+  Wire, Resp, FirstPayload: RawByteString;
+  Before: LongInt;
+  R: TWSParseResult;
+  H: TWSFrameHeader;
+  Off, CloseCode: Integer;
+  Eof, GotFirstEcho, GotClose1011: Boolean;
+begin
+  Result := False;
+  Before := AHost.Matched;
+  Fd := RawUpgraded(APort);
+  if Fd < 0 then Exit;
+  try
+    Wire := BuildFrameBytes(WS_OP_TEXT, 'before-fault', True) +
+      BuildFrameBytes(WS_OP_TEXT, FaultCueMessage, True) +
+      BuildFrameBytes(WS_OP_TEXT, 'after-fault', True);
+    if fpSend(Fd, @Wire[1], Length(Wire), 0) <> Length(Wire) then Exit;
+
+    Resp := RawReadToEof(Fd, Eof);
+    GotFirstEcho := False;
+    GotClose1011 := False;
+    Off := 0;
+    while Off < Length(Resp) do
+    begin
+      R := ParseFrameHeader(PByte(@Resp[Off + 1]), Length(Resp) - Off, H);
+      if R <> wprOK then Exit(False);
+      if Off + H.HeaderLen + NativeInt(H.PayloadLen) > Length(Resp) then Exit(False);
+      if H.Opcode = WS_OP_TEXT then
+      begin
+        if GotClose1011 or GotFirstEcho then Exit(False);
+        FirstPayload := Copy(Resp, Off + H.HeaderLen + 1, H.PayloadLen);
+        if FirstPayload <> 'before-fault' then Exit(False);
+        GotFirstEcho := True;
+      end
+      else if (H.Opcode = WS_OP_CLOSE) and (H.PayloadLen >= 2) then
+      begin
+        if (not GotFirstEcho) or GotClose1011 then Exit(False);
+        CloseCode := (Ord(Resp[Off + H.HeaderLen + 1]) shl 8) or
+          Ord(Resp[Off + H.HeaderLen + 2]);
+        if CloseCode <> 1011 then Exit(False);
+        GotClose1011 := True;
+      end
+      else
+        Exit(False);
+      Inc(Off, H.HeaderLen + NativeInt(H.PayloadLen));
+    end;
+    Result := Eof and (Off = Length(Resp)) and GotFirstEcho and GotClose1011 and
+      (AHost.Matched = Before + 1) and (AHost.PipelinedAfterFault = 0);
+  finally
+    CloseSocket(Fd);
+  end;
+end;
 
 // One raising case on a fresh connection: send ACue ('' = none, the raise
 // is OnOpen's), then expect the server's 1011 and exactly one more
@@ -3437,6 +4058,7 @@ begin
   SrvT.Srv.OnClientClose := Host.HandleClose;
   SrvT.Srv.OnError := Host.HandleError;
   Port := SrvT.Srv.Port;
+  SrvT.Srv.Start;
   SrvT.Start;
 
   Bystander := TWSClient.Create;
@@ -3457,9 +4079,17 @@ begin
   Host.RaiseOnOpen := False;
   Check(CaseOk, 'raising OnOpen: its peer sees 1011, OnError gets that ' +
     'connection and exception');
+  Host.RaiseOnOpen := True;
+  CaseOk := PipelinedOpenFaultCase(Host, Port);
+  Host.RaiseOnOpen := False;
+  Check(CaseOk, 'raising OnOpen with pipelined frame: 1011 sent, pipelined ' +
+    'frame never delivered (#102)');
   Check(FaultCase(Host, Port, FaultCuePost),
     'raising Post proc: its peer sees 1011, OnError gets that connection ' +
     'and exception');
+  Check(PipelinedFaultCase(Host, Port),
+    'raising mid-read across 3 pipelined frames: frame 1 echoes, 1011 sent, ' +
+    'frame 3 never delivered');
 
   // The cue marks the connection (its echo is the go-ahead), then a
   // clean close lets OnClientClose raise: nothing left to close, but
@@ -3474,7 +4104,8 @@ begin
   // could read Matched a step early.
   while (Host.Matched < FaultSectionCases) and (GetTickCount64 < Deadline) do
     Sleep(10);
-  Check((Cli.CloseCode = 1000) and (Host.Matched = FaultSectionCases),
+  Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000) and
+    (Host.Matched = FaultSectionCases),
     'raising OnClientClose: the close completes, OnError gets that ' +
     'connection and exception');
   Cli.Free;
@@ -3512,7 +4143,7 @@ var
   Chunk, Got, Payload: RawByteString;
   Ok, Eof: Boolean;
   Op: Byte;
-  KBuf: TBytes;
+  KBuf, KBufB: TBytes;
   Log: string;
   Deadline, Start: QWord;
 begin
@@ -3537,6 +4168,7 @@ begin
   LimSrvT.Srv.MaxPendingOutput := 1024 * 1024;
   LimSrvT.Srv.MaxConnections := 2;
   LimPort := LimSrvT.Srv.Port;
+  LimSrvT.Srv.Start;
   LimSrvT.Start;
 
   // A peer that connects and trickles half a request line.
@@ -3610,6 +4242,109 @@ begin
   Check(Ok, Format('host busy %d ms past the idle bound pings the peer ' +
     'and waits for a pong held %d ms (%s)', [StallMs - KeepaliveIdleMs,
     PongDelayMs, Log]));
+
+  // #101: connection A stays quiet until pinged; as soon as A receives
+  // the ping, connection B sends StallCue (holding the shared Run thread
+  // for 1000 ms past A's extended 600 ms answer window), and A answers
+  // with a pong 20 ms later. When B's handler returns, A's pong is
+  // already waiting at the OS boundary and must be credited before the
+  // queued sweeper CheckClock can close A with 1001 idle timeout.
+  FdA := RawConnect(LimPort);
+  KBuf := RawHandshake(FdA);
+  FdB := RawConnect(LimPort);
+  KBufB := RawHandshake(FdB);
+  Start := GetTickCount64;
+  Ok := ReadFrame(FdA, nil, KBuf, Op, Payload) and (Op = WS_OP_PING);
+  Log := Format('A first frame: %s after %d ms',
+    [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+  if Ok then
+  begin
+    RawSendFrame(FdB, WS_OP_TEXT, StallCue, True);
+    Sleep(20);
+    RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+    // Wait for B's 1000 ms stall to finish before probing A. On shared-reactor
+    // transports (epoll/IOCP), B holds Run so A receives no further pings
+    // until B finishes. On per-connection-queue transports (Network.framework),
+    // A keeps running on its own queue during B's stall and receives further
+    // keepalive pings, so poll both sockets and answer any ping on A while
+    // waiting for B's StallCue echo.
+    repeat
+      if (Length(KBuf) > 0) or (WaitSocket(FdA, False, 10) > 0) then
+      begin
+        if not ReadFrame(FdA, nil, KBuf, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; A EOF during B stall';
+          Break;
+        end;
+        if Op = WS_OP_PING then
+        begin
+          RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+          Continue;
+        end;
+        Ok := False;
+        Log := Log + Format('; A unexpected %s during B stall after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+        Break;
+      end;
+      if (Length(KBufB) > 0) or (WaitSocket(FdB, False, 10) > 0) then
+      begin
+        if not ReadFrame(FdB, nil, KBufB, Op, Payload) then
+        begin
+          Ok := False;
+          Log := Log + '; B EOF';
+          Break;
+        end;
+        if Op = WS_OP_PING then Continue;
+        Ok := (Op = WS_OP_TEXT) and (Payload = StallCue);
+        Log := Log + Format('; B echo: %s after %d ms',
+          [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+        Break;
+      end;
+      if GetTickCount64 - Start > 5000 then
+      begin
+        Ok := False;
+        Log := Log + '; B echo timeout';
+        Break;
+      end;
+    until False;
+  end;
+  if Ok then
+  begin
+    RawSendFrame(FdA, WS_OP_TEXT, HelloProbe, True);
+    // A subsequent keepalive ping may cross the echo; answer any ping,
+    // fail immediately on 1001 close.
+    repeat
+      if not ReadFrame(FdA, nil, KBuf, Op, Payload) then
+      begin
+        Ok := False;
+        Log := Log + '; A EOF';
+        Break;
+      end;
+      if Op = WS_OP_PING then
+      begin
+        RawSendFrame(FdA, WS_OP_PONG, Payload, True);
+        Continue;
+      end;
+      Ok := (Op = WS_OP_TEXT) and (Payload = HelloProbe);
+      Log := Log + Format('; A reply: %s after %d ms',
+        [DescribeFrame(Op, Payload), GetTickCount64 - Start]);
+      Break;
+    until False;
+  end;
+  if Ok then
+  begin
+    RawSendFrame(FdA, WS_OP_CLOSE, #$03#$E8, True);
+    I := ReadCloseCode(FdA, nil, KBuf);
+    Ok := I = 1000;
+    Log := Log + Format(', close %d', [I]);
+  end;
+  CloseSocket(FdA);
+  RawSendFrame(FdB, WS_OP_CLOSE, #$03#$E8, True);
+  ReadCloseCode(FdB, nil, KBufB);
+  CloseSocket(FdB);
+  Check(Ok, Format('keepalive (#101): peer answering ping while another ' +
+    'handler holds Run past idle deadline is not closed 1001 (%s)', [Log]));
 
   // A live peer that merely has nothing to say outlives three idle
   // bounds by answering the keepalive pings, then echoes. The idle bound
@@ -3802,48 +4537,79 @@ var
 // stress tracker, the watchdog phase marker).
 // ---------------------------------------------------------------------------
 
+type
+  TClientPongProbe = class
+  public
+    Expected: RawByteString;
+    Matched: Boolean;
+    procedure HandlePong(P: PByte; ALen: NativeInt);
+  end;
+
+procedure TClientPongProbe.HandlePong(P: PByte; ALen: NativeInt);
+begin
+  if (ALen = Length(Expected)) and
+     ((ALen = 0) or ((P <> nil) and CompareMem(P, @Expected[1], ALen))) then
+    Matched := True;
+end;
+
 procedure RunClientServerSection;
+var
+  PongProbe: TClientPongProbe;
 begin
   // --- duetto client vs duetto server ---------------------------------------
+  PongProbe := TClientPongProbe.Create;
   Cli := TWSClient.Create;
-  Cli.Connect(Url);
-  Cli.SendText(HelloProbe);
-  Check(Cli.ReadMessage(IsText, Data) and IsText and
-    (Length(Data) = Length(HelloProbe)) and
-    CompareMem(@Data[0], @HelloProbe[1], Length(HelloProbe)),
-    'text echo round-trip');
+  try
+    Cli.Connect(Url);
+    Cli.SendText(HelloProbe);
+    Check(Cli.ReadMessage(IsText, Data) and IsText and
+      (Length(Data) = Length(HelloProbe)) and
+      CompareMem(@Data[0], @HelloProbe[1], Length(HelloProbe)),
+      'text echo round-trip');
 
-  SetLength(Big, 1024 * 1024);
-  for I := 0 to High(Big) do
-    Big[I] := Byte((I * 31 + 7) and $FF);
-  Cli.SendBinary(@Big[0], Length(Big));
-  Check(Cli.ReadMessage(IsText, Data) and (not IsText) and
-    (Length(Data) = Length(Big)) and CompareMem(@Data[0], @Big[0], Length(Big)),
-    'binary echo 1 MiB');
+    SetLength(Big, 1024 * 1024);
+    for I := 0 to High(Big) do
+      Big[I] := Byte((I * 31 + 7) and $FF);
+    Cli.SendBinary(@Big[0], Length(Big));
+    Check(Cli.ReadMessage(IsText, Data) and (not IsText) and
+      (Length(Data) = Length(Big)) and CompareMem(@Data[0], @Big[0], Length(Big)),
+      'binary echo 1 MiB');
 
-  Cli.SendText('one');
-  Cli.SendText('two');
-  Cli.SendText('three');
-  Ok := True;
-  for I := 0 to 2 do
-  begin
-    S := PipelinedMsgs[I];
-    Ok := Ok and Cli.ReadMessage(IsText, Data) and IsText and
-      (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S));
+    Cli.SendText('one');
+    Cli.SendText('two');
+    Cli.SendText('three');
+    Ok := True;
+    for I := 0 to 2 do
+    begin
+      S := PipelinedMsgs[I];
+      Ok := Ok and Cli.ReadMessage(IsText, Data) and IsText and
+        (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S));
+    end;
+    Check(Ok, 'three pipelined messages, in order');
+
+    PongProbe.Expected := 'beat';
+    Cli.Proto.OnPong := PongProbe.HandlePong;
+    Cli.Ping(PongProbe.Expected);
+    S := 'after ping';
+    Cli.SendText(S);
+    Check(Cli.ReadMessage(IsText, Data) and IsText and
+      (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S)),
+      'post-ping text echo undisturbed');
+
+    Cli.Close(1000, 'done');
+    Check(PongProbe.Matched, 'ping auto-ponged with matching payload');
+    Check(Cli.CloseReceived and (Cli.PeerCloseCode = 1000), 'clean close echoes 1000');
+  finally
+    if Cli.Proto <> nil then Cli.Proto.OnPong := nil;
+    Cli.Free;
+    PongProbe.Free;
   end;
-  Check(Ok, 'three pipelined messages, in order');
-
-  Cli.Ping('beat');
-  Cli.SendText('after ping');
-  Check(Cli.ReadMessage(IsText, Data) and (Length(Data) = 10),
-    'ping auto-ponged, data stream undisturbed');
-
-  Cli.Close(1000, 'done');
-  Check(Cli.CloseCode = 1000, 'clean close echoes 1000');
-  Cli.Free;
 end;
 
 procedure RunHostnameSection;
+var
+  V4SrvT: TServerThread;
+  V4Echo: TEcho;
 begin
   // --- hostname resolution (getaddrinfo, AF_UNSPEC) ------------------------
   // The client resolves through getaddrinfo with AF_UNSPEC on every
@@ -3869,6 +4635,40 @@ begin
   end;
   Cli.Free;
   Check(Ok, 'ws://localhost echo (getaddrinfo, AF_UNSPEC)');
+
+  // Explicit IPv4-only listener reached via ws://localhost through
+  // TWSClient.Connect: exercises resolve + InterleaveAddresses + Happy
+  // Eyeballs fallback when localhost resolves to ::1 before 127.0.0.1.
+  V4Echo := TEcho.Create;
+  V4SrvT := TServerThread.Create(True);
+  V4SrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  V4SrvT.Srv.OnMessage := V4Echo.OnMsg;
+  V4SrvT.Srv.Start;
+  V4SrvT.Start;
+  try
+    Cli := TWSClient.Create;
+    Ok := False;
+    try
+      Cli.Connect(Format('ws://localhost:%d/', [V4SrvT.Srv.Port]));
+      S := 'he-resolve-v4';
+      Cli.SendText(S);
+      Ok := Cli.ReadMessage(IsText, Data) and IsText and
+        (Length(Data) = Length(S)) and CompareMem(@Data[0], @S[1], Length(S));
+      Cli.Close(1000, 'done');
+    except
+      on E: Exception do
+        WriteLn('       localhost IPv4-only connect: ', E.ClassName, ': ', E.Message);
+    end;
+    Cli.Free;
+    Check(Ok, 'ws://localhost resolves and connects to IPv4-only listener via TWSClient.Connect');
+  finally
+    V4SrvT.Terminate;
+    V4SrvT.Srv.Stop;
+    V4SrvT.WaitFor;
+    V4SrvT.Srv.Free;
+    V4SrvT.Free;
+    V4Echo.Free;
+  end;
 end;
 
 procedure RunBoundedReadSection;
@@ -3977,6 +4777,7 @@ begin
   PlainSrvT.Srv := TWSServer.Create(0, True);
   PlainSrvT.Srv.OnPlainRequest := PlainHost.Answer;
   PlainPort := PlainSrvT.Srv.Port;
+  PlainSrvT.Srv.Start;
   PlainSrvT.Start;
 
   // GET: the hook's bytes reach the wire verbatim, and the connection is
@@ -4071,6 +4872,7 @@ begin
   HookSrvT.Srv.OnClientClose := Gate.HandleClose;
   HookSrvT.Srv.OnUpgradeRequest := Gate.Check;
   HookPort := HookSrvT.Srv.Port;
+  HookSrvT.Srv.Start;
   HookSrvT.Start;
   Check(HookPort <> 0, 'server bound to 127.0.0.1 resolves its port');
 
@@ -4227,6 +5029,7 @@ begin
   SizeSrvT.Srv.OnOpen := Sizes.HandleOpen;
   SizeSrvT.Srv.OnClientClose := Sizes.HandleClose;
   SizePort := SizeSrvT.Srv.Port;
+  SizeSrvT.Srv.Start;
   SizeSrvT.Start;
 
   // A request line that never ends, one byte past the cap: 431 with a
@@ -4291,21 +5094,317 @@ begin
   Sizes.Free;
 end;
 
+function AsRaw(const B: TBytes): RawByteString;
+begin
+  Result := '';
+  if Length(B) > 0 then SetString(Result, PAnsiChar(@B[0]), Length(B));
+end;
+
+procedure RunTlsDrainCase(const ATls: TWSTransportTls; const ACaFile: string); forward;
+
+procedure CheckTlsAfterDeadline(AClient: TWSClient; const AUrl: string);
+const
+  BudgetMs = 1500;
+var
+  Data: TBytes;
+  IsText: Boolean;
+begin
+  AClient.HandshakeTimeoutMs := BudgetMs;
+  AClient.Connect(AUrl);
+  Sleep(BudgetMs + 50);
+  AClient.SendText('still-open');
+  Check((AClient.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
+    (AsRaw(Data) = 'still-open'), 'tls: the session outlives its handshake budget');
+end;
+
+type
+  TSlowTlsUpgradeHook = class
+  public
+    DelayMs: Integer;
+    Entered: LongInt;
+    function Accept(var AContext: TWSUpgradeContext): Boolean;
+  end;
+
+function TSlowTlsUpgradeHook.Accept(var AContext: TWSUpgradeContext): Boolean;
+begin
+  InterlockedIncrement(Entered);
+  Sleep(DelayMs);
+  Result := True;
+end;
+
+procedure CheckTlsUpgradeStall(const ATls: TWSClientTls;
+  const ATlsCfg: TWSTransportTls);
+var
+  Hook: TSlowTlsUpgradeHook;
+  SrvT: TServerThread;
+  Cli: TWSClient;
+  Error: string;
+  Elapsed, OptOutElapsed: Integer;
+  ReachedUpgrade, OptOutOk, IsText: Boolean;
+  Data: TBytes;
+  StartMs: QWord;
+begin
+  Hook := TSlowTlsUpgradeHook.Create;
+  Hook.DelayMs := RobustTimeoutMs + 400;
+  Hook.Entered := 0;
+  SrvT := nil;
+  Cli := nil;
+  try
+    SrvT := TServerThread.Create(True);
+    SrvT.Srv := TWSServer.Create(0, ATlsCfg, True);
+    SrvT.Srv.OnUpgradeRequest := Hook.Accept;
+    SrvT.Srv.OnMessage := Echo.OnMsg;
+    SrvT.Srv.Start;
+    SrvT.Start;
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := RobustTimeoutMs;
+    Elapsed := TimedConnect(Cli,
+      Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]), Error);
+    ReachedUpgrade := InterlockedCompareExchange(Hook.Entered, 0, 0) >= 1;
+    WriteLn('       tls upgrade stall: ', Error, ' (', Elapsed, ' ms, entered=',
+      ReachedUpgrade, ')');
+    Check(ReachedUpgrade and (not Cli.Open) and (Pos('EWSClient', Error) = 1) and
+      (Pos('timed out', Error) > 0) and WithinTimeout(Elapsed, RobustTimeoutMs),
+      'tls: HandshakeTimeoutMs bounds an encrypted 101 stall after TLS negotiation');
+
+    // Same delayed upgrade peer with HandshakeTimeoutMs = 0: must wait past
+    // RobustTimeoutMs, complete the delayed 101 upgrade, and echo cleanly.
+    FreeAndNil(Cli);
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := 0;
+    OptOutOk := False;
+    StartMs := WSMonotonicMs;
+    try
+      Cli.Connect(Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]));
+      OptOutElapsed := Integer(WSMonotonicMs - StartMs);
+      Cli.SendText('unbounded-ok');
+      OptOutOk := (InterlockedCompareExchange(Hook.Entered, 0, 0) >= 2) and
+        (OptOutElapsed >= RobustTimeoutMs) and
+        (Cli.ReadMessage(IsText, Data, 5000) = wrrMessage) and IsText and
+        (AsRaw(Data) = 'unbounded-ok');
+      Cli.Close(1000, '');
+    except
+      on E: Exception do
+      begin
+        OptOutElapsed := Integer(WSMonotonicMs - StartMs);
+        WriteLn('       tls unbounded opt-out probe: ', E.Message);
+      end;
+    end;
+    WriteLn('       tls unbounded opt-out: ok=', OptOutOk, ' (', OptOutElapsed,
+      ' ms, entered=', InterlockedCompareExchange(Hook.Entered, 0, 0), ')');
+    Check(OptOutOk,
+      'tls: HandshakeTimeoutMs <= 0 opts out of bounded TLS startup on a delayed upgrade');
+  finally
+    FreeAndNil(Cli);
+    if SrvT <> nil then
+    begin
+      SrvT.Terminate;
+      if SrvT.Srv <> nil then
+      begin
+        SrvT.Srv.Stop;
+        SrvT.WaitFor;
+        SrvT.Srv.Free;
+      end;
+      SrvT.Free;
+    end;
+    Hook.Free;
+  end;
+end;
+
+type
+  TTlsWriteStallProxy = class(TThread)
+  public
+    Listener: Tsocket;
+    ServerPort: Word;
+    Stalled: LongInt;
+    PeerReleased: Boolean;
+    DrainEvent: TEvent;
+    procedure Execute; override;
+  end;
+
+procedure TTlsWriteStallProxy.Execute;
+const
+  // A client TLS handshake without client auth sends well under 2 KiB,
+  // so reaching 8 KiB proves TLS negotiation completed and the client
+  // entered the encrypted upgrade request write.
+  StallAfterClientBytes = 8192;
+var
+  CliFd, SrvFd: Tsocket;
+  RecvBuf: LongInt;
+  Buf: array[0..4095] of Byte;
+  Got, ClientBytes, WaitLeft: Integer;
+  StopAt: QWord;
+begin
+  PeerReleased := False;
+  CliFd := fpAccept(Listener, nil, nil);
+  if CliFd < 0 then Exit;
+  SrvFd := -1;
+  try
+    RecvBuf := 8192;
+    fpSetSockOpt(CliFd, SOL_SOCKET, SO_RCVBUF, @RecvBuf, SizeOf(RecvBuf));
+    SrvFd := RawConnectEx(ServerPort, False);
+    if SrvFd < 0 then Exit;
+    ClientBytes := 0;
+    StopAt := WSMonotonicMs + 5000;
+    while (not Terminated) and (ClientBytes < StallAfterClientBytes) and
+          (WSMonotonicMs < StopAt) do
+    begin
+      if WaitSocket(SrvFd, False, 5) > 0 then
+      begin
+        Got := fpRecv(SrvFd, @Buf[0], SizeOf(Buf), 0);
+        if (Got <= 0) or not SendAllRaw(CliFd, @Buf[0], Got) then Break;
+      end;
+      if WaitSocket(CliFd, False, 5) > 0 then
+      begin
+        Got := fpRecv(CliFd, @Buf[0], SizeOf(Buf), 0);
+        if Got <= 0 then Break;
+        Inc(ClientBytes, Got);
+        if not SendAllRaw(SrvFd, @Buf[0], Got) then Break;
+      end;
+    end;
+    if ClientBytes >= StallAfterClientBytes then
+    begin
+      InterlockedExchange(Stalled, 1);
+      DrainEvent.WaitFor(5000);
+    end;
+    // Drain any buffered ciphertext until the peer closes (FIN or RST)
+    // before RobustPeerReadMs. A leaked open socket stalls WaitSocket
+    // until StopAt and leaves PeerReleased False.
+    StopAt := WSMonotonicMs + RobustPeerReadMs;
+    while True do
+    begin
+      WaitLeft := RemainingMs(StopAt);
+      if WaitLeft <= 0 then Break;
+      Got := WaitSocket(CliFd, False, WaitLeft);
+      if Got <= 0 then Break;
+      Got := fpRecv(CliFd, @Buf[0], SizeOf(Buf), 0);
+      if Got <= 0 then
+      begin
+        PeerReleased := True;
+        Break;
+      end;
+    end;
+  finally
+    if SrvFd >= 0 then CloseSocket(SrvFd);
+    CloseSocket(CliFd);
+  end;
+end;
+
+procedure CheckTlsUpgradeWriteStall(const ATls: TWSClientTls;
+  const ATlsCfg: TWSTransportTls);
+var
+  CleanCfg: TWSTransportTls;
+  SrvT: TServerThread;
+  Proxy: TTlsWriteStallProxy;
+  Listener: Tsocket;
+  ProxyPort: Word;
+  Cli: TWSClient;
+  Pad, Error: string;
+  Elapsed: Integer;
+  ReachedWrite, Released: Boolean;
+begin
+  CleanCfg := ATlsCfg;
+  CleanCfg.HandshakeDeadlineMs := 0;
+  CleanCfg.InboundHandshakeBudget := 0;
+  SrvT := nil;
+  Proxy := nil;
+  Listener := -1;
+  Cli := nil;
+  try
+    SrvT := TServerThread.Create(True);
+    SrvT.Srv := TWSServer.Create(0, CleanCfg, True);
+    SrvT.Srv.OnMessage := Echo.OnMsg;
+    SrvT.Srv.Start;
+    SrvT.Start;
+
+    Listener := OpenLoopbackListener(ProxyPort, 8192);
+    if Listener < 0 then
+    begin
+      Check(False, 'tls: HandshakeTimeoutMs bounds a stalled encrypted upgrade write (no listener)');
+      Exit;
+    end;
+    Proxy := TTlsWriteStallProxy.Create(True);
+    Proxy.Listener := Listener;
+    Proxy.ServerPort := SrvT.Srv.Port;
+    Proxy.Stalled := 0;
+    Proxy.DrainEvent := TEvent.Create(nil, True, False, '');
+    Proxy.Start;
+
+    Cli := TWSClient.Create;
+    Cli.TlsOptions := ATls;
+    Cli.HandshakeTimeoutMs := RobustTimeoutMs;
+    Pad := StringOfChar('a', 4 * 1024 * 1024);
+    Cli.AddHeader('X-Pad-0', Pad);
+    Cli.AddHeader('X-Pad-1', Pad);
+    Elapsed := TimedConnect(Cli,
+      Format('wss://127.0.0.1:%d/', [ProxyPort]), Error);
+    ReachedWrite := InterlockedCompareExchange(Proxy.Stalled, 0, 0) = 1;
+    // Wake the proxy before freeing Cli so PeerReleased proves Connect
+    // itself released the socket on timeout rather than relying on Free.
+    if Listener >= 0 then
+    begin
+      CloseSocket(Listener);
+      Listener := -1;
+    end;
+    Proxy.DrainEvent.SetEvent;
+    Proxy.WaitFor;
+    Released := Proxy.PeerReleased;
+    WriteLn('       tls upgrade write stall: ', Error, ' (', Elapsed,
+      ' ms, stalled=', ReachedWrite, ', released=', Released, ')');
+    Check(ReachedWrite and Released and (not Cli.Open) and
+      (Pos('EWSClient', Error) = 1) and (Pos('timed out', Error) > 0) and
+      WithinTimeout(Elapsed, RobustTimeoutMs),
+      'tls: HandshakeTimeoutMs bounds a stalled encrypted upgrade write');
+  finally
+    FreeAndNil(Cli);
+    if Proxy <> nil then
+    begin
+      Proxy.Terminate;
+      if Proxy.DrainEvent <> nil then Proxy.DrainEvent.SetEvent;
+      if Listener >= 0 then
+      begin
+        CloseSocket(Listener);
+        Listener := -1;
+      end;
+      Proxy.WaitFor;
+      Proxy.DrainEvent.Free;
+      Proxy.Free;
+    end
+    else if Listener >= 0 then
+      CloseSocket(Listener);
+    if SrvT <> nil then
+    begin
+      SrvT.Terminate;
+      if SrvT.Srv <> nil then
+      begin
+        SrvT.Srv.Stop;
+        SrvT.WaitFor;
+        SrvT.Srv.Free;
+      end;
+      SrvT.Free;
+    end;
+  end;
+end;
+
 procedure RunServerTlsSection;
-{$ifdef LINUX}
 var
   TlsDir, TlsUrl: string;
   TlsCfg: TWSTransportTls;
+  CliTls: TWSClientTls;
   TlsSrvT: TServerThread;
-  TlsCli: TWSClient;
+  TlsCli, TlsCli2: TWSClient;
+  CertBefore, CertAfter: TBytes;
   TlsPort: Word;
+  TlsOk: Boolean;
+  {$ifdef LINUX}
   TlsProbe: TTransportSecurityConnection;
   TlsProbeFd: Tsocket;
   TlsLeft, Garbage: TBytes;
   TlsSizes: array of Integer;
   TlsCode: Word;
   TlsElapsed: Integer;
-  TlsOk: Boolean;
   // SSL_CERT_FILE is process-global and OpenSSL caches its trust store at
   // first client use; capture whatever it held so teardown can restore it
   // (or unset) before the CA file is deleted, rather than leaving it
@@ -4315,62 +5414,23 @@ var
   TlsPriorCertVal: AnsiString;
   {$endif}
 begin
-  // --- server TLS terminated by the transport (duetto#22) -----------------
-  // Linux only, and the reason is the CLIENT half of the battery on the
-  // other two platforms — both fd-owning transports now terminate wss://
-  // themselves. lwpt's blocking client rides SecureTransport on macOS and
-  // SChannel on Windows; neither reads SSL_CERT_FILE, so a throwaway CA
-  // can only be trusted by writing it into the machine's own trust store
-  // (keychain surgery / `certutil -addstore Root`), which a test binary
-  // has no business doing to the machine it runs on. Since lwpt 0.6.0
-  // the server half is no blocker anywhere: Windows accept rides
-  // SChannel natively, x64 and win32 alike, with no OpenSSL DLLs.
-  //
-  // Say the consequence plainly: WINDOWS HAS NO RUNTIME TLS COVERAGE
-  // IN THIS BATTERY. The win64 CI leg proves the IOCP TLS code
-  // COMPILES, the WS.Transport.TlsServer suite covers what is
-  // platform-neutral — policy resolution and the carry buffer — and
-  // lwpt's own Windows suite drives the SChannel accept over an
-  // in-memory loopback, but duetto exercises no Windows server TLS
-  // against a real socket. Closing that gap is achievable follow-up
-  // work: only the client-trust half remains, and pushing the
-  // throwaway CA into the runner's store with `certutil -addstore
-  // Root` is safe on a disposable runner, which is exactly what a
-  // developer machine is not.
-  //
-  // A third server carries the section — the flow-control watermarks are
-  // deliberately squeezed to lwpt's floor here, which is not what a
-  // plaintext-adjacent listener wants.
-  {$ifdef LINUX}
   StressPhase := 'tls section';
-  TlsDir := IncludeTrailingPathDelimiter(GetTempDir) + 'duetto-interop-tls-' +
-    IntToStr(FpGetPid) + PathDelim;
-  // Gate on BOTH halves the section needs: the openssl CLI builds the
-  // throwaway identity, and lwpt's libssl backend (a different artifact —
-  // a box can have the CLI but not a loadable libssl) terminates the
-  // server side. A missing either is a skip, not an abort — unless
-  // WSINTEROP_REQUIRE_TLS says a runner that is meant to cover TLS must
-  // not let the section quietly vanish.
-  if not (TlsOpenSslPresent and TransportSecurityServerBackendAvailable) then
+  if (TlsOpenSsl = '') or not TransportSecurityServerBackendAvailable then
   begin
     if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but skipped — ' +
-        'openssl CLI or the libssl server backend is unavailable')
+      Check(False, 'tls: required but openssl CLI or server backend unavailable')
     else
-      WriteLn('skip - tls: openssl CLI or libssl server backend ' +
-        'unavailable; wss section skipped');
-  end
-  else if not TlsGenerateIdentity(TlsDir) then
+      WriteLn('skip - tls: openssl CLI or server backend unavailable');
+    Exit;
+  end;
+  if not TlsGenerateIdentity(TlsDir) then
   begin
-    if TlsRequired then
-      Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but openssl ' +
-        'could not build a test identity (see ' + TlsDir + 'openssl.log)')
-    else
-      WriteLn('skip - tls: openssl could not build a test identity (see ',
-        TlsDir, 'openssl.log); wss section skipped');
-  end
-  else
-  begin
+    Check(False, 'tls: could not create the loopback identities');
+    Exit;
+  end;
+
+  try
+    {$ifdef LINUX}
     // Before the first client TLS use in this process: the client's
     // OpenSSL context loads its trust store once, at connect time.
     // Capture whatever SSL_CERT_FILE held so teardown can put it back
@@ -4386,6 +5446,7 @@ begin
       TlsCfg.Enabled := True;
       TlsCfg.Pkcs12Path := TlsDir + 'identity.p12';
       TlsCfg.Pkcs12Passphrase := TlsPassphrase;
+      RunTlsDrainCase(TlsCfg, TlsDir + 'ca.crt');
       TlsCfg.InputHighWater := TlsInputHighWater;
       TlsCfg.OutputCapacity := TlsOutputCapacity;
       TlsCfg.HandshakeDeadlineMs := TlsHandshakeDeadlineMs;
@@ -4399,6 +5460,7 @@ begin
       // rest of the battery dials the loopback address for the same
       // reason.
       TlsUrl := Format('wss://127.0.0.1:%d/', [TlsPort]);
+      TlsSrvT.Srv.Start;
       TlsSrvT.Start;
 
       // The wss client session: handshake + echo, pipelining, the big
@@ -4464,7 +5526,8 @@ begin
           'tls: bounded read on an idle wss stream reports wrrTimeout');
 
         TlsCli.Close(1000, 'done');
-        Check(TlsCli.CloseCode = 1000, 'tls: clean close echoes 1000 over wss');
+        Check(TlsCli.CloseReceived and (TlsCli.PeerCloseCode = 1000),
+          'tls: clean close echoes 1000 over wss');
       except
         on E: Exception do
           Check(False, 'tls: wss client session raised: ' + E.Message);
@@ -4475,12 +5538,15 @@ begin
       // stream that breaks mid-session ends the connection through
       // wrrClosed and Open, never through an lwpt exception.
       StressPhase := 'tls section: client TLS failure mid-stream';
-      RunClientTlsFailureCase(TlsPort, False,
+      RunClientTlsFailureCase(TlsPort, tcmGarbage,
         'tls: a broken TLS record mid-stream ends the client connection ' +
         '(wrrClosed, Open False), nothing escapes ReadMessage or Close');
-      RunClientTlsFailureCase(TlsPort, True,
+      RunClientTlsFailureCase(TlsPort, tcmReset,
         'tls: a reset under a wss send ends the client connection ' +
         '(wrrClosed, Open False), nothing escapes SendText or Close');
+      RunClientTlsFailureCase(TlsPort, tcmCorruptThenReset,
+        'tls: Linux wss:// survives alert write during TlsRead with SIGPIPE=SIG_DFL (#79)',
+        True);
 
       // close_notify before FIN, observed from a probe that keeps its
       // socket open past the WebSocket close: lwpt's blocking read
@@ -4693,6 +5759,178 @@ begin
       end;
       FreeAndNil(TlsCli);
       Check(TlsOk, 'tls: the listener still serves wss after both guards fired');
+
+      // Live certificate rotation (#82): bad reload raises EWSTlsServer
+      // and leaves the server serving; valid reload to a DIFFERENT identity
+      // keeps an open connection echoing and serves new handshakes with the
+      // new certificate DER bytes.
+      StressPhase := 'tls section: ReloadTls';
+      TlsOk := False;
+      try
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity.p12', 'wrong-passphrase');
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: ReloadTls with bad passphrase raises EWSTlsServer');
+
+      TlsOk := False;
+      try
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'missing-identity.p12', TlsPassphrase);
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: ReloadTls with missing file raises EWSTlsServer');
+
+      TlsOk := False;
+      try
+        SrvT.Srv.ReloadTls(TlsDir + 'identity.p12', TlsPassphrase);
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: ReloadTls on plaintext server raises EWSTlsServer');
+
+      TlsCli := nil;
+      TlsCli2 := nil;
+      CertBefore := nil;
+      CertAfter := nil;
+      try
+        TlsCli := TWSClient.Create;
+        TlsCli.Connect(TlsUrl);
+        CertBefore := Copy(TlsCli.PeerCertificate);
+        TlsCli.SendText('before-reload');
+        TlsOk := (Length(CertBefore) > 100) and
+          TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'before-reload');
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity2.p12', TlsPassphrase);
+        TlsCli.SendText('after-reload');
+        TlsOk := TlsOk and TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'after-reload');
+        // A fresh handshake after reload must present the rotated cert.
+        TlsCli2 := TWSClient.Create;
+        TlsCli2.Connect(TlsUrl);
+        CertAfter := Copy(TlsCli2.PeerCertificate);
+        TlsCli2.SendText('new-cert-ok');
+        TlsOk := TlsOk and (Length(CertAfter) > 100) and
+          (not BytesEqual(CertBefore, CertAfter)) and
+          TlsCli2.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'new-cert-ok');
+        TlsCli2.Close(1000, '');
+        TlsCli.Close(1000, '');
+      except
+        on E: Exception do
+        begin
+          TlsOk := False;
+          WriteLn('       reload probe: ', E.Message);
+        end;
+      end;
+      FreeAndNil(TlsCli2);
+      FreeAndNil(TlsCli);
+      Check(TlsOk, 'tls: ReloadTls rotates to a different cert while keeping open wss echoing (#82)');
+
+      // Custom client TLS options (#40): unset SSL_CERT_FILE so default
+      // trust cannot accept the throwaway CA, verify an unrelated CA is
+      // rejected under wtmAnchorsOnly, then verify CaFile=ca.crt succeeds
+      // and PeerCertificate returns non-empty DER bytes.
+      StressPhase := 'tls section: client TlsOptions CaFile';
+      TlsOk := False;
+      TlsCli := nil;
+      C_unsetenv('SSL_CERT_FILE');
+      try
+        // Unrelated CA must fail verification.
+        CliTls := WSClientDefaultTls;
+        CliTls.CaFile := TlsDir + 'other-ca.crt';
+        CliTls.TrustMode := wtmAnchorsOnly;
+        TlsCli := TWSClient.Create;
+        try
+          TlsCli.TlsOptions := CliTls;
+          try
+            TlsCli.Connect(TlsUrl);
+            TlsOk := False;
+          except
+            on EWSClient do TlsOk := True;
+          end;
+        finally
+          FreeAndNil(TlsCli);
+        end;
+
+        // Matching CA must succeed even with SSL_CERT_FILE unset.
+        if TlsOk then
+        begin
+          TlsOk := False;
+          try
+            CliTls := WSClientDefaultTls;
+            CliTls.CaFile := TlsDir + 'ca.crt';
+            CliTls.TrustMode := wtmAnchorsOnly;
+            TlsCli := TWSClient.Create;
+            TlsCli.TlsOptions := CliTls;
+            CheckTlsAfterDeadline(TlsCli, TlsUrl);
+            TlsCli.SendText('ca-file-ok');
+            TlsOk := (Length(TlsCli.PeerCertificate) > 100) and
+              TlsCli.ReadMessage(IsText, Data) and
+              (AsRaw(Data) = 'ca-file-ok');
+            TlsCli.Close(1000, '');
+          except
+            on E: Exception do
+            begin
+              TlsOk := False;
+              WriteLn('       client CaFile probe: ', E.Message);
+            end;
+          end;
+          FreeAndNil(TlsCli);
+        end;
+        CliTls := WSClientDefaultTls;
+        CliTls.CaFile := TlsDir + 'ca.crt';
+        CliTls.TrustMode := wtmAnchorsOnly;
+        CheckTlsUpgradeStall(CliTls, TlsCfg);
+        CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
+      finally
+        C_setenv('SSL_CERT_FILE', PAnsiChar(AnsiString(TlsDir + 'ca.crt')), 1);
+      end;
+      Check(TlsOk, 'tls: TWSClient TlsOptions.CaFile (wtmAnchorsOnly) + PeerCertificate');
+
+      // SIGPIPE guard regression (#79, write path): restore SIG_DFL temporarily and
+      // write into a peer whose server was torn down; process must survive
+      // and Open must go False from the failed send before Close is called.
+      StressPhase := 'tls section: SIGPIPE guard (#79)';
+      TlsOk := False;
+      TlsCli := nil;
+      fpSignal(SIGPIPE, SignalHandler(SIG_DFL));
+      try
+        try
+          CliTls := WSClientDefaultTls;
+          CliTls.CaFile := TlsDir + 'ca.crt';
+          CliTls.TrustMode := wtmAnchorsOnly;
+          TlsCli := TWSClient.Create;
+          TlsCli.TlsOptions := CliTls;
+          TlsCli.Connect(TlsUrl);
+          // Tear down the server side while TlsCli is still open so the
+          // peer resets/closes the TCP connection underneath SSL_write.
+          TlsSrvT.Terminate;
+          TlsSrvT.Srv.Stop;
+          TlsSrvT.WaitFor;
+          TlsSrvT.Srv.Free;
+          TlsSrvT.Srv := nil;
+          Sleep(50);
+          SetLength(Garbage, 64 * 1024);
+          FillChar(Garbage[0], Length(Garbage), $42);
+          for I := 1 to 16 do
+            if TlsCli.Open then
+              TlsCli.SendBinary(@Garbage[0], Length(Garbage));
+          TlsOk := not TlsCli.Open;
+          TlsCli.Close(1000, '');
+          TlsOk := TlsOk and (not TlsCli.Open);
+        except
+          on E: Exception do
+          begin
+            TlsOk := False;
+            WriteLn('       sigpipe probe: ', E.Message);
+          end;
+        end;
+      finally
+        FreeAndNil(TlsCli);
+        fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+      end;
+      Check(TlsOk, 'tls: Linux wss:// survives write into dead peer with SIGPIPE=SIG_DFL (#79)');
     finally
       StressPhase := 'tls section: teardown';
       if TlsSrvT <> nil then
@@ -4713,28 +5951,137 @@ begin
         C_setenv('SSL_CERT_FILE', PAnsiChar(TlsPriorCertVal), 1)
       else
         C_unsetenv('SSL_CERT_FILE');
+    end;
+    {$else}
+    // Network.framework and SChannel use the same two scoped trust
+    // configurations and the same live rotation check.
+    TlsSrvT := nil;
+    try
+      TlsCfg := WSTransportNoTls;
+      TlsCfg.Enabled := True;
+      TlsCfg.Pkcs12Path := TlsDir + 'identity.p12';
+      TlsCfg.Pkcs12Passphrase := TlsPassphrase;
+      RunTlsDrainCase(TlsCfg, TlsDir + 'ca.crt');
+      TlsSrvT := TServerThread.Create(True);
+      TlsSrvT.Srv := TWSServer.Create(0, TlsCfg, True);
+      TlsSrvT.Srv.OnMessage := Echo.OnMsg;
+      TlsPort := TlsSrvT.Srv.Port;
+      TlsUrl := Format('wss://127.0.0.1:%d/', [TlsPort]);
+      TlsSrvT.Srv.Start;
+      TlsSrvT.Start;
+
+      // Unrelated CA must fail verification under wtmAnchorsOnly.
+      TlsOk := False;
+      CliTls := WSClientDefaultTls;
+      CliTls.CaFile := TlsDir + 'other-ca.crt';
+      CliTls.TrustMode := wtmAnchorsOnly;
+      TlsCli := TWSClient.Create;
       try
-        ExecuteProcess('/bin/sh', ['-c', 'rm -rf "' + TlsDir + '"']);
+        TlsCli.TlsOptions := CliTls;
+        try
+          TlsCli.Connect(TlsUrl);
+          TlsOk := False;
+        except
+          on EWSClient do TlsOk := True;
+        end;
+      finally
+        FreeAndNil(TlsCli);
+      end;
+      Check(TlsOk, 'tls: native wss rejects unrelated CA under wtmAnchorsOnly');
+
+      // Matching CA succeeds and returns PeerCertificate.
+      CliTls := WSClientDefaultTls;
+      CliTls.CaFile := TlsDir + 'ca.crt';
+      CliTls.TrustMode := wtmAnchorsOnly;
+
+      // ReloadTls rejection paths (#82).
+      TlsOk := False;
+      try
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity.p12', 'wrong-passphrase');
       except
-        // A leftover temp directory is not a battery failure.
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: native ReloadTls with bad passphrase raises EWSTlsServer');
+
+      TlsOk := False;
+      try
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'missing-identity.p12', TlsPassphrase);
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: native ReloadTls with missing file raises EWSTlsServer');
+
+      TlsOk := False;
+      try
+        SrvT.Srv.ReloadTls(TlsDir + 'identity.p12', TlsPassphrase);
+      except
+        on EWSTlsServer do TlsOk := True;
+      end;
+      Check(TlsOk, 'tls: native ReloadTls on plaintext server raises EWSTlsServer');
+
+      // Valid reload to identity2.p12 keeps open session echoing and serves
+      // the new certificate DER on fresh handshakes.
+      TlsOk := False;
+      TlsCli := nil;
+      TlsCli2 := nil;
+      CertBefore := nil;
+      CertAfter := nil;
+      try
+        TlsCli := TWSClient.Create;
+        TlsCli.TlsOptions := CliTls;
+        CheckTlsAfterDeadline(TlsCli, TlsUrl);
+        CertBefore := Copy(TlsCli.PeerCertificate);
+        TlsCli.SendText('before-reload');
+        TlsOk := (Length(CertBefore) > 100) and
+          TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'before-reload');
+        TlsSrvT.Srv.ReloadTls(TlsDir + 'identity2.p12', TlsPassphrase);
+        TlsCli.SendText('after-reload');
+        TlsOk := TlsOk and TlsCli.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'after-reload');
+        TlsCli2 := TWSClient.Create;
+        TlsCli2.TlsOptions := CliTls;
+        TlsCli2.Connect(TlsUrl);
+        CertAfter := Copy(TlsCli2.PeerCertificate);
+        TlsCli2.SendText('new-cert');
+        TlsOk := TlsOk and (Length(CertAfter) > 100) and
+          (not BytesEqual(CertBefore, CertAfter)) and
+          TlsCli2.ReadMessage(IsText, Data) and
+          (AsRaw(Data) = 'new-cert');
+        TlsCli2.Close(1000, '');
+        TlsCli.Close(1000, '');
+      except
+        on E: Exception do
+        begin
+          TlsOk := False;
+          WriteLn('       native tls/reload probe: ', E.Message);
+        end;
+      end;
+      FreeAndNil(TlsCli2);
+      FreeAndNil(TlsCli);
+      Check(TlsOk, 'tls: native wss + ReloadTls rotates to a different cert while keeping open session (#82)');
+      CheckTlsUpgradeStall(CliTls, TlsCfg);
+      CheckTlsUpgradeWriteStall(CliTls, TlsCfg);
+    finally
+      if TlsSrvT <> nil then
+      begin
+        TlsSrvT.Terminate;
+        if TlsSrvT.Srv <> nil then
+        begin
+          TlsSrvT.Srv.Stop;
+          TlsSrvT.WaitFor;
+          TlsSrvT.Srv.Free;
+        end;
+        TlsSrvT.Free;
       end;
     end;
+    {$endif}
+    StressPhase := 'tls section: handshake stall';
+    RunTlsHandshakeStall(rpmSilentTls, 'tls: a silent peer times out during Connect');
+    RunTlsHandshakeStall(rpmPartialTls, 'tls: an incomplete record times out during Connect');
+  finally
+    RemoveTlsIdentity(TlsDir);
   end;
-  {$else}
-  // Every transport terminates wss:// now; what is missing here is a way
-  // for the battery's own CLIENT to trust a throwaway CA without editing
-  // the machine's trust store (SecureTransport on macOS, SChannel on
-  // Windows), plus loadable OpenSSL 3 libraries for the server half on
-  // Windows.
-  if TlsRequired then
-    Check(False, 'tls: required (WSINTEROP_REQUIRE_TLS) but the wss ' +
-      'section is compiled out on this platform (Linux-only)')
-  else
-    WriteLn('skip - tls: the wss section is Linux-only (the macOS/Windows ',
-      'clients ride SecureTransport/SChannel and would need the test CA ',
-      'written into the machine trust store; the server half is native ',
-      'on every platform since lwpt 0.6.0)');
-  {$endif}
 end;
 
 procedure RunStressSection;
@@ -5071,12 +6418,17 @@ begin
   if Fd <> -1 then CloseSocket(Fd);
   StopServerThread(SrvT);
 
-  // Run without an explicit Start serves.
+  // Run without an explicit Start serves. Retry briefly while the thread
+  // enters Run() so Network.framework does not cancel a racey first connect.
   SrvT := TServerThread.Create(True);
   SrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
   SrvT.Srv.OnUpgradeRequest := Host.AcceptAll;
   SrvT.Start;
-  Fd := RawUpgraded(SrvT.Srv.Port);
+  T0 := GetTickCount64;
+  repeat
+    Fd := RawUpgraded(SrvT.Srv.Port);
+    if Fd = -1 then Sleep(10);
+  until (Fd <> -1) or (GetTickCount64 - T0 >= 2000);
   Check(Fd <> -1, 'start: Run without Start serves');
   if Fd <> -1 then CloseSocket(Fd);
   StopServerThread(SrvT);
@@ -5087,6 +6439,20 @@ begin
   Srv.Free;
   Check(GetTickCount64 - T0 < 3000,
     'start: destroying a never-started server returns promptly');
+
+  // Stop is sticky across all three transports (#47): Stop before Run
+  // makes Run(-1) return immediately, and a second Run(-1) stays stopped.
+  T0 := GetTickCount64;
+  Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  try
+    Srv.Stop;
+    Srv.Run(-1);
+    Srv.Run(-1);
+  finally
+    Srv.Free;
+  end;
+  Check(GetTickCount64 - T0 < 3000,
+    'start: Stop before Run is sticky across repeated Run(-1) calls');
 
   {$ifdef DARWIN}
   // Network.framework refuses (cancels) a connection before Start; the
@@ -5124,7 +6490,1257 @@ begin
   RunStartContractCase;
 end;
 
+{$I WS.Interop.Drain.inc}
+
+type
+  TPushHost = class
+  public
+    LastId: NativeUInt;
+    WakeCalls, TaggedCalls: LongInt;
+    Closed: LongInt;
+    LastPending: NativeInt;
+    procedure HandleOpen(AConn: TWSConnection);
+    procedure HandleClose(AConn: TWSConnection);
+    procedure SendTagged(AConn: TWSConnection);
+    procedure SendWake(AConn: TWSConnection);
+    procedure SendAllTag(AConn: TWSConnection);
+  end;
+
+procedure TPushHost.HandleOpen(AConn: TWSConnection);
 begin
+  LastId := AConn.Id;
+end;
+
+procedure TPushHost.HandleClose(AConn: TWSConnection);
+begin
+  InterLockedIncrement(Closed);
+end;
+
+procedure TPushHost.SendTagged(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  InterLockedIncrement(TaggedCalls);
+  LastPending := AConn.PendingOutput;
+  Msg := 'id-post';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure TPushHost.SendWake(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  InterLockedIncrement(WakeCalls);
+  Msg := 'wake-ok';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure TPushHost.SendAllTag(AConn: TWSConnection);
+var
+  Msg: RawByteString;
+begin
+  Msg := 'all-ok';
+  AConn.SendText(@Msg[1], Length(Msg));
+end;
+
+procedure RunServerPushSection(var AStressPhase: ShortString);
+var
+  Host: TPushHost;
+  PushSrvT: TServerThread;
+  PushPort: Word;
+  C1, C2: TWSClient;
+  Id1, Id2: NativeUInt;
+  BeforeTag, BeforeWake: LongInt;
+  IsText: Boolean;
+  Data: TBytes;
+  S1, S2: RawByteString;
+  I: Integer;
+  Deadline: QWord;
+begin
+  AStressPhase := 'server-push section';
+  Host := TPushHost.Create;
+  PushSrvT := TServerThread.Create(True);
+  PushSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  PushSrvT.Srv.OnOpen := Host.HandleOpen;
+  PushSrvT.Srv.OnClientClose := Host.HandleClose;
+  PushPort := PushSrvT.Srv.Port;
+  PushSrvT.Srv.Start;
+  PushSrvT.Start;
+
+  C1 := TWSClient.Create;
+  C2 := TWSClient.Create;
+  try
+    C1.Connect(Format('ws://127.0.0.1:%d/', [PushPort]));
+    Deadline := GetTickCount64 + 3000;
+    while (Host.LastId = 0) and (GetTickCount64 < Deadline) do Sleep(5);
+    Id1 := Host.LastId;
+
+    Host.LastId := 0;
+    C2.Connect(Format('ws://127.0.0.1:%d/', [PushPort]));
+    Deadline := GetTickCount64 + 3000;
+    while (Host.LastId = 0) and (GetTickCount64 < Deadline) do Sleep(5);
+    Id2 := Host.LastId;
+
+    Host.LastPending := -1;
+    PushSrvT.Srv.Post(Id1, Host.SendTagged);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'id-post') and (Host.LastPending = 0),
+      'server-push: Server.Post(Id) delivers and PendingOutput reads 0 when idle');
+
+    for I := 1 to 50 do
+      PushSrvT.Srv.Wake(Id1, Host.SendWake);
+    S1 := '';
+    if C1.ReadMessage(IsText, Data, 2000) = wrrMessage then S1 := AsRaw(Data);
+    Check((S1 = 'wake-ok') and (Host.WakeCalls >= 1) and
+      (Host.WakeCalls < 50),
+      Format('server-push: Server.Wake coalesced 50 burst calls into %d',
+        [Host.WakeCalls]));
+    while C1.ReadMessage(IsText, Data, 50) = wrrMessage do ;
+    PushSrvT.Srv.Wake(Id1, Host.SendWake);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'wake-ok'),
+      'server-push: Server.Wake re-arms after previous wake drained');
+
+    PushSrvT.Srv.PostAll(Host.SendAllTag);
+    S1 := '';
+    S2 := '';
+    if C1.ReadMessage(IsText, Data, 2000) = wrrMessage then S1 := AsRaw(Data);
+    if C2.ReadMessage(IsText, Data, 2000) = wrrMessage then S2 := AsRaw(Data);
+    Check((S1 = 'all-ok') and (S2 = 'all-ok'),
+      'server-push: Server.PostAll delivers to every open connection');
+
+    C2.Close(1000, 'done');
+    Deadline := WSMonotonicMs + 2000;
+    while (InterLockedExchangeAdd(Host.Closed, 0) = 0) and
+      (WSMonotonicMs < Deadline) do Sleep(1);
+    Check(Host.Closed = 1, 'server-push: second connection has retired');
+    BeforeTag := InterLockedExchangeAdd(Host.TaggedCalls, 0);
+    BeforeWake := InterLockedExchangeAdd(Host.WakeCalls, 0);
+    PushSrvT.Srv.Post(Id2, Host.SendTagged);
+    PushSrvT.Srv.Wake(Id2, Host.SendWake);
+    PushSrvT.Srv.Post(999999, Host.SendTagged);
+    PushSrvT.Srv.Wake(999999, Host.SendWake);
+    PushSrvT.Srv.Post(Id1, Host.SendAllTag);
+    Check((C1.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      (AsRaw(Data) = 'all-ok') and
+      (InterLockedExchangeAdd(Host.TaggedCalls, 0) = BeforeTag) and
+      (InterLockedExchangeAdd(Host.WakeCalls, 0) = BeforeWake),
+      'server-push: closed and unknown IDs run no callbacks before a live sentinel');
+    C1.Close(1000, 'done');
+  finally
+    C2.Free;
+    C1.Free;
+    PushSrvT.Terminate;
+    PushSrvT.Srv.Stop;
+    PushSrvT.WaitFor;
+    PushSrvT.Srv.Free;
+    PushSrvT.Free;
+    Host.Free;
+  end;
+end;
+
+{$I WS.Interop.Transport.inc}
+
+type
+  TApiHost = class
+  public
+    Opened: TEvent;
+    SeenUpgradePeer: string;
+    SeenUpgradePort: Word;
+    SeenOpenPeer: string;
+    SeenOpenPort: Word;
+    SeenPath: string;
+    SeenSubproto: string;
+    FragCalls: LongInt;
+    FragBody: RawByteString;
+    ForceInvalidProto: Boolean;
+    MidFragRejected: Boolean;
+    OversizePingRejected: Boolean;
+    BadCloseRejected: Boolean;
+    RepeatBadCloseRejected: Boolean;
+    BadCloseDone: LongInt;
+    HeaderMode: Integer; // 0=normal, 1=multi Set-Cookie, 2=reserved, 3=dup
+    function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+    procedure HandleOpen(AConn: TWSConnection);
+    procedure HandleFragment(AConn: TWSConnection;
+      AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+  end;
+
+function TApiHost.HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+begin
+  SeenUpgradePeer := AContext.PeerAddress;
+  SeenUpgradePort := AContext.PeerPort;
+  if ForceInvalidProto then
+    AContext.SelectedProtocol := 'not-offered'
+  else if HeaderMode = 1 then
+  begin
+    AContext.AddHeader('Set-Cookie', 'a=1; Path=/');
+    AContext.AddHeader('Set-Cookie', 'b=2; Path=/');
+  end
+  else if HeaderMode = 2 then
+    AContext.ResponseHeaders := 'Content-Length: 0'#13#10
+  else if HeaderMode = 3 then
+    AContext.ResponseHeaders := 'X-Dup: 1'#13#10'x-dup: 2'#13#10
+  else
+    AContext.AddHeader('X-Duetto-Test', 'ok');
+  Result := True;
+end;
+
+procedure TApiHost.HandleOpen(AConn: TWSConnection);
+var
+  BigPayload: RawByteString;
+begin
+  SeenOpenPeer := AConn.PeerAddress;
+  SeenOpenPort := AConn.PeerPort;
+  SeenPath := AConn.Path;
+  SeenSubproto := AConn.Subprotocol;
+  Opened.SetEvent;
+  // Server-initiated Ping (#41) and fragmented reply (#42); verify misuse
+  // fails loudly with EWSProtocol instead of silently dropping. Use a
+  // >= 1024-byte payload mid-fragment so the gather-send path is exercised.
+  AConn.Ping('srv-ping');
+  try
+    AConn.Ping(StringOfChar('x', 126));
+  except
+    on EWSProtocol do OversizePingRejected := True;
+  end;
+  if AConn.BeginMessage(True) then
+  begin
+    AConn.SendFragment(PByte(@RawByteString('frag-')[1]), 5, False);
+    BigPayload := StringOfChar('b', 1024);
+    try
+      AConn.SendText(PByte(@BigPayload[1]), Length(BigPayload));
+    except
+      on EWSProtocol do MidFragRejected := True;
+    end;
+    AConn.EndMessage(PByte(@RawByteString('ok')[1]), 2);
+  end;
+end;
+
+procedure TApiHost.HandleFragment(AConn: TWSConnection;
+  AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt);
+var
+  S: RawByteString;
+begin
+  InterLockedIncrement(FragCalls);
+  if AFirst then
+    FragBody := '';
+  if Len > 0 then
+  begin
+    SetLength(S, Len);
+    Move(P^, S[1], Len);
+    FragBody := FragBody + S;
+  end;
+  if AFinal then
+  begin
+    if FragBody = 'cork-probe' then
+    begin
+      // Observable corking check: with MaxPendingOutput = 0, cork-a must
+      // stay buffered until this callback finishes the 250 ms sleep.
+      AConn.SendText(@RawByteString('cork-a')[1], 6);
+      Sleep(250);
+      AConn.SendText(@RawByteString('cork-b')[1], 6);
+    end
+    else if FragBody = 'bad-close-probe' then
+    begin
+      try
+        try
+          AConn.Close(1000, #$C3#$28);
+        except
+          on EWSProtocol do BadCloseRejected := True;
+        end;
+        if AConn.SendText(@RawByteString('still-open')[1], 10) then
+        begin
+          AConn.Close(1000, 'closing-ok');
+          try
+            AConn.Close(1000, #$C3#$28);
+          except
+            on EWSProtocol do RepeatBadCloseRejected := True;
+          end;
+        end;
+      finally
+        InterLockedExchange(BadCloseDone, 1);
+      end;
+    end
+    else
+      AConn.SendText(@FragBody[1], Length(FragBody));
+  end;
+end;
+
+{$ifdef LINUX}
+function CreateServerAndFindEpollFd(out ASrv: TWSServer): Integer;
+var
+  Before: array of Integer;
+  SR: TSearchRec;
+  Fd, I: Integer;
+  Target: RawByteString;
+  Seen: Boolean;
+begin
+  Result := -1;
+  ASrv := nil;
+  Before := nil;
+  if FindFirst('/proc/self/fd/*', faAnyFile, SR) = 0 then
+  try
+    repeat
+      if TryStrToInt(SR.Name, Fd) then
+      begin
+        Target := fpReadLink('/proc/self/fd/' + SR.Name);
+        if Pos('eventpoll', Target) > 0 then
+        begin
+          SetLength(Before, Length(Before) + 1);
+          Before[High(Before)] := Fd;
+        end;
+      end;
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
+  ASrv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  if FindFirst('/proc/self/fd/*', faAnyFile, SR) = 0 then
+  try
+    repeat
+      if TryStrToInt(SR.Name, Fd) then
+      begin
+        Target := fpReadLink('/proc/self/fd/' + SR.Name);
+        if Pos('eventpoll', Target) > 0 then
+        begin
+          Seen := False;
+          for I := 0 to High(Before) do
+            if Before[I] = Fd then
+            begin
+              Seen := True;
+              Break;
+            end;
+          if not Seen then
+          begin
+            Result := Fd;
+            Break;
+          end;
+        end;
+      end;
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
+end;
+{$endif}
+
+procedure RunServerApiSection(var AStressPhase: ShortString);
+const
+  BadCloseWaitMs = 2000;
+  BadClosePollMs = 5;
+var
+  ApiSrvT: TServerThread;
+  Host: TApiHost;
+  ApiPort: Word;
+  Fd: Tsocket;
+  Head, Wire, Resp: RawByteString;
+  Eof, ReloadRejected, GotFrag: Boolean;
+  Cli_: TWSClient;
+  IsText: Boolean;
+  Data, Data2: TBytes;
+  CorkT0, CorkFirstMs, Deadline: QWord;
+  {$ifdef LINUX}
+  FaultSrv: TWSServer;
+  EpFd: Integer;
+  FirstErr, SecondErr: Boolean;
+  {$endif}
+begin
+  AStressPhase := 'server-api section';
+  Host := TApiHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
+  ApiSrvT := TServerThread.Create(True);
+  ApiSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  ApiSrvT.Srv.SetProtocols(['chat', 'graphql-ws']);
+  ApiSrvT.Srv.OnUpgradeRequest := Host.HandleUpgrade;
+  ApiSrvT.Srv.OnOpen := Host.HandleOpen;
+  ApiSrvT.Srv.OnFragment := Host.HandleFragment;
+  ApiPort := ApiSrvT.Srv.Port;
+  ApiSrvT.Srv.Start;
+  ApiSrvT.Start;
+
+  try
+    // Raw upgrade with Sec-WebSocket-Protocol to verify 101 headers + custom header.
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd,
+      'Sec-WebSocket-Protocol: other, graphql-ws'#13#10, Eof);
+    // Completion of the 101 can race OnOpen. Keep the peer alive until
+    // the callback publishes its snapshot before inspecting its fields.
+    Check(Host.Opened.WaitFor(3000) = wrSignaled,
+      'server-api: OnOpen completed the peer snapshot');
+    CloseSocket(Fd);
+    Check(Is101(Head) and
+      (HeaderValue(Head, 'Sec-WebSocket-Protocol') = 'graphql-ws') and
+      (HeaderValue(Head, 'X-Duetto-Test') = 'ok'),
+      'server-api: subprotocol negotiation and custom 101 response header');
+    Check((Host.SeenUpgradePeer = '127.0.0.1') and (Host.SeenUpgradePort > 0) and
+      (Host.SeenOpenPeer = '127.0.0.1') and (Host.SeenOpenPort > 0) and
+      (Host.SeenPath = '/') and (Host.SeenSubproto = 'graphql-ws'),
+      'server-api: PeerAddress/PeerPort, Path and Subprotocol populated');
+
+    // Invalid SelectedProtocol (not offered by client) must be refused 403.
+    Host.ForceInvalidProto := True;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, 'Sec-WebSocket-Protocol: chat'#13#10, Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: unoffered SelectedProtocol refused 403');
+    Host.ForceInvalidProto := False;
+
+    // Multiple Set-Cookie response headers are allowed (RFC 9110 §5.3 / RFC 6265 §3).
+    Host.HeaderMode := 1;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Is101(Head) and
+      (Pos('Set-Cookie: a=1; Path=/', Head) > 0) and
+      (Pos('Set-Cookie: b=2; Path=/', Head) > 0),
+      'server-api: multiple Set-Cookie response headers allowed');
+
+    // Reserved or duplicate non-Set-Cookie ResponseHeaders are refused 403.
+    Host.HeaderMode := 2;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: reserved ResponseHeaders refused 403');
+
+    Host.HeaderMode := 3;
+    Fd := RawConnect(ApiPort);
+    Head := RawUpgrade(Fd, '', Eof);
+    CloseSocket(Fd);
+    Check(Pos('HTTP/1.1 403 ', Head) = 1,
+      'server-api: duplicate non-Set-Cookie ResponseHeaders refused 403');
+    Host.HeaderMode := 0;
+
+    // Client receives server Ping (auto-ponged) + server fragmented 'frag-ok',
+    // then sends a message handled by OnFragment and gets it echoed back.
+    // MaxPendingOutput = 0 (unbounded) must keep write corking active across
+    // all transports (observable: 'cork-a' arrives only after the 250 ms sleep).
+    ApiSrvT.Srv.MaxPendingOutput := 0;
+    Host.FragCalls := 0;
+    Host.FragBody := '';
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.Connect(Format('ws://127.0.0.1:%d/stream', [ApiPort]));
+      GotFrag := (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'frag-ok');
+      Check(GotFrag and (Host.SeenPath = '/stream'),
+        'server-api: server Ping + fragmented BeginMessage/SendFragment/EndMessage');
+      Check(Host.MidFragRejected and Host.OversizePingRejected,
+        'server-api: mid-fragment SendText and >125 B Ping raise EWSProtocol');
+      Cli_.SendText('via-fragment-cb');
+      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        (AsRaw(Data) = 'via-fragment-cb') and (Host.FragCalls >= 1),
+        'server-api: OnFragment streams inbound messages');
+      CorkT0 := WSMonotonicMs;
+      Cli_.SendText('cork-probe');
+      CorkFirstMs := 0;
+      if (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+         (AsRaw(Data) = 'cork-a') then
+        CorkFirstMs := WSMonotonicMs - CorkT0;
+      Check((CorkFirstMs >= 180) and
+        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrMessage) and
+        (AsRaw(Data2) = 'cork-b'),
+        Format('server-api: write corking buffers replies when MaxPendingOutput = 0 (first reply %d ms)',
+          [CorkFirstMs]));
+      Host.BadCloseDone := 0;
+      Cli_.SendText('bad-close-probe');
+      GotFrag := (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'still-open') and
+        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrClosed);
+      // AConn.Close flushes immediately before the repeat invalid-UTF-8 Close
+      // check runs on the server thread; wait for HandleFragment to finish.
+      Deadline := WSMonotonicMs + BadCloseWaitMs;
+      while (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) = 0) and
+            (WSMonotonicMs < Deadline) do
+        Sleep(BadClosePollMs);
+      Check(GotFrag and
+        (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) <> 0) and
+        Host.BadCloseRejected and Host.RepeatBadCloseRejected and
+        (Cli_.CloseCode = 1000) and (Cli_.CloseReason = 'closing-ok'),
+        'server-api: invalid UTF-8 Close raises EWSProtocol on open and closing connections without tearing down');
+    finally
+      Cli_.Free;
+    end;
+
+    {$ifdef LINUX}
+    // Fault-injected epoll_wait EBADF: Run raises EWSTransport and remains
+    // sticky across repeated calls, and Stopped flips True (ADR-0007).
+    EpFd := -1;
+    FaultSrv := nil;
+    FirstErr := False;
+    SecondErr := False;
+    try
+      EpFd := CreateServerAndFindEpollFd(FaultSrv);
+      if (FaultSrv <> nil) and (EpFd >= 0) then
+      begin
+        FaultSrv.Start;
+        fpClose(EpFd);
+        try
+          FaultSrv.Run(100);
+        except
+          on EWSTransport do FirstErr := True;
+        end;
+        try
+          FaultSrv.Run(100);
+        except
+          on EWSTransport do SecondErr := True;
+        end;
+        Check(FirstErr and SecondErr and FaultSrv.Stopped,
+          'server-api: fatal epoll_wait raises sticky EWSTransport and sets Stopped');
+      end
+      else
+        Check(False, 'server-api: locate epoll fd for EWSTransport fault test');
+    finally
+      FaultSrv.Free;
+    end;
+    {$endif}
+
+    // ReloadTls on a plaintext server must raise.
+    ReloadRejected := False;
+    try
+      ApiSrvT.Srv.ReloadTls('missing.p12', '');
+    except
+      on Exception do ReloadRejected := True;
+    end;
+    Check(ReloadRejected, 'server-api: ReloadTls on plaintext server raises');
+    Check(not ApiSrvT.Srv.Stopped, 'server-api: Stopped is False while running');
+  finally
+    ApiSrvT.Terminate;
+    ApiSrvT.Srv.Stop;
+    ApiSrvT.WaitFor;
+    Check(ApiSrvT.Srv.Stopped, 'server-api: Stopped is True after Stop');
+    ApiSrvT.Srv.Free;
+    ApiSrvT.Free;
+    Host.Opened.Free;
+    Host.Free;
+  end;
+  Wire := '';
+  Resp := '';
+  if Wire <> Resp then ;
+end;
+
+type
+  TClientApiHost = class
+  public
+    SeenOrigin: string;
+    SeenAuth: string;
+    function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+    procedure HandleMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
+      Len: NativeInt);
+  end;
+
+  TClientBadCloseHandler = class
+  public
+    RejectedInHandler: Boolean;
+    StillOpenAfterReject: Boolean;
+    EchoedAfterReject: Boolean;
+    procedure HandleMsg(AClient: TWSClient; AText: Boolean; P: PByte;
+      Len: NativeInt);
+  end;
+
+procedure TClientBadCloseHandler.HandleMsg(AClient: TWSClient; AText: Boolean;
+  P: PByte; Len: NativeInt);
+var
+  Msg: RawByteString;
+begin
+  SetLength(Msg, Len);
+  if Len > 0 then Move(P^, Msg[1], Len);
+  if Msg = 'in-handler-bad-close' then
+  begin
+    try
+      AClient.Close(1000, #$C3#$28);
+    except
+      on EWSClient do RejectedInHandler := True;
+    end;
+    StillOpenAfterReject := AClient.Open;
+    if StillOpenAfterReject then
+      AClient.SendText('after-handler-bad-close');
+  end
+  else if Msg = 'after-handler-bad-close' then
+  begin
+    EchoedAfterReject := True;
+    AClient.Close(1000, 'handler-done');
+  end;
+end;
+
+function TClientApiHost.HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
+begin
+  SeenOrigin := AContext.Request.Origin;
+  SeenAuth := HeaderValue(AContext.RawRequest, 'Authorization');
+  Result := True;
+end;
+
+procedure TClientApiHost.HandleMsg(AConn: TWSConnection; AText: Boolean;
+  P: PByte; Len: NativeInt);
+begin
+  if AText then AConn.SendText(P, Len) else AConn.SendBinary(P, Len);
+end;
+
+procedure RunClientApiSection(var AStressPhase: ShortString);
+var
+  ApiSrvT: TServerThread;
+  Host: TClientApiHost;
+  ApiPort: Word;
+  Cli_: TWSClient;
+  CloseHandler: TClientBadCloseHandler;
+  IsText, Rejected: Boolean;
+  Data: TBytes;
+  BadTls: TWSClientTls;
+begin
+  AStressPhase := 'client-api section';
+  Host := TClientApiHost.Create;
+  ApiSrvT := TServerThread.Create(True);
+  ApiSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  ApiSrvT.Srv.SetProtocols(['chat', 'graphql-ws']);
+  ApiSrvT.Srv.OnUpgradeRequest := Host.HandleUpgrade;
+  ApiSrvT.Srv.OnMessage := Host.HandleMsg;
+  ApiPort := ApiSrvT.Srv.Port;
+  ApiSrvT.Srv.Start;
+  ApiSrvT.Start;
+
+  try
+    // Origin, custom headers, subprotocol negotiation, fragmented client send.
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.Origin := 'https://client.example';
+      Cli_.AddHeader('Authorization', 'Bearer tok123');
+      Cli_.SetProtocols(['v1', 'graphql-ws']);
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [ApiPort]));
+      Check((Cli_.SelectedProtocol = 'graphql-ws') and
+        (Host.SeenOrigin = 'https://client.example') and
+        (Host.SeenAuth = 'Bearer tok123'),
+        'client-api: Origin, custom header, and Sec-WebSocket-Protocol negotiation');
+
+      Check(Cli_.BeginMessage(True) and
+        Cli_.SendFragment(PByte(@RawByteString('cli-')[1]), 4, False),
+        'client-api: fragmented BeginMessage/SendFragment started');
+      Rejected := False;
+      try
+        Cli_.SendText('nope');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected and
+        Cli_.EndMessage(PByte(@RawByteString('frag')[1]), 4) and
+        (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'cli-frag'),
+        'client-api: mid-fragment SendText raises EWSClient and stream finishes cleanly');
+      Rejected := False;
+      try
+        Cli_.Ping(StringOfChar('p', 126));
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: >125 B Ping raises EWSClient');
+      Rejected := False;
+      try
+        Cli_.Close(1000, #$C3#$28);
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected and Cli_.Open,
+        'client-api: invalid UTF-8 Close raises EWSClient and keeps connection open');
+      Cli_.SendText('after-bad-close');
+      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+        IsText and (AsRaw(Data) = 'after-bad-close'),
+        'client-api: connection stays usable after invalid UTF-8 Close');
+      CloseHandler := TClientBadCloseHandler.Create;
+      try
+        Cli_.OnMessage := CloseHandler.HandleMsg;
+        Cli_.SendText('in-handler-bad-close');
+        Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrClosed) and
+          CloseHandler.RejectedInHandler and CloseHandler.StillOpenAfterReject and
+          CloseHandler.EchoedAfterReject and (Cli_.CloseCode = 1000),
+          'client-api: invalid UTF-8 Close inside OnMessage raises EWSClient without dropping connection');
+      finally
+        Cli_.OnMessage := nil;
+        CloseHandler.Free;
+      end;
+    finally
+      Cli_.Free;
+    end;
+
+    // Header injection guards (#38).
+    Cli_ := TWSClient.Create;
+    try
+      Rejected := False;
+      try
+        Cli_.AddHeader('X-Bad', 'a'#13#10'Evil: 1');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: CR/LF in custom header value rejected');
+
+      Rejected := False;
+      try
+        Cli_.Origin := 'https://x'#10'Evil: 1';
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: CR/LF in Origin rejected');
+
+      Rejected := False;
+      try
+        Cli_.AddHeader('Sec-WebSocket-Protocol', 'chat');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: reserved negotiation header in AddHeader rejected');
+
+      Rejected := False;
+      try
+        Cli_.AddHeader('Content-Length', '0');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: Content-Length in AddHeader rejected');
+
+      Rejected := False;
+      try
+        Cli_.AddHeader('X-Ctrl', 'bad'#7'val');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: ASCII control char in AddHeader value rejected');
+
+      Cli_.AddHeader('X-Once', 'first');
+      Rejected := False;
+      try
+        Cli_.AddHeader('x-once', 'second');
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Cli_.ClearHeaders;
+      Check(Rejected, 'client-api: duplicate header name in AddHeader rejected');
+
+      Rejected := False;
+      try
+        Cli_.SetProtocols(['chat', 'chat']);
+      except
+        on EWSClient do Rejected := True;
+      end;
+      Check(Rejected, 'client-api: duplicate subprotocol in SetProtocols rejected');
+
+      // Malformed TLS options fail before connecting (#40): assert the
+      // pre-connect validation diagnostic specifically, not a TCP refusal.
+      BadTls := WSClientDefaultTls;
+      BadTls.TrustMode := wtmAnchorsOnly; // no anchors supplied
+      Cli_.TlsOptions := BadTls;
+      Rejected := False;
+      try
+        Cli_.Connect('wss://127.0.0.1:1/');
+      except
+        on E: EWSClient do
+          Rejected := Pos('invalid TLS options', E.Message) > 0;
+      end;
+      Check(Rejected, 'client-api: invalid TlsOptions (anchors-only without anchors) rejected');
+
+      BadTls := WSClientDefaultTls;
+      BadTls.CaFile := '/tmp/ca.pem';
+      SetLength(BadTls.TrustAnchorsPem, 4);
+      Cli_.TlsOptions := BadTls;
+      Rejected := False;
+      try
+        Cli_.Connect('wss://127.0.0.1:1/');
+      except
+        on E: EWSClient do
+          Rejected := Pos('CaFile or TrustAnchorsPem', E.Message) > 0;
+      end;
+      Check(Rejected, 'client-api: conflicting CaFile + TrustAnchorsPem rejected');
+
+      BadTls := WSClientDefaultTls;
+      BadTls.ClientPkcs12Path := '/tmp/id.p12';
+      SetLength(BadTls.ClientPkcs12, 4);
+      Cli_.TlsOptions := BadTls;
+      Rejected := False;
+      try
+        Cli_.Connect('wss://127.0.0.1:1/');
+      except
+        on E: EWSClient do
+          Rejected := Pos('ClientPkcs12Path or ClientPkcs12', E.Message) > 0;
+      end;
+      Check(Rejected, 'client-api: conflicting ClientPkcs12Path + ClientPkcs12 rejected');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    ApiSrvT.Terminate;
+    ApiSrvT.Srv.Stop;
+    ApiSrvT.WaitFor;
+    ApiSrvT.Srv.Free;
+    ApiSrvT.Free;
+    Host.Free;
+  end;
+end;
+
+type
+  TTrimProbeHost = class
+  public
+    ConnId: NativeUInt;
+    Opened, Captured, Checked: TEvent;
+    OpenedDeflater, OpenedInflater: Boolean;
+    AfterDeflater, AfterInflater: Boolean;
+    CapBefore, CapAfter: NativeInt;
+    OversizeBefore, OversizeAfter: Boolean;
+    procedure OnOpen(AConn: TWSConnection);
+    procedure OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte; ALen: NativeInt);
+    procedure ReadCapAfter(AConn: TWSConnection);
+  end;
+
+procedure TTrimProbeHost.OnOpen(AConn: TWSConnection);
+begin
+  ConnId := AConn.Id;
+  OpenedDeflater := AConn.Proto.HasDeflater;
+  OpenedInflater := AConn.Proto.HasInflater;
+  if Opened <> nil then Opened.SetEvent;
+end;
+
+procedure TTrimProbeHost.OnMsg(AConn: TWSConnection; AText: Boolean; P: PByte;
+  ALen: NativeInt);
+begin
+  if not AConn.SendBinary(P, ALen) then Exit;
+  // Capture pre-idle capacity inside the message callback before the idle
+  // trim clock can elapse under host scheduling jitter.
+  CapBefore := AConn.Proto.MsgCapacity;
+  OversizeBefore := AConn.Proto.HasOversizeBuffers;
+  AfterDeflater := AConn.Proto.HasDeflater;
+  AfterInflater := AConn.Proto.HasInflater;
+  Captured.SetEvent;
+end;
+
+procedure TTrimProbeHost.ReadCapAfter(AConn: TWSConnection);
+begin
+  CapAfter := AConn.Proto.MsgCapacity;
+  OversizeAfter := AConn.Proto.HasOversizeBuffers;
+  Checked.SetEvent;
+end;
+
+procedure RunIdleBufferTrimCase(ACompressed: Boolean);
+var
+  TrimSrvT: TServerThread;
+  Host: TTrimProbeHost;
+  Cli_: TWSClient;
+  Big, Reply: TBytes;
+  IsText: Boolean;
+  Ready: Boolean;
+  EchoDoneMs, PollElapsedMs: QWord;
+  PollRes: TWSReadResult;
+begin
+  if ACompressed then StressPhase := 'compressed idle trim'
+  else StressPhase := 'idle trim';
+  Host := TTrimProbeHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
+  Host.Captured := TEvent.Create(nil, True, False, '');
+  Host.Checked := TEvent.Create(nil, True, False, '');
+  TrimSrvT := TServerThread.Create(True);
+  TrimSrvT.Srv := TWSServer.Create(0, ACompressed);
+  TrimSrvT.Srv.LazyDeflate := ACompressed;
+  // Default keepalive/idle clocks stay off (0); only shorten the idle trim
+  // window so the test completes in under a second.
+  TrimSrvT.Srv.BufferTrimIdleMs := 200;
+  TrimSrvT.Srv.OnOpen := Host.OnOpen;
+  TrimSrvT.Srv.OnMessage := Host.OnMsg;
+  TrimSrvT.Srv.Start;
+  TrimSrvT.Start;
+  try
+    Cli_ := TWSClient.Create;
+    try
+      Cli_.BufferTrimIdleMs := 200;
+      Cli_.LazyDeflate := ACompressed;
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [TrimSrvT.Srv.Port]), ACompressed);
+      Check(Cli_.Deflate.Enabled = ACompressed,
+        'idle-trim: negotiated compression ' + BoolToStr(ACompressed, True));
+      if ACompressed then
+      begin
+        Check((not Cli_.Proto.HasDeflater) and (not Cli_.Proto.HasInflater),
+          'lazy-deflate: client leaves both codecs nil after connect');
+        Check((Host.Opened.WaitFor(2000) = wrSignaled) and
+          (not Host.OpenedDeflater) and (not Host.OpenedInflater),
+          'lazy-deflate: server leaves both codecs nil after handshake');
+      end;
+      SetLength(Big, 600 * 1024);
+      FillChar(Big[0], Length(Big), $5A);
+      Cli_.SendBinary(@Big[0], Length(Big));
+      Check((Cli_.ReadMessage(IsText, Reply, 5000) = wrrMessage) and
+        (not IsText) and (Length(Reply) = Length(Big)) and
+        CompareMem(@Reply[0], @Big[0], Length(Big)),
+        'idle-trim: 600 KiB echo round-trip succeeded');
+      if ACompressed then
+        Check(Cli_.Proto.HasDeflater and Cli_.Proto.HasInflater,
+          'lazy-deflate: client allocates both codecs after compressed round-trip');
+      EchoDoneMs := WSMonotonicMs;
+      // A zero-timeout poll before the quiet window elapses must keep client
+      // buffers warm so polling clients retain large-message performance.
+      PollRes := Cli_.ReadMessage(IsText, Reply, 0);
+      PollElapsedMs := WSMonotonicMs - EchoDoneMs;
+      Check((PollRes = wrrTimeout) and
+        ((PollElapsedMs >= QWord(Cli_.BufferTrimIdleMs)) or
+         (Cli_.Proto.HasOversizeBuffers and (ACompressed or
+          ((Cli_.Proto.MsgCapacity > 512 * 1024) and
+           (Cli_.Proto.OutCapacity > 512 * 1024))))),
+        Format('idle-trim: client 0 ms poll keeps >512 KiB buffers warm within quiet window (elapsed=%d ms, msg=%d, out=%d)',
+          [PollElapsedMs, Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity]));
+      // Server's FMsg capacity captured in OnMsg before the quiet window.
+      Ready := Host.Captured.WaitFor(2000) = wrSignaled;
+      Check(Ready and Host.OversizeBefore and
+        (ACompressed or (Host.CapBefore > 512 * 1024)),
+        Format('idle-trim: server keeps >512 KiB buffer warm immediately after spike (got %d)',
+          [Host.CapBefore]));
+      if ACompressed then
+        Check(Ready and Host.AfterDeflater and Host.AfterInflater,
+          'lazy-deflate: server allocates both codecs after compressed round-trip');
+      // After >2x BufferTrimIdleMs of silence (and client ReadMessage timeout),
+      // both client and server idle trim clocks must release all >512 KiB
+      // buffers even with PingIntervalMs=0 and IdleTimeoutMs=0.
+      Check(Cli_.ReadMessage(IsText, Reply, 550) = wrrTimeout,
+        'idle-trim: client ReadMessage timed out during quiet window');
+      Check((not Cli_.Proto.HasOversizeBuffers) and
+        (ACompressed or ((Cli_.Proto.MsgCapacity = 0) and
+         (Cli_.Proto.OutCapacity = 0))),
+        Format('idle-trim: client released idle >512 KiB buffers after quiet window (msg=%d, out=%d, oversize=%s)',
+          [Cli_.Proto.MsgCapacity, Cli_.Proto.OutCapacity,
+           BoolToStr(Cli_.Proto.HasOversizeBuffers, True)]));
+      if Ready then TrimSrvT.Srv.Post(Host.ConnId, Host.ReadCapAfter);
+      Ready := Ready and (Host.Checked.WaitFor(2000) = wrSignaled);
+      Check(Ready and (Host.CapAfter = 0) and (not Host.OversizeAfter),
+        Format('idle-trim: server released idle >512 KiB buffers with keepalive off (msg=%d, oversize=%s)',
+          [Host.CapAfter, BoolToStr(Host.OversizeAfter, True)]));
+      if ACompressed then
+      begin
+        Cli_.SendBinary(@Big[0], 4096);
+        Check((Cli_.ReadMessage(IsText, Reply, 5000) = wrrMessage) and
+          (not IsText) and (Length(Reply) = 4096) and
+          CompareMem(@Reply[0], @Big[0], 4096),
+          'idle-trim: compressed echo after idle keeps the dictionary');
+      end;
+      Cli_.Close(1000, '');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    TrimSrvT.Terminate;
+    TrimSrvT.Srv.Stop;
+    TrimSrvT.WaitFor;
+    TrimSrvT.Srv.Free;
+    TrimSrvT.Free;
+    Host.Checked.Free;
+    Host.Captured.Free;
+    Host.Opened.Free;
+    Host.Free;
+  end;
+end;
+
+procedure RunEagerDeflateDefaultCase;
+var
+  SrvT_: TServerThread;
+  Host: TTrimProbeHost;
+  Cli_: TWSClient;
+begin
+  StressPhase := 'eager deflate default';
+  Host := TTrimProbeHost.Create;
+  Host.Opened := TEvent.Create(nil, True, False, '');
+  SrvT_ := TServerThread.Create(True);
+  SrvT_.Srv := TWSServer.Create(0, True);
+  SrvT_.Srv.OnOpen := Host.OnOpen;
+  SrvT_.Srv.Start;
+  SrvT_.Start;
+  try
+    Cli_ := TWSClient.Create;
+    try
+      Check((not SrvT_.Srv.LazyDeflate) and (not Cli_.LazyDeflate),
+        'eager-deflate: LazyDeflate defaults to False on client and server');
+      Cli_.Connect(Format('ws://127.0.0.1:%d/', [SrvT_.Srv.Port]), True);
+      Check(Cli_.Deflate.Enabled and Cli_.Proto.HasDeflater and
+        Cli_.Proto.HasInflater,
+        'eager-deflate: client allocates both codecs on connect by default');
+      Check((Host.Opened.WaitFor(2000) = wrSignaled) and
+        Host.OpenedDeflater and Host.OpenedInflater,
+        'eager-deflate: server allocates both codecs on handshake by default');
+      Cli_.Close(1000, '');
+    finally
+      Cli_.Free;
+    end;
+  finally
+    SrvT_.Terminate;
+    SrvT_.Srv.Stop;
+    SrvT_.WaitFor;
+    SrvT_.Srv.Free;
+    SrvT_.Free;
+    Host.Opened.Free;
+    Host.Free;
+  end;
+end;
+
+{$ifdef DARWIN}
+type
+  TMachTaskBasicInfo = packed record
+    VirtualSize: QWord;
+    ResidentSize: QWord;
+    ResidentSizeMax: QWord;
+    UserSec: LongInt;
+    UserUsec: LongInt;
+    SysSec: LongInt;
+    SysUsec: LongInt;
+    Policy: LongInt;
+    SuspendCount: LongInt;
+  end;
+
+function MachTaskSelfTrap: UInt32; cdecl; external name 'task_self_trap';
+function MachTaskInfo(ATargetTask: UInt32; AFlavor: LongInt;
+  AInfo: Pointer; var ACount: UInt32): LongInt; cdecl; external name 'task_info';
+{$endif}
+{$ifdef LINUX}
+function LinuxGetPageSize: cint; cdecl; external 'c' name 'getpagesize';
+{$endif}
+
+function CurrentRssBytes: Int64;
+{$ifdef DARWIN}
+const
+  MACH_TASK_BASIC_INFO = 20;
+var
+  Info: TMachTaskBasicInfo;
+  Cnt: UInt32;
+begin
+  Result := -1;
+  FillChar(Info, SizeOf(Info), 0);
+  Cnt := SizeOf(Info) div SizeOf(UInt32);
+  if MachTaskInfo(MachTaskSelfTrap, MACH_TASK_BASIC_INFO, @Info, Cnt) = 0 then
+    Result := Int64(Info.ResidentSize);
+end;
+{$else}{$ifdef LINUX}
+var
+  F: TextFile;
+  Line, Tok: string;
+  P1, P2: Integer;
+  Pages, PageSz: Int64;
+begin
+  Result := -1;
+  try
+    AssignFile(F, '/proc/self/statm');
+    Reset(F);
+    try
+      ReadLn(F, Line);
+    finally
+      CloseFile(F);
+    end;
+    P1 := Pos(' ', Line);
+    if P1 > 0 then
+    begin
+      Delete(Line, 1, P1);
+      P2 := Pos(' ', Line);
+      if P2 > 0 then Tok := Copy(Line, 1, P2 - 1) else Tok := Line;
+      if TryStrToInt64(Trim(Tok), Pages) then
+      begin
+        PageSz := LinuxGetPageSize;
+        if PageSz <= 0 then PageSz := 4096;
+        Result := Pages * PageSz;
+      end;
+    end;
+  except
+    Result := -1;
+  end;
+end;
+{$else}
+begin
+  Result := -1;
+end;
+{$endif}{$endif}
+
+// Process-wide atomic Pascal heap tracker: GetFPCHeapStatus is per-thread
+// (threadvar freelists in heap.inc), so wrapping TMemoryManager with atomic
+// counters tracks allocations and frees across all threads (client, epoll
+// server, Network.framework GCD queues, IOCP workers).
+var
+  GBaseMM: TMemoryManager;
+  {$ifdef CPU64}
+  GLiveHeapBytes: Int64;
+  {$else}
+  GLiveHeapBytes: LongInt;
+  {$endif}
+
+function AddLiveHeapBytes(ADelta: PtrInt): Int64;
+begin
+  {$ifdef CPU64}
+  Result := InterLockedExchangeAdd64(GLiveHeapBytes, Int64(ADelta));
+  {$else}
+  Result := InterLockedExchangeAdd(GLiveHeapBytes, LongInt(ADelta));
+  {$endif}
+end;
+
+function TrackGetMem(ASize: PtrUInt): Pointer;
+begin
+  Result := GBaseMM.GetMem(ASize);
+  if Result <> nil then
+    AddLiveHeapBytes(PtrInt(GBaseMM.MemSize(Result)));
+end;
+
+function TrackFreeMem(APtr: Pointer): PtrUInt;
+var
+  Sz: PtrUInt;
+begin
+  if APtr <> nil then
+  begin
+    Sz := GBaseMM.MemSize(APtr);
+    AddLiveHeapBytes(-PtrInt(Sz));
+  end;
+  Result := GBaseMM.FreeMem(APtr);
+end;
+
+function TrackFreeMemSize(APtr: Pointer; ASize: PtrUInt): PtrUInt;
+var
+  Sz: PtrUInt;
+begin
+  if APtr <> nil then
+  begin
+    Sz := GBaseMM.MemSize(APtr);
+    AddLiveHeapBytes(-PtrInt(Sz));
+  end;
+  Result := GBaseMM.FreeMemSize(APtr, ASize);
+end;
+
+function TrackAllocMem(ASize: PtrUInt): Pointer;
+begin
+  Result := TrackGetMem(ASize);
+  if (Result <> nil) and (ASize > 0) then
+    FillChar(Result^, ASize, 0);
+end;
+
+function TrackReAllocMem(var APtr: Pointer; ASize: PtrUInt): Pointer;
+var
+  OldSz, NewSz: PtrUInt;
+begin
+  if APtr <> nil then OldSz := GBaseMM.MemSize(APtr) else OldSz := 0;
+  Result := GBaseMM.ReAllocMem(APtr, ASize);
+  if Result <> nil then NewSz := GBaseMM.MemSize(Result) else NewSz := 0;
+  if NewSz <> OldSz then
+    AddLiveHeapBytes(PtrInt(NewSz) - PtrInt(OldSz));
+end;
+
+procedure InstallTrackingMemoryManager;
+var
+  MM: TMemoryManager;
+begin
+  GetMemoryManager(GBaseMM);
+  MM := GBaseMM;
+  MM.GetMem := @TrackGetMem;
+  MM.FreeMem := @TrackFreeMem;
+  MM.FreeMemSize := @TrackFreeMemSize;
+  MM.AllocMem := @TrackAllocMem;
+  MM.ReAllocMem := @TrackReAllocMem;
+  SetMemoryManager(MM);
+end;
+
+function CurrentLiveHeapBytes: Int64;
+begin
+  Result := AddLiveHeapBytes(0);
+end;
+
+// Connect/close churn test (#108): run 1,000 warm-up cycles then 1,000
+// measured connect -> echo -> close cycles, asserting the slope between N
+// and 2N:
+// - Process-wide Pascal heap growth < 256 B/connection across ALL threads
+//   (catches any server- or client-side duetto/Pascal connection or timer
+//   retention, including the old 10 s dispatch_after hold on macOS).
+// - Process RSS growth < 1 KiB/connection on Linux (catches C/OpenSSL/kernel
+//   leaks as well). On macOS, Network.framework itself retains ~7.5 KiB per
+//   accepted ephemeral client port in NWConcrete_nw_association even in a
+//   minimal C ARC nw_listener; its RSS delta is logged for visibility while
+//   duetto's own process-wide Pascal heap slope is strictly gated.
+procedure RunChurnRssSection;
+const
+  WarmupCycles = 1000;
+  ChurnCycles = 1000;
+  MaxHeapGrowthBytes = 256 * ChurnCycles;
+  {$ifdef LINUX}
+  MaxLinuxRssGrowthBytes = 1024 * ChurnCycles;
+  {$endif}
+var
+  ChurnSrvT: TServerThread;
+  ChurnEcho: TEcho;
+  ChurnCli: TWSClient;
+  ChurnUrl: string;
+  Cycle: Integer;
+  HeapBefore, HeapAfter, HeapGrowth: Int64;
+  RssBefore, RssAfter, RssGrowth: Int64;
+  AllOk, TextFlag: Boolean;
+  Reply: TBytes;
+begin
+  StressPhase := 'churn-rss section (#108)';
+  ChurnEcho := TEcho.Create;
+  ChurnSrvT := TServerThread.Create(True);
+  ChurnSrvT.Srv := TWSServer.Create(0, False, 16 * 1024 * 1024, '127.0.0.1');
+  ChurnSrvT.Srv.OnMessage := ChurnEcho.OnMsg;
+  ChurnUrl := Format('ws://127.0.0.1:%d/', [ChurnSrvT.Srv.Port]);
+  ChurnSrvT.Srv.Start;
+  ChurnSrvT.Start;
+  try
+    AllOk := True;
+    for Cycle := 1 to WarmupCycles do
+    begin
+      ChurnCli := TWSClient.Create;
+      try
+        ChurnCli.Connect(ChurnUrl);
+        ChurnCli.SendText('churn-warmup');
+        if not (ChurnCli.ReadMessage(TextFlag, Reply, 2000) = wrrMessage) then
+          AllOk := False;
+        ChurnCli.Close(1000, '');
+      finally
+        ChurnCli.Free;
+      end;
+    end;
+    Sleep(100);
+    HeapBefore := CurrentLiveHeapBytes;
+    RssBefore := CurrentRssBytes;
+    for Cycle := 1 to ChurnCycles do
+    begin
+      ChurnCli := TWSClient.Create;
+      try
+        ChurnCli.Connect(ChurnUrl);
+        ChurnCli.SendText('churn-cycle');
+        if not ((ChurnCli.ReadMessage(TextFlag, Reply, 2000) = wrrMessage) and
+          (AsRaw(Reply) = 'churn-cycle')) then
+          AllOk := False;
+        ChurnCli.Close(1000, '');
+      finally
+        ChurnCli.Free;
+      end;
+    end;
+    Sleep(200);
+    HeapAfter := CurrentLiveHeapBytes;
+    RssAfter := CurrentRssBytes;
+    HeapGrowth := HeapAfter - HeapBefore;
+    Check(AllOk and (HeapGrowth < MaxHeapGrowthBytes),
+      Format('churn: %d->%d connect/close cycles stay flat in process-wide FPC heap (before=%d KiB, after=%d KiB, delta=%d B) (#108)',
+        [WarmupCycles, WarmupCycles + ChurnCycles,
+         HeapBefore div 1024, HeapAfter div 1024, HeapGrowth]));
+    {$ifdef LINUX}
+    if (RssBefore > 0) and (RssAfter > 0) then
+    begin
+      RssGrowth := RssAfter - RssBefore;
+      Check(RssGrowth < MaxLinuxRssGrowthBytes,
+        Format('churn: %d->%d connect/close cycles stay flat in Linux RSS (before=%d KiB, after=%d KiB, delta=%d KiB) (#108)',
+          [WarmupCycles, WarmupCycles + ChurnCycles,
+           RssBefore div 1024, RssAfter div 1024, RssGrowth div 1024]));
+    end;
+    {$else}
+    if (RssBefore > 0) and (RssAfter > 0) then
+    begin
+      RssGrowth := RssAfter - RssBefore;
+      WriteLn(Format('       churn RSS diagnostic (OS Network.framework association cache): before=%d KiB, after=%d KiB, delta=%d KiB',
+        [RssBefore div 1024, RssAfter div 1024, RssGrowth div 1024]));
+      Flush(Output);
+    end;
+    {$endif}
+  finally
+    StopServerThread(ChurnSrvT);
+    ChurnEcho.Free;
+  end;
+end;
+
+begin
+  InstallTrackingMemoryManager;
   {$ifdef UNIX}
   // Ignore SIGPIPE once, up front and unconditionally — before any
   // section, present openssl or not — so the global signal disposition
@@ -5146,6 +7762,7 @@ begin
   SrvT.Srv.OnClientClose := Tracker.HandleClose;
   Port := SrvT.Srv.Port;
   Url := Format('ws://127.0.0.1:%d/', [Port]);
+  SrvT.Srv.Start;
   SrvT.Start;
   WriteLn('server on ', Port);
   Flush(Output);
@@ -5180,6 +7797,15 @@ begin
   RunCloseHandlerSection(StressPhase);
   RunHandlerFaultSection(StressPhase);
   RunStartSection(StressPhase);
+  RunServerPushSection(StressPhase);
+  RunTransportLifetimeSection(StressPhase);
+  RunDrainSection(StressPhase);
+  RunServerApiSection(StressPhase);
+  RunClientApiSection(StressPhase);
+  RunIdleBufferTrimCase(False);
+  RunIdleBufferTrimCase(True);
+  RunEagerDeflateDefaultCase;
+  RunChurnRssSection;
   RunServerTlsSection;
   RunStressSection;
   for I := 0 to High(Linger) do

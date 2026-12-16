@@ -25,7 +25,7 @@
 
 program WS.Handshake.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -71,6 +71,8 @@ type
     procedure TestAcceptMismatch;
     procedure TestNon101;
     procedure TestUnofferedExtensionRejected;
+    procedure TestClientOriginHeadersAndSubprotocol;
+    procedure TestUnofferedOrMultipleSubprotocolRejected;
   end;
 
   TPlainClassification = class(TTestSuite)
@@ -110,6 +112,7 @@ type
     procedure TestOriginAbsent;
     procedure TestForbiddenGoldenBytes;
     procedure TestTooLargeGoldenBytes;
+    procedure TestProtocolMatchingAndResponse;
   end;
 
   TLongContent = class(TTestSuite)
@@ -125,6 +128,7 @@ type
     procedure SetupTests; override;
     procedure TestPlainOffer;
     procedure TestParameterisedOffer;
+    procedure TestDirectionalWindows;
     procedure TestJunkOfferFallsToNext;
     procedure TestUnknownExtensionIgnored;
     procedure TestDisabledWhenServerForbids;
@@ -209,9 +213,13 @@ begin
     StringReplace(RFCRequest, 'Version: 13', 'Version: 8', []),
     False, HS)).ToBe(False);
   Expect<string>(HS.Failure).ToBe('unsupported version');
+  Expect<Boolean>(HS.UnsupportedVersion).ToBe(True);
+  Expect<Boolean>(Pos('Sec-WebSocket-Version: 13' + CRLF,
+    ServerBuildReject(400, HS.Failure, HS.UnsupportedVersion)) > 0).ToBe(True);
 
   Expect<Boolean>(ServerParseRequest(
     Drop('Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='), False, HS)).ToBe(False);
+  Expect<Boolean>(HS.UnsupportedVersion).ToBe(False);
 
   // Key must decode to exactly 16 bytes (§4.2.1 item 5).
   Expect<Boolean>(ServerParseRequest(
@@ -327,6 +335,121 @@ begin
   HS.Deflate.Enabled := True; // malicious/buggy server
   Resp := ServerBuildResponse(HS);
   Expect<Boolean>(ClientParseResponse(Resp, Key, False, D, Err)).ToBe(False);
+end;
+
+procedure TClientRole.TestClientOriginHeadersAndSubprotocol;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/ws', Key, False,
+    'https://app.example.com', 'chat, graphql-ws',
+    'Authorization: Bearer secret' + CRLF);
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+  Expect<string>(HS.Origin).ToBe('https://app.example.com');
+  Expect<string>(HS.Protocols).ToBe('chat, graphql-ws');
+  Expect<string>(HeaderValue(Req, 'Authorization')).ToBe('Bearer secret');
+
+  HS.SelectedProtocol := 'graphql-ws';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, graphql-ws',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('graphql-ws');
+end;
+
+procedure TClientRole.TestUnofferedOrMultipleSubprotocolRejected;
+var
+  Key, Req, Resp, Selected, Err: string;
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+begin
+  Key := ClientGenerateKey;
+  Req := ClientBuildRequest('example.com', '/', Key, False, '', 'chat', '');
+  Expect<Boolean>(ServerParseRequest(Req, False, HS)).ToBe(True);
+
+  // Server answers with a protocol not in the offer list.
+  HS.SelectedProtocol := 'other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with a protocol when client offered none.
+  HS.SelectedProtocol := 'chat';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, '',
+    D, Selected, Err)).ToBe(False);
+
+  // Server answers with multiple subprotocols (§4.1 forbids).
+  HS.SelectedProtocol := 'chat, other';
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat, other',
+    D, Selected, Err)).ToBe(False);
+
+  // Present but empty Sec-WebSocket-Protocol is forbidden (§4.1), whereas
+  // an absent header means no subprotocol was selected.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Duplicate Sec-WebSocket-Protocol headers (even if the first is empty).
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF +
+    'Sec-WebSocket-Protocol:' + CRLF +
+    'Sec-WebSocket-Protocol: chat' + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(False);
+
+  // Absent Sec-WebSocket-Protocol remains valid with empty selection.
+  Resp :=
+    'HTTP/1.1 101 Switching Protocols' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Accept: ' + ComputeAccept(Key) + CRLF + CRLF;
+  Expect<Boolean>(ClientParseResponse(Resp, Key, False, 'chat',
+    D, Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('');
+
+  // Shared protocol offer joiner rejects duplicates and preserves order.
+  Expect<Boolean>(HandshakeJoinProtocols(['v1', 'chat'], Selected, Err)).ToBe(True);
+  Expect<string>(Selected).ToBe('v1, chat');
+  Expect<Boolean>(HandshakeJoinProtocols(['chat', 'chat'], Selected, Err)).ToBe(False);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Protocol')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Origin')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Sec-WebSocket-Accept')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Content-Length')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Transfer-Encoding')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedClientHeader('Authorization')).ToBe(False);
+
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Upgrade')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Connection')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Accept')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Extensions')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Sec-WebSocket-Protocol')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Content-Length')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('Transfer-Encoding')).ToBe(True);
+  Expect<Boolean>(HandshakeIsReservedServerHeader('X-Custom')).ToBe(False);
+
+  // Header value validation rejects ASCII control characters other than HTAB.
+  Expect<Boolean>(HandshakeValidHeaderValue('ok value'#9'tab')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#0'nul')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#7'bel')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#11'vt')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#31'us')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad'#127'del')).ToBe(False);
+
+  // Duplicate header detection is case-insensitive.
+  Expect<Boolean>(HandshakeHasHeaderName('X-One: 1'#13#10'X-Two: 2'#13#10, 'x-one')).ToBe(True);
+  Expect<Boolean>(HandshakeHasHeaderName('X-One: 1'#13#10'X-Two: 2'#13#10, 'X-Three')).ToBe(False);
 end;
 
 { ───────── plain-request classification ───────── }
@@ -794,6 +917,36 @@ begin
   Expect<Boolean>(HS.Deflate.ServerNoTakeover).ToBe(True);
 end;
 
+procedure TDeflateNegotiation.TestDirectionalWindows;
+const
+  Param = 'server_max_window_bits=';
+var
+  HS: TWSServerHandshake;
+  D: TWSDeflateParams;
+  Resp, Err: string;
+begin
+  Expect<Boolean>(ServerParseRequest(MakeRequest('permessage-deflate'),
+    True, HS)).ToBe(True);
+  Expect<Integer>(Pos(Param, ServerBuildResponse(HS))).ToBe(0);
+  Expect<Boolean>(ServerParseRequest(MakeRequest(
+    'permessage-deflate; server_max_window_bits=15; client_max_window_bits=8'),
+    True, HS)).ToBe(True);
+  Expect<Boolean>(HS.Deflate.Enabled).ToBe(True);
+  Expect<Integer>(HS.Deflate.ClientMaxBits).ToBe(8);
+  Resp := ServerBuildResponse(HS);
+  Expect<Boolean>(Pos(Param + '15' + CRLF, Resp) > 0).ToBe(True);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    Param + '8', []), HS.Key, True, D, Err)).ToBe(True);
+  Expect<Integer>(D.ServerMaxBits).ToBe(8);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    'client_max_window_bits=8', []), HS.Key, True, D, Err)).ToBe(False);
+  Expect<Boolean>(ClientParseResponse(StringReplace(Resp, Param + '15',
+    Param + '08', []), HS.Key, True, D, Err)).ToBe(False);
+  Expect<Boolean>(ServerParseRequest(MakeRequest(
+    'permessage-deflate; server_max_window_bits=8'), True, HS)).ToBe(True);
+  Expect<Boolean>(HS.Deflate.Enabled).ToBe(False);
+end;
+
 procedure TDeflateNegotiation.TestJunkOfferFallsToNext;
 var
   HS: TWSServerHandshake;
@@ -848,6 +1001,10 @@ begin
   Test('accept mismatch detected',               TestAcceptMismatch);
   Test('non-101 status rejected',                TestNon101);
   Test('unoffered server extension rejected',    TestUnofferedExtensionRejected);
+  Test('client Origin, custom headers, subprotocol round trip',
+                                                 TestClientOriginHeadersAndSubprotocol);
+  Test('unoffered or multiple subprotocols rejected',
+                                                 TestUnofferedOrMultipleSubprotocolRejected);
 end;
 
 procedure TPlainClassification.SetupTests;
@@ -876,6 +1033,40 @@ begin
   Test('Connection: Upgrade alone is wrkPlain',  TestConnectionUpgradeAloneIsPlain);
 end;
 
+procedure TRawBlockHelpers.TestProtocolMatchingAndResponse;
+var
+  HS: TWSServerHandshake;
+  Resp: RawByteString;
+begin
+  Expect<Boolean>(HandshakeValidHeaderName('X-Custom-Token')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderName('Bad Name')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderName('')).ToBe(False);
+  Expect<Boolean>(HandshakeValidHeaderValue('ok-value')).ToBe(True);
+  Expect<Boolean>(HandshakeValidHeaderValue('bad' + #13#10 + 'X: 1')).ToBe(False);
+
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'graphql-ws')).ToBe(True);
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'GraphQL-WS')).ToBe(False);
+  Expect<Boolean>(HandshakeHasProtocol('chat, graphql-ws', 'other')).ToBe(False);
+  Expect<string>(HandshakeMatchProtocol('v1, graphql-ws, chat',
+    ['chat', 'graphql-ws'])).ToBe('graphql-ws');
+  Expect<string>(HandshakeMatchProtocol('v1, v2', ['chat'])).ToBe('');
+
+  Expect<Boolean>(ServerParseRequest(
+    'GET /ws HTTP/1.1' + CRLF +
+    'Host: example.com' + CRLF +
+    'Upgrade: websocket' + CRLF +
+    'Connection: Upgrade' + CRLF +
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' + CRLF +
+    'Sec-WebSocket-Version: 13' + CRLF +
+    'Sec-WebSocket-Protocol: chat, superchat' + CRLF + CRLF,
+    False, HS)).ToBe(True);
+  HS.SelectedProtocol := 'superchat';
+  HS.ExtraHeaders := 'X-Server-Tag: duetto' + CRLF;
+  Resp := ServerBuildResponse(HS);
+  Expect<string>(HeaderValue(Resp, 'Sec-WebSocket-Protocol')).ToBe('superchat');
+  Expect<string>(HeaderValue(Resp, 'X-Server-Tag')).ToBe('duetto');
+end;
+
 procedure TRawBlockHelpers.SetupTests;
 begin
   Test('HeaderValue stops at the blank line',    TestHeaderValueStopsAtBlankLine);
@@ -885,6 +1076,7 @@ begin
   Test('absent Origin is the empty string',      TestOriginAbsent);
   Test('403 refusal is byte-identical',          TestForbiddenGoldenBytes);
   Test('431 refusal is byte-identical',          TestTooLargeGoldenBytes);
+  Test('subprotocol matching and custom 101 headers', TestProtocolMatchingAndResponse);
 end;
 
 procedure TLongContent.SetupTests;
@@ -898,6 +1090,7 @@ procedure TDeflateNegotiation.SetupTests;
 begin
   Test('plain permessage-deflate offer',         TestPlainOffer);
   Test('parameterised offer honoured',           TestParameterisedOffer);
+  Test('window presence and sender limits',      TestDirectionalWindows);
   Test('invalid offer falls through to next',    TestJunkOfferFallsToNext);
   Test('unknown extension ignored',              TestUnknownExtensionIgnored);
   Test('server policy can refuse deflate',       TestDisabledWhenServerForbids);

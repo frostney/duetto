@@ -21,7 +21,7 @@ unit WS.Transport.NetworkFramework;
 // queue, after which no callback can fire. Server TLS arrives natively:
 // sec_protocol_options + a SecIdentity imported from PKCS#12.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -31,7 +31,9 @@ uses
   syncobjs,
   SysUtils,
 
-  WS.Transport;
+  WS.Transport,
+  WS.Transport.ConnMap,
+  WS.Transport.TlsServer;
 
 type
   // Hand-rolled C-blocks ABI (see the unit comment). Interface-visible
@@ -53,23 +55,51 @@ type
   end;
 
   TWSNetworkFrameworkTransport = class;
+  TWSNwConn = class;
+
+  PWSNwSendSlot = ^TWSNwSendSlot;
+  TWSNwSendSlot = record
+    Conn: TWSNwConn;
+    Bytes: NativeInt;
+    SlotIndex: Byte;
+    Block: TWSBlock;
+  end;
 
   TWSNwConn = class(TWSTransportConn)
   private
     FTransport: TWSNetworkFrameworkTransport;
     FNw: Pointer;              // nw_connection_t (+1)
     FQueue: Pointer;           // serial dispatch queue (+1)
+    FDrainTimer: Pointer;      // cancellable dispatch_source_t timer (nil when idle)
     FStateBlock: TWSBlock;
     FRecvBlock: TWSBlock;
-    FSendBlock: TWSBlock;
-    FInFlight: Boolean;        // one outstanding send caps memory
-    FDead: Boolean;            // SubmitClose called; drop everything
-    FClosedNotified: Boolean;  // OnClosed fired (or suppressed)
+    FDrainTimerBlock: TWSBlock;
+    FSendSlots: array[0..7] of TWSNwSendSlot;
+    FSendUsedMask: Byte;       // bitmask of in-flight send slots (0..7)
+    FInFlightCount: Integer;   // count of outstanding nw_connection_send calls
+    FInFlightBytes: NativeInt; // total bytes currently handed to nw_connection_send
+    FSendBlocked: Boolean;     // last send hit slot/byte cap; owe OnSendReady
+    FLiveIndex: Integer;       // own slot in FTransport.FLive (-1 if untracked)
+    // Atomic 0/1 flags: written by Shutdown from the calling thread and
+    // read/written by callbacks on this connection's serial dispatch queue.
+    FDead: LongInt;            // SubmitClose/Shutdown called; drop everything
+    FClosedNotified: LongInt;  // OnClosed fired (or suppressed by Shutdown)
+    function IsDead: Boolean; inline;
+    procedure MarkDead; inline;
+    function IsClosedNotified: Boolean; inline;
+    function ClaimCloseNotify: Boolean; inline;
+    function AllocSendSlot(ALen: NativeInt): Integer;
+    procedure SendOnSlot(ASlotIdx: Integer; AData: Pointer; ALen: NativeInt);
     procedure ArmReceive;
     procedure ArmDrainDeadline;
+    procedure CancelDrainTimer;
     procedure RemoteClosed;
   public
     function SubmitSend(P: PByte; ALen: NativeInt): NativeInt; override;
+    function SupportsGather: Boolean; override;
+    function SubmitSendV(AFirst: PByte; AFirstLen: NativeInt; ASecond: PByte;
+      ASecondLen: NativeInt): NativeInt; override;
+    function PendingBytes: NativeInt; override;
     procedure SubmitClose; override;
   end;
 
@@ -83,25 +113,33 @@ type
     FDrainSem: Pointer;
     FListenerDoneSem: Pointer;
     FTlsIdentity: Pointer;     // sec_identity_t
+    FTlsEnabled: Boolean;
+    FBind: TWSBindAddress;
     FDrainDeadlineMs: Integer; // close-drain budget (see the default)
     FTempKeychain: Pointer;    // private import keychain (see LoadIdentity)
     FListenerState: Integer;
+    FListenerWasReady: Boolean;
+    FListenerFailed: LongInt;  // atomic 0/1; published before FStopping
+    FReloading: Boolean;
     FActive: LongInt;          // live nw connections (finalize pending)
     FPostsPending: LongInt;    // SubmitPost deliveries not yet completed
-    FNextId: NativeUInt;       // listener-queue confined
-    FStopping: Boolean;
     FOpen: Boolean;            // accepts refused until the session wires up
     FShutdownDone: Boolean;
     FLive: array of TWSNwConn; // for Shutdown's cancel sweep
     FLiveCount: Integer;
+    FById: TWSConnMap;         // O(1) id -> conn lookup under FLiveLock
     FLiveLock: TCriticalSection;
+    FReloadLock: TCriticalSection;
     FListenerStateBlock: TWSBlock;
     FNewConnBlock: TWSBlock;
     FTlsBlock: TWSBlock;
     FTcpBlock: TWSBlock;
-    procedure LoadIdentity(const APath, APassphrase: string);
+    procedure LoadIdentity(const APath, APassphrase: string;
+      out AIdentity, AKeychain: Pointer);
+    procedure StartListener(APort: Word);
+    procedure CancelListener;
     function FindLiveById(AConnId: NativeUInt): TWSNwConn;
-    procedure LiveTrack(AConn: TWSNwConn);
+    procedure StartAndTrack(AConn: TWSNwConn);
     procedure LiveUntrack(AConn: TWSNwConn);
     procedure ConnFinalized(AConn: TWSNwConn);
     procedure PostDone;
@@ -115,8 +153,10 @@ type
     destructor Destroy; override;
     procedure Run(ATimeoutMs: Integer = -1); override;
     procedure Stop; override;
+    function PostTargetReady(AConnId: NativeUInt): Boolean; override;
     procedure Open; override;
     procedure Shutdown; override;
+    procedure ReloadTls(const APkcs12Path, APassphrase: string); override;
     procedure SubmitPost(AConnId: NativeUInt; AData: Pointer); override;
   end;
 
@@ -127,6 +167,7 @@ implementation
 {$ifdef DARWIN}
 
 uses
+  BaseUnix,
   Classes;
 
 {$linkframework Network}
@@ -158,6 +199,9 @@ const
   ListenerReadyTimeoutSeconds = 10;
   DrainPollMs = 100;
   LiveTableGrowth = 64;
+  NwSendSlots = 8;
+  NwMaxInFlightBytes = 256 * 1024;
+  NwMaxReceiveLen = 256 * 1024;
   CF_STRING_ENCODING_UTF8 = $08000100;
 
   NW_LISTENER_STATE_READY = 2;
@@ -181,12 +225,22 @@ function Dispatch_semaphore_create(AValue: NativeInt): Pointer; cdecl; external 
 function Dispatch_semaphore_wait(ASem: Pointer; ATimeout: UInt64): NativeInt; cdecl; external name 'dispatch_semaphore_wait';
 function Dispatch_semaphore_signal(ASem: Pointer): NativeInt; cdecl; external name 'dispatch_semaphore_signal';
 function Dispatch_time(AWhen: UInt64; ADeltaNs: Int64): UInt64; cdecl; external name 'dispatch_time';
-procedure Dispatch_after(AWhen: UInt64; AQueue, ABlock: Pointer); cdecl; external name 'dispatch_after';
+function Dispatch_source_create(AType: Pointer; AHandle, AMask: NativeUInt;
+  AQueue: Pointer): Pointer; cdecl; external name 'dispatch_source_create';
+procedure Dispatch_source_set_timer(ASource: Pointer; AStart, AInterval,
+  ALeeway: UInt64); cdecl; external name 'dispatch_source_set_timer';
+procedure Dispatch_source_set_event_handler(ASource,
+  ABlock: Pointer); cdecl; external name 'dispatch_source_set_event_handler';
+procedure Dispatch_source_cancel(ASource: Pointer); cdecl; external name 'dispatch_source_cancel';
+procedure Dispatch_resume(AObj: Pointer); cdecl; external name 'dispatch_resume';
 function Dispatch_data_create(ABuffer: Pointer; ASize: NativeUInt;
   AQueue: Pointer; ADestructor: Pointer): Pointer; cdecl; external name 'dispatch_data_create';
 function Dispatch_data_create_map(AData: Pointer; ABuffer: PPointer;
   ASize: PNatUInt): Pointer; cdecl; external name 'dispatch_data_create_map';
 function Dispatch_data_get_size(AData: Pointer): NativeUInt; cdecl; external name 'dispatch_data_get_size';
+function C_malloc(ASize: NativeUInt): Pointer; cdecl; external name 'malloc';
+procedure C_free(APtr: Pointer); cdecl; external name 'free';
+procedure C_arc4random_buf(ABuf: Pointer; ANBytes: NativeUInt); cdecl; external name 'arc4random_buf';
 
 procedure Nw_retain(AObj: Pointer); cdecl; external name 'nw_retain';
 procedure Nw_release(AObj: Pointer); cdecl; external name 'nw_release';
@@ -204,6 +258,9 @@ function Nw_listener_create_with_port(APort: PAnsiChar;
   AParams: Pointer): Pointer; cdecl; external name 'nw_listener_create_with_port';
 function Nw_listener_create(AParams: Pointer): Pointer; cdecl; external name 'nw_listener_create';
 function Nw_endpoint_create_host(AHostname, APort: PAnsiChar): Pointer; cdecl; external name 'nw_endpoint_create_host';
+function Nw_connection_copy_endpoint(AConn: Pointer): Pointer; cdecl; external name 'nw_connection_copy_endpoint';
+function Nw_endpoint_copy_address_string(AEndpoint: Pointer): PAnsiChar; cdecl; external name 'nw_endpoint_copy_address_string';
+function Nw_endpoint_get_port(AEndpoint: Pointer): Word; cdecl; external name 'nw_endpoint_get_port';
 procedure Nw_parameters_set_local_endpoint(AParams,
   AEndpoint: Pointer); cdecl; external name 'nw_parameters_set_local_endpoint';
 procedure Nw_listener_set_queue(AListener, AQueue: Pointer); cdecl; external name 'nw_listener_set_queue';
@@ -239,6 +296,8 @@ var
   CtxDefaultStream: Pointer;     // nw content context: default stream
   CfgDisableProtocol: Pointer;   // configure block: disable protocol
   BlockIsaStack: Pointer;        // &_NSConcreteStackBlock
+  DispatchSourceTypeTimer: Pointer; // &_dispatch_source_type_timer
+  DispatchDataDestructorFree: Pointer; // _dispatch_data_destructor_free
   KeyImportPassphrase: Pointer;  // kSecImportExportPassphrase
   KeyImportItemIdentity: Pointer; // kSecImportItemIdentity
   KeyImportKeychain: Pointer;    // kSecImportExportKeychain
@@ -274,6 +333,9 @@ begin
   CfgDisableProtocol := PPointer(Dlsym(RTLD_DEFAULT,
     '_nw_parameters_configure_protocol_disable'))^;
   BlockIsaStack := Dlsym(RTLD_DEFAULT, '_NSConcreteStackBlock');
+  DispatchSourceTypeTimer := Dlsym(RTLD_DEFAULT, '_dispatch_source_type_timer');
+  DispatchDataDestructorFree :=
+    PPointer(Dlsym(RTLD_DEFAULT, '_dispatch_data_destructor_free'))^;
   KeyImportPassphrase :=
     PPointer(Dlsym(RTLD_DEFAULT, 'kSecImportExportPassphrase'))^;
   KeyImportItemIdentity :=
@@ -355,30 +417,21 @@ type
     Block: TWSBlock;
   end;
 
-  // The close-drain timer's capture: a retained nw_connection and
-  // nothing else. The Pascal connection object may already be freed
-  // by the time the timer fires (the send completed, the cancel ran,
-  // the cancelled state landed), so the block must not name it —
-  // cancelling is idempotent and safe on a cancelled connection, which
-  // is all the timer needs. Freed by its own invoke.
-  PWSNwDrainTimer = ^TWSNwDrainTimer;
-  TWSNwDrainTimer = record
-    Nw: Pointer;
-    Block: TWSBlock;
-  end;
-
+// The close-drain timer runs on the connection's serial queue and is
+// cancelled in SendInvoke (when all in-flight sends drain) and in
+// ConnFinalized (before AConn.Free), so Self is always live here.
 procedure DrainTimerInvoke(ABlock: PWSBlock); cdecl;
 var
-  D: PWSNwDrainTimer;
+  C: TWSNwConn;
 begin
   EnsureThreadInit;
-  D := PWSNwDrainTimer(ABlock^.Ctx);
+  C := TWSNwConn(ABlock^.Ctx);
+  if C.FDrainTimer = nil then Exit;
+  C.CancelDrainTimer;
   // Force: the deadline means the peer is not reading, and a graceful
   // cancel would still try to flush (and, over TLS, write close_notify)
   // into the stalled send.
-  Nw_connection_force_cancel(D^.Nw);
-  Nw_release(D^.Nw);
-  Dispose(D);
+  Nw_connection_force_cancel(C.FNw);
 end;
 
 procedure TlsConfigInvoke(ABlock: PWSBlock; AOptions: Pointer); cdecl;
@@ -409,11 +462,20 @@ begin
   case AState of
     NW_LISTENER_STATE_READY:
       begin
+        T.FListenerWasReady := True;
         T.SetPort(Nw_listener_get_port(T.FListener));
         Dispatch_semaphore_signal(T.FReadySem);
       end;
     NW_LISTENER_STATE_FAILED:
-      Dispatch_semaphore_signal(T.FReadySem);
+      begin
+        Dispatch_semaphore_signal(T.FReadySem);
+        if T.FListenerWasReady and (not T.FReloading) then
+        begin
+          InterLockedExchange(T.FListenerFailed, 1);
+          InterLockedExchange(T.FStopping, 1);
+          Dispatch_semaphore_signal(T.FStopSem);
+        end;
+      end;
     NW_LISTENER_STATE_CANCELLED:
       Dispatch_semaphore_signal(T.FListenerDoneSem);
   end;
@@ -447,7 +509,7 @@ var
 begin
   EnsureThreadInit;
   C := TWSNwConn(ABlock^.Ctx);
-  if C.FDead then Exit;
+  if C.IsDead then Exit;
   T := C.FTransport;
   if AContent <> nil then
   begin
@@ -465,7 +527,7 @@ begin
       C.RemoteClosed;
       Exit;
     end;
-    if C.FDead then Exit; // the session tore it down inside OnData
+    if C.IsDead then Exit; // the session tore it down inside OnData
   end;
   if (AError <> nil) or AComplete then
     C.RemoteClosed
@@ -475,25 +537,43 @@ end;
 
 procedure SendInvoke(ABlock: PWSBlock; AError: Pointer); cdecl;
 var
+  Slot: PWSNwSendSlot;
   C: TWSNwConn;
 begin
   EnsureThreadInit;
-  C := TWSNwConn(ABlock^.Ctx);
-  C.FInFlight := False;
-  if C.FDead then
+  Slot := PWSNwSendSlot(ABlock^.Ctx);
+  C := Slot^.Conn;
+  C.FSendUsedMask := C.FSendUsedMask and (not (Byte(1) shl Slot^.SlotIndex));
+  Dec(C.FInFlightCount);
+  Dec(C.FInFlightBytes, Slot^.Bytes);
+  Slot^.Bytes := 0;
+  if C.IsDead then
   begin
-    // Deferred SubmitClose: the final send has landed (or was aborted).
-    Nw_connection_cancel(C.FNw);
+    // Deferred SubmitClose: cancel the drain timer and connection as soon
+    // as the final queued send lands (or aborts), so nothing retains FNw
+    // for the 10 s close-drain budget (#108).
+    if C.FInFlightCount = 0 then
+    begin
+      C.CancelDrainTimer;
+      Nw_connection_cancel(C.FNw);
+    end;
     Exit;
   end;
   if AError <> nil then
     C.RemoteClosed
-  else if Assigned(C.FTransport.OnSendReady) then
-    try
-      C.FTransport.OnSendReady(C);
-    except
-      C.RemoteClosed; // contained (see the trampolines' header)
-    end;
+  else if (C.FSendBlocked or C.ObserveDrain) and
+    ((C.FInFlightCount = 0) or
+     ((C.FInFlightCount < NwSendSlots) and
+      (C.FInFlightBytes < NwMaxInFlightBytes))) then
+  begin
+    C.FSendBlocked := False;
+    if Assigned(C.FTransport.OnSendReady) then
+      try
+        C.FTransport.OnSendReady(C);
+      except
+        C.RemoteClosed; // contained (see the trampolines' header)
+      end;
+  end;
 end;
 
 procedure PostInvoke(ABlock: PWSBlock); cdecl;
@@ -536,12 +616,16 @@ procedure NewConnInvoke(ABlock: PWSBlock; ANwConn: Pointer); cdecl;
 var
   T: TWSNetworkFrameworkTransport;
   C: TWSNwConn;
+  Ep: Pointer;
+  AddrCStr: PAnsiChar;
+  AddrStr: string;
+  Id: NativeUInt;
 begin
   EnsureThreadInit;
   T := TWSNetworkFrameworkTransport(ABlock^.Ctx);
   // Refuse connections while stopping — or before Open, when no session
   // events are wired and an accepted connection could never progress.
-  if T.FStopping or (not T.FOpen) then
+  if (InterLockedExchangeAdd(T.FStopping, 0) <> 0) or (not T.FOpen) then
   begin
     Nw_connection_cancel(ANwConn);
     Exit;
@@ -549,13 +633,34 @@ begin
   // FOpen seen True: the handler writes published before it (see Open)
   // are visible to everything this connection runs.
   ReadBarrier;
+  Id := T.AllocateId;
+  if Id = 0 then
+  begin
+    Nw_connection_cancel(ANwConn);
+    Exit;
+  end;
   Nw_retain(ANwConn);
   C := TWSNwConn.Create;
+  C.FLiveIndex := -1;
   C.FTransport := T;
   C.FNw := ANwConn;
   C.FQueue := Dispatch_queue_create('org.duetto.conn', nil);
-  Inc(T.FNextId);
-  C.Id := T.FNextId;
+  Ep := Nw_connection_copy_endpoint(ANwConn);
+  if Ep <> nil then
+  begin
+    AddrCStr := Nw_endpoint_copy_address_string(Ep);
+    if AddrCStr <> nil then
+    begin
+      AddrStr := string(AddrCStr);
+      C_free(AddrCStr);
+      if Copy(LowerCase(AddrStr), 1, 7) = '::ffff:' then
+        AddrStr := Copy(AddrStr, 8, MaxInt);
+      C.PeerAddress := AddrStr;
+    end;
+    C.PeerPort := Nw_endpoint_get_port(Ep);
+    Nw_release(Ep);
+  end;
+  C.Id := Id;
   InterLockedIncrement(T.FActive);
   // Contained (see the trampolines' header): an accept the session
   // could not take is refused like one over the connection cap. Only
@@ -566,7 +671,7 @@ begin
   except
     C.SubmitClose;
   end;
-  if C.FDead then
+  if C.IsDead then
   begin
     // Refused inside OnAccept (the session's connection cap). The
     // cancel SubmitClose issued landed before set_queue/start, and a
@@ -576,9 +681,11 @@ begin
     Exit;
   end;
   Nw_connection_set_queue(ANwConn, C.FQueue);
+  Nw_connection_set_state_changed_handler(ANwConn,
+    MakeBlock(C.FStateBlock, @ConnStateInvoke, C));
   // Publishing to the live table is what makes the connection reachable
   // from SubmitPost, so it happens LAST — after OnAccept has returned
-  // and after set_queue has landed. Both halves matter:
+  // and after set_queue has landed. The order matters:
   //   - OnAccept runs here, on the LISTENER queue. A post that found
   //     the connection while OnAccept was still running would dispatch
   //     onto FQueue and execute beside it, breaking the per-connection
@@ -586,46 +693,89 @@ begin
   //   - Before set_queue, FQueue is not yet the connection's execution
   //     context at all — dispatching there would serialize against
   //     nothing.
+  //   - A clock post can cancel immediately. Install the cancellation
+  //     handler first and keep the table locked through start. Without
+  //     the cancelled state, Shutdown cannot retire this connection.
   // Posts issued before this point are therefore silently dropped. The
   // SubmitPost contract permits that ("connection already gone"), and
   // no session-API caller can reach the window: user code first sees a
   // connection reference in OnOpen, which runs from OnData on this
   // connection's own queue, strictly after everything here.
   //
-  T.LiveTrack(C);
-  Nw_connection_set_state_changed_handler(ANwConn,
-    MakeBlock(C.FStateBlock, @ConnStateInvoke, C));
-  Nw_connection_start(ANwConn);
+  {$ifdef DUETTO_TRANSPORT_TEST}
+  if Assigned(T.BeforePublish) then T.BeforePublish;
+  {$endif}
+  T.StartAndTrack(C);
 end;
 
 // ---------------------------------------------------------------------------
 // TWSNwConn
 // ---------------------------------------------------------------------------
 
+function TWSNwConn.IsDead: Boolean;
+begin
+  Result := InterLockedExchangeAdd(FDead, 0) <> 0;
+end;
+
+procedure TWSNwConn.MarkDead;
+begin
+  InterLockedExchange(FDead, 1);
+end;
+
+function TWSNwConn.IsClosedNotified: Boolean;
+begin
+  Result := InterLockedExchangeAdd(FClosedNotified, 0) <> 0;
+end;
+
+function TWSNwConn.ClaimCloseNotify: Boolean;
+begin
+  Result := InterLockedExchange(FClosedNotified, 1) = 0;
+end;
+
 procedure TWSNwConn.ArmReceive;
 begin
-  Nw_connection_receive(FNw, 1, High(UInt32),
+  Nw_connection_receive(FNw, 1, NwMaxReceiveLen,
     MakeBlock(FRecvBlock, @RecvInvoke, Self));
 end;
 
-// A close is waiting behind an in-flight send: bound the wait. The
-// timer runs on this connection's queue, serialized with everything
-// else here, and captures only the retained nw_connection.
+// A close is waiting behind in-flight send(s): bound the wait with a
+// cancellable dispatch timer on this connection's queue so a normal
+// close cancels it immediately in SendInvoke instead of retaining FNw
+// and FQueue for the full drain deadline (#108).
 procedure TWSNwConn.ArmDrainDeadline;
 var
-  D: PWSNwDrainTimer;
+  Timer: Pointer;
 begin
-  New(D);
-  Nw_retain(FNw);
-  D^.Nw := FNw;
-  Dispatch_after(Dispatch_time(0, FTransport.FDrainDeadlineMs * NsPerMs),
-    FQueue, MakeBlock(D^.Block, @DrainTimerInvoke, D));
+  if FDrainTimer <> nil then Exit;
+  Timer := Dispatch_source_create(DispatchSourceTypeTimer, 0, 0, FQueue);
+  if Timer = nil then
+  begin
+    Nw_connection_force_cancel(FNw);
+    Exit;
+  end;
+  FDrainTimer := Timer;
+  Dispatch_source_set_timer(Timer,
+    Dispatch_time(0, FTransport.FDrainDeadlineMs * NsPerMs),
+    DISPATCH_TIME_FOREVER, 10 * NsPerMs);
+  Dispatch_source_set_event_handler(Timer,
+    MakeBlock(FDrainTimerBlock, @DrainTimerInvoke, Self));
+  Dispatch_resume(Timer);
+end;
+
+procedure TWSNwConn.CancelDrainTimer;
+var
+  Timer: Pointer;
+begin
+  Timer := FDrainTimer;
+  if Timer = nil then Exit;
+  FDrainTimer := nil;
+  Dispatch_source_cancel(Timer);
+  Dispatch_release(Timer);
 end;
 
 procedure TWSNwConn.RemoteClosed;
 begin
-  if FClosedNotified or FDead then Exit;
-  FClosedNotified := True;
+  if IsDead or (not ClaimCloseNotify) then Exit;
   // The nw side is torn down even if OnClosed raises: without the
   // cancel, the cancelled state (which frees this object) never comes.
   // The exception itself is contained, so RemoteClosed never raises —
@@ -639,37 +789,115 @@ begin
   // A send still in flight performs the cancel from its completion
   // instead (no need to abort the final bytes; cancel is idempotent)
   // — within the drain budget.
-  FDead := True;
-  if FInFlight then
+  MarkDead;
+  if FInFlightCount > 0 then
     ArmDrainDeadline
   else
     Nw_connection_cancel(FNw);
 end;
 
+function TWSNwConn.PendingBytes: NativeInt;
+begin
+  Result := FInFlightBytes;
+end;
+
+function TWSNwConn.AllocSendSlot(ALen: NativeInt): Integer;
+var
+  I: Integer;
+begin
+  // Always admit at least one send of any size when idle so a large
+  // message never deadlocks; otherwise pipeline up to NwSendSlots sends
+  // within NwMaxInFlightBytes.
+  if (FInFlightCount > 0) and
+     ((FInFlightCount >= NwSendSlots) or
+      (FInFlightBytes + ALen > NwMaxInFlightBytes)) then
+  begin
+    FSendBlocked := True;
+    Exit(-1);
+  end;
+  for I := 0 to NwSendSlots - 1 do
+    if (FSendUsedMask and (Byte(1) shl I)) = 0 then
+      Exit(I);
+  FSendBlocked := True;
+  Result := -1;
+end;
+
+procedure TWSNwConn.SendOnSlot(ASlotIdx: Integer; AData: Pointer;
+  ALen: NativeInt);
+begin
+  FSendUsedMask := FSendUsedMask or (Byte(1) shl ASlotIdx);
+  Inc(FInFlightCount);
+  Inc(FInFlightBytes, ALen);
+  FSendSlots[ASlotIdx].Conn := Self;
+  FSendSlots[ASlotIdx].Bytes := ALen;
+  FSendSlots[ASlotIdx].SlotIndex := Byte(ASlotIdx);
+  Nw_connection_send(FNw, AData, CtxDefaultStream, False,
+    MakeBlock(FSendSlots[ASlotIdx].Block, @SendInvoke, @FSendSlots[ASlotIdx]));
+end;
+
 function TWSNwConn.SubmitSend(P: PByte; ALen: NativeInt): NativeInt;
 var
+  SlotIdx: Integer;
   Data: Pointer;
 begin
-  if FDead or FClosedNotified then Exit(-1);
-  if FInFlight then Exit(0); // backpressure: OnSendReady re-offers
-  // Default destructor copies the buffer — the protocol's out queue may
-  // move under an async send. Zero-copy here is a measured follow-up.
+  if IsDead or IsClosedNotified then Exit(-1);
+  if ALen <= 0 then Exit(0);
+  SlotIdx := AllocSendSlot(ALen);
+  if SlotIdx < 0 then Exit(0); // backpressure: OnSendReady re-offers
   Data := Dispatch_data_create(P, ALen, nil, nil);
-  FInFlight := True;
-  Nw_connection_send(FNw, Data, CtxDefaultStream, False,
-    MakeBlock(FSendBlock, @SendInvoke, Self));
+  SendOnSlot(SlotIdx, Data, ALen);
   Dispatch_release(Data);
   Result := ALen;
 end;
 
+function TWSNwConn.SupportsGather: Boolean;
+begin
+  Result := True;
+end;
+
+function TWSNwConn.SubmitSendV(AFirst: PByte; AFirstLen: NativeInt;
+  ASecond: PByte; ASecondLen: NativeInt): NativeInt;
+var
+  Total: NativeInt;
+  SlotIdx: Integer;
+  Buf: PByte;
+  Data: Pointer;
+begin
+  if IsDead or IsClosedNotified then Exit(-1);
+  Total := AFirstLen + ASecondLen;
+  if Total <= 0 then Exit(0);
+  SlotIdx := AllocSendSlot(Total);
+  if SlotIdx < 0 then Exit(0);
+  // Single allocation and single copy: libdispatch owns Buf via free().
+  Buf := C_malloc(NativeUInt(Total));
+  if Buf = nil then
+  begin
+    // Only defer via FSendBlocked when an in-flight completion will fire
+    // OnSendReady; with nothing in flight, returning 0 would wedge forever.
+    if FInFlightCount > 0 then
+    begin
+      FSendBlocked := True;
+      Exit(0);
+    end;
+    Exit(-1);
+  end;
+  if AFirstLen > 0 then Move(AFirst^, Buf^, AFirstLen);
+  if ASecondLen > 0 then Move(ASecond^, (Buf + AFirstLen)^, ASecondLen);
+  Data := Dispatch_data_create(Buf, NativeUInt(Total), nil,
+    DispatchDataDestructorFree);
+  SendOnSlot(SlotIdx, Data, Total);
+  Dispatch_release(Data);
+  Result := Total;
+end;
+
 procedure TWSNwConn.SubmitClose;
 begin
-  if FDead then Exit;
-  FDead := True;
+  if IsDead then Exit;
+  MarkDead;
   // A send still in flight carries the final bytes (typically the close
   // frame) — the send completion performs the deferred cancel, unless
   // the peer stops reading first and the drain deadline does it.
-  if FInFlight then
+  if FInFlightCount > 0 then
   begin
     ArmDrainDeadline;
     Exit;
@@ -683,12 +911,80 @@ end;
 // TWSNetworkFrameworkTransport
 // ---------------------------------------------------------------------------
 
-constructor TWSNetworkFrameworkTransport.Create(APort: Word;
-  const ATls: TWSTransportTls; const ABindAddress: string);
+procedure TWSNetworkFrameworkTransport.StartListener(APort: Word);
 var
-  Bind: TWSBindAddress;
   TlsBlock, Endpoint: Pointer;
   PortStr, HostStr: AnsiString;
+begin
+  if FTlsEnabled then
+    TlsBlock := MakeBlock(FTlsBlock, @TlsConfigInvoke, Self)
+  else
+    TlsBlock := CfgDisableProtocol;
+
+  FParams := Nw_parameters_create_secure_tcp(TlsBlock,
+    MakeBlock(FTcpBlock, @TcpConfigInvoke, Self));
+  Nw_parameters_set_reuse_local_address(FParams, True);
+
+  PortStr := AnsiString(IntToStr(APort));
+  if FBind.Family = wbfAny then
+    FListener := Nw_listener_create_with_port(PAnsiChar(PortStr), FParams)
+  else
+  begin
+    // A specific interface: pin the listener's local endpoint. The
+    // literal was validated in Create, so nw_endpoint_create_host gets an
+    // address it can use without resolution. The parameters retain the
+    // endpoint; our reference goes straight back.
+    HostStr := AnsiString(FBind.Text);
+    Endpoint := Nw_endpoint_create_host(PAnsiChar(HostStr), PAnsiChar(PortStr));
+    if Endpoint = nil then
+      raise Exception.CreateFmt('nw_endpoint_create_host failed for %s',
+        [FBind.Text]);
+    Nw_parameters_set_local_endpoint(FParams, Endpoint);
+    Nw_release(Endpoint);
+    FListener := Nw_listener_create(FParams);
+  end;
+  if FListener = nil then
+    raise Exception.Create('nw_listener_create failed');
+  FListenerState := 0;
+  Nw_listener_set_queue(FListener, FListenerQueue);
+  Nw_listener_set_state_changed_handler(FListener,
+    MakeBlock(FListenerStateBlock, @ListenerStateInvoke, Self));
+  Nw_listener_set_new_connection_handler(FListener,
+    MakeBlock(FNewConnBlock, @NewConnInvoke, Self));
+  Nw_listener_start(FListener);
+
+  Dispatch_semaphore_wait(FReadySem,
+    Dispatch_time(0, ListenerReadyTimeoutSeconds * NsPerSecond));
+  if FListenerState <> NW_LISTENER_STATE_READY then
+  begin
+    if FBind.Family = wbfAny then
+      raise Exception.CreateFmt('listener failed to bind port %d', [APort]);
+    raise Exception.CreateFmt('listener failed to bind %s port %d',
+      [FBind.Text, APort]);
+  end;
+end;
+
+procedure TWSNetworkFrameworkTransport.CancelListener;
+begin
+  if FListener = nil then Exit;
+  Nw_listener_cancel(FListener);
+  // Wait until the cancelled state has actually landed: returning
+  // early would let a late listener callback touch freed state.
+  // nw guarantees delivery of the cancelled state after cancel.
+  while FListenerState <> NW_LISTENER_STATE_CANCELLED do
+    Dispatch_semaphore_wait(FListenerDoneSem,
+      Dispatch_time(0, DrainPollMs * NsPerMs));
+  Nw_release(FListener);
+  FListener := nil;
+  if FParams <> nil then
+  begin
+    Nw_release(FParams);
+    FParams := nil;
+  end;
+end;
+
+constructor TWSNetworkFrameworkTransport.Create(APort: Word;
+  const ATls: TWSTransportTls; const ABindAddress: string);
 begin
   inherited Create;
   // GCD callbacks allocate on their own threads; the heap must already
@@ -701,61 +997,20 @@ begin
   FDrainSem := Dispatch_semaphore_create(0);
   FListenerDoneSem := Dispatch_semaphore_create(0);
   FLiveLock := TCriticalSection.Create;
+  FReloadLock := TCriticalSection.Create;
   FListenerQueue := Dispatch_queue_create('org.duetto.listener', nil);
 
   // Validated before any nw object exists (but after the semaphores and
   // the lock, which the destructor releases unconditionally): a bad
   // literal fails the constructor with nothing else to unwind.
-  Bind := WSParseBindAddress(ABindAddress);
+  FBind := WSParseBindAddress(ABindAddress);
+  FTlsEnabled := ATls.Enabled;
 
-  if ATls.Enabled then
-  begin
-    LoadIdentity(ATls.Pkcs12Path, ATls.Pkcs12Passphrase);
-    TlsBlock := MakeBlock(FTlsBlock, @TlsConfigInvoke, Self);
-  end
-  else
-    TlsBlock := CfgDisableProtocol;
+  if FTlsEnabled then
+    LoadIdentity(ATls.Pkcs12Path, ATls.Pkcs12Passphrase,
+      FTlsIdentity, FTempKeychain);
 
-  FParams := Nw_parameters_create_secure_tcp(TlsBlock,
-    MakeBlock(FTcpBlock, @TcpConfigInvoke, Self));
-  Nw_parameters_set_reuse_local_address(FParams, True);
-
-  PortStr := AnsiString(IntToStr(APort));
-  if Bind.Family = wbfAny then
-    FListener := Nw_listener_create_with_port(PAnsiChar(PortStr), FParams)
-  else
-  begin
-    // A specific interface: pin the listener's local endpoint. The
-    // literal was validated above, so nw_endpoint_create_host gets an
-    // address it can use without resolution. The parameters retain the
-    // endpoint; our reference goes straight back.
-    HostStr := AnsiString(Bind.Text);
-    Endpoint := Nw_endpoint_create_host(PAnsiChar(HostStr), PAnsiChar(PortStr));
-    if Endpoint = nil then
-      raise Exception.CreateFmt('nw_endpoint_create_host failed for %s',
-        [Bind.Text]);
-    Nw_parameters_set_local_endpoint(FParams, Endpoint);
-    Nw_release(Endpoint);
-    FListener := Nw_listener_create(FParams);
-  end;
-  if FListener = nil then
-    raise Exception.Create('nw_listener_create failed');
-  Nw_listener_set_queue(FListener, FListenerQueue);
-  Nw_listener_set_state_changed_handler(FListener,
-    MakeBlock(FListenerStateBlock, @ListenerStateInvoke, Self));
-  Nw_listener_set_new_connection_handler(FListener,
-    MakeBlock(FNewConnBlock, @NewConnInvoke, Self));
-  Nw_listener_start(FListener);
-
-  Dispatch_semaphore_wait(FReadySem,
-    Dispatch_time(0, ListenerReadyTimeoutSeconds * NsPerSecond));
-  if FListenerState <> NW_LISTENER_STATE_READY then
-  begin
-    if Bind.Family = wbfAny then
-      raise Exception.CreateFmt('listener failed to bind port %d', [APort]);
-    raise Exception.CreateFmt('listener failed to bind %s port %d',
-      [Bind.Text, APort]);
-  end;
+  StartListener(APort);
 end;
 
 destructor TWSNetworkFrameworkTransport.Destroy;
@@ -774,6 +1029,7 @@ begin
   Dispatch_release(FReadySem);
   Dispatch_release(FDrainSem);
   Dispatch_release(FListenerDoneSem);
+  FReloadLock.Free;
   FLiveLock.Free;
   inherited;
 end;
@@ -788,18 +1044,14 @@ procedure TWSNetworkFrameworkTransport.Shutdown;
 var
   I: Integer;
 begin
-  if FShutdownDone then Exit;
-  FShutdownDone := True;
-  FStopping := True;
-  if FListener <> nil then
-  begin
-    Nw_listener_cancel(FListener);
-    // Wait until the cancelled state has actually landed: returning
-    // early would let a late listener callback touch freed state.
-    // nw guarantees delivery of the cancelled state after cancel.
-    while FListenerState <> NW_LISTENER_STATE_CANCELLED do
-      Dispatch_semaphore_wait(FListenerDoneSem,
-        Dispatch_time(0, DrainPollMs * NsPerMs));
+  FReloadLock.Acquire;
+  try
+    if FShutdownDone then Exit;
+    FShutdownDone := True;
+    InterLockedExchange(FStopping, 1);
+    CancelListener;
+  finally
+    FReloadLock.Release;
   end;
   // Cancel under the live lock: a connection whose peer hangs up at
   // this very moment runs ConnFinalized on its own queue, and that
@@ -813,7 +1065,13 @@ begin
   FLiveLock.Acquire;
   try
     for I := 0 to FLiveCount - 1 do
+    begin
+      // Mark doomed atomically before force-cancel so Shutdown stays silent
+      // across all three transports (#47); TWSServer.Destroy fires OnClientClose.
+      FLive[I].MarkDead;
+      FLive[I].ClaimCloseNotify;
       Nw_connection_force_cancel(FLive[I].FNw);
+    end;
   finally
     FLiveLock.Release;
   end;
@@ -839,6 +1097,19 @@ begin
   Dispatch_release(Sem);
 end;
 
+function TWSNetworkFrameworkTransport.PostTargetReady(AConnId: NativeUInt): Boolean;
+begin
+  FLiveLock.Acquire;
+  try
+    Result := FindLiveById(AConnId) <> nil;
+    {$ifdef DUETTO_TRANSPORT_TEST}
+    if not Result and Assigned(UnpublishedClock) then UnpublishedClock;
+    {$endif}
+  finally
+    FLiveLock.Release;
+  end;
+end;
+
 procedure TWSNetworkFrameworkTransport.SubmitPost(AConnId: NativeUInt;
   AData: Pointer);
 var
@@ -849,7 +1120,7 @@ begin
   // post that already passed it; PostDone runs on every path.
   InterLockedIncrement(FPostsPending);
   C := nil;
-  if not FStopping then
+  if InterLockedExchangeAdd(FStopping, 0) = 0 then
   begin
     FLiveLock.Acquire;
     try
@@ -883,6 +1154,8 @@ procedure TWSNetworkFrameworkTransport.ConnFinalized(AConn: TWSNwConn);
 var
   Sem: Pointer;
 begin
+  AConn.CancelDrainTimer;
+  Nw_connection_set_state_changed_handler(AConn.FNw, nil);
   LiveUntrack(AConn);
   Nw_release(AConn.FNw);
   Dispatch_release(AConn.FQueue);
@@ -907,25 +1180,26 @@ end;
 function TWSNetworkFrameworkTransport.FindLiveById(
   AConnId: NativeUInt): TWSNwConn;
 var
-  I: Integer;
+  C: TWSNwConn;
 begin
-  Result := nil;
-  for I := 0 to FLiveCount - 1 do
-    if FLive[I].Id = AConnId then
-    begin
-      if not FLive[I].FDead then Result := FLive[I];
-      Break;
-    end;
+  C := TWSNwConn(FById.Find(AConnId));
+  if (C <> nil) and (not C.IsDead) then
+    Result := C
+  else
+    Result := nil;
 end;
 
-procedure TWSNetworkFrameworkTransport.LiveTrack(AConn: TWSNwConn);
+procedure TWSNetworkFrameworkTransport.StartAndTrack(AConn: TWSNwConn);
 begin
   FLiveLock.Acquire;
   try
     if FLiveCount = Length(FLive) then
       SetLength(FLive, FLiveCount + LiveTableGrowth);
     FLive[FLiveCount] := AConn;
+    AConn.FLiveIndex := FLiveCount;
     Inc(FLiveCount);
+    FById.Put(AConn.Id, AConn);
+    Nw_connection_start(AConn.FNw);
   finally
     FLiveLock.Release;
   end;
@@ -937,21 +1211,123 @@ var
 begin
   FLiveLock.Acquire;
   try
-    for I := 0 to FLiveCount - 1 do
-      if FLive[I] = AConn then
-      begin
-        FLive[I] := FLive[FLiveCount - 1];
-        FLive[FLiveCount - 1] := nil;
-        Dec(FLiveCount);
-        Break;
-      end;
+    FById.Remove(AConn.Id);
+    I := AConn.FLiveIndex;
+    if (I >= 0) and (I < FLiveCount) and (FLive[I] = AConn) then
+    begin
+      FLive[I] := FLive[FLiveCount - 1];
+      FLive[FLiveCount - 1] := nil;
+      if FLive[I] <> nil then
+        FLive[I].FLiveIndex := I;
+      Dec(FLiveCount);
+      AConn.FLiveIndex := -1;
+    end;
   finally
     FLiveLock.Release;
   end;
 end;
 
-procedure TWSNetworkFrameworkTransport.LoadIdentity(const APath,
+procedure SweepStaleKeychains;
+var
+  Dir, Name, PidPart: string;
+  SR: TSearchRec;
+  DashPos, Pid: Integer;
+begin
+  Dir := IncludeTrailingPathDelimiter(GetTempDir);
+  if FindFirst(Dir + 'duetto-tls-*', faAnyFile, SR) = 0 then
+  try
+    repeat
+      if (SR.Attr and faDirectory) <> 0 then Continue;
+      // Filename format: duetto-tls-<pid>-<rand>.keychain
+      Name := Copy(SR.Name, Length('duetto-tls-') + 1, MaxInt);
+      DashPos := Pos('-', Name);
+      if DashPos <= 1 then Continue;
+      PidPart := Copy(Name, 1, DashPos - 1);
+      if not TryStrToInt(PidPart, Pid) then Continue;
+      if (Pid > 0) and (FpKill(Pid, 0) <> 0) and (fpgeterrno = ESysESRCH) then
+        DeleteFile(Dir + SR.Name);
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
+end;
+
+procedure TWSNetworkFrameworkTransport.ReloadTls(const APkcs12Path,
   APassphrase: string);
+var
+  NewIdentity, NewKeychain, OldIdentity, OldKeychain: Pointer;
+begin
+  FReloadLock.Acquire;
+  try
+    if not FTlsEnabled then
+      raise EWSTlsServer.Create('ReloadTls called on a listener without TLS');
+    if FShutdownDone or (InterLockedExchangeAdd(FStopping, 0) <> 0) then
+      raise EWSTlsServer.Create('ReloadTls called after Shutdown');
+    if APkcs12Path = '' then
+      raise EWSTlsServer.Create('ReloadTls needs a PKCS#12 identity path');
+
+    // Load and validate the new identity first: any error leaves the
+    // existing listener and identity untouched.
+    LoadIdentity(APkcs12Path, APassphrase, NewIdentity, NewKeychain);
+    OldIdentity := FTlsIdentity;
+    OldKeychain := FTempKeychain;
+
+    FReloading := True;
+    try
+      // Accepted connections live on their own dispatch queues and keep
+      // serving across listener rotation; only new handshakes pick up the
+      // rotated identity.
+      CancelListener;
+      FTlsIdentity := NewIdentity;
+      FTempKeychain := NewKeychain;
+      try
+        StartListener(Port);
+      except
+        on E: Exception do
+        begin
+          CancelListener;
+          FTlsIdentity := OldIdentity;
+          FTempKeychain := OldKeychain;
+          if NewIdentity <> nil then Nw_release(NewIdentity);
+          if NewKeychain <> nil then
+          begin
+            SecKeychainDelete(NewKeychain);
+            CFRelease(NewKeychain);
+          end;
+          try
+            StartListener(Port);
+          except
+            on RollbackErr: Exception do
+            begin
+              InterLockedExchange(FListenerFailed, 1);
+              InterLockedExchange(FStopping, 1);
+              Dispatch_semaphore_signal(FStopSem);
+              raise EWSTlsServer.CreateFmt(
+                'server TLS reload %s: %s (rollback failed: %s; listener stopped)',
+                [APkcs12Path, E.Message, RollbackErr.Message]);
+            end;
+          end;
+          raise EWSTlsServer.CreateFmt('server TLS reload %s: %s',
+            [APkcs12Path, E.Message]);
+        end;
+      end;
+    finally
+      FReloading := False;
+    end;
+
+    if OldIdentity <> nil then Nw_release(OldIdentity);
+    if OldKeychain <> nil then
+    begin
+      SecKeychainDelete(OldKeychain);
+      CFRelease(OldKeychain);
+    end;
+  finally
+    FReloadLock.Release;
+  end;
+end;
+
+procedure TWSNetworkFrameworkTransport.LoadIdentity(const APath,
+  APassphrase: string; out AIdentity, AKeychain: Pointer);
 var
   FS: TFileStream;
   Bytes: TBytes;
@@ -960,63 +1336,96 @@ var
   Status: Int32;
   KcPath: AnsiString;
   KcPass: AnsiString;
+  RandBuf: array[0..15] of Byte;
+  I: Integer;
+const
+  HexDigits: array[0..15] of AnsiChar = '0123456789abcdef';
 begin
-  FS := TFileStream.Create(APath, fmOpenRead);
+  AIdentity := nil;
+  AKeychain := nil;
   try
-    SetLength(Bytes, FS.Size);
-    if FS.Size > 0 then FS.ReadBuffer(Bytes[0], FS.Size);
-  finally
-    FS.Free;
+    FS := TFileStream.Create(APath, fmOpenRead);
+    try
+      SetLength(Bytes, FS.Size);
+      if FS.Size > 0 then FS.ReadBuffer(Bytes[0], FS.Size);
+    finally
+      FS.Free;
+    end;
+  except
+    on E: Exception do
+      raise EWSTlsServer.CreateFmt('server TLS identity %s: %s',
+        [APath, E.Message]);
   end;
+
+  SweepStaleKeychains;
 
   // Import into a private throwaway keychain owned by this transport.
   // SecPKCS12Import otherwise lands the key in the login keychain with
   // an ACL bound to the importing binary: the next build of the same
   // server would block forever inside the TLS handshake waiting for an
   // authorization prompt no headless process can answer. The keychain
-  // file is deleted in Destroy.
-  KcPath := AnsiString(GetTempFileName(GetTempDir, 'duetto-tls-'));
-  KcPass := 'duetto-transient';
+  // file is deleted in Destroy / ReloadTls (and stale files from crashed
+  // PIDs are swept on startup).
+  C_arc4random_buf(@RandBuf[0], SizeOf(RandBuf));
+  SetLength(KcPass, SizeOf(RandBuf) * 2);
+  for I := 0 to High(RandBuf) do
+  begin
+    KcPass[I * 2 + 1] := HexDigits[RandBuf[I] shr 4];
+    KcPass[I * 2 + 2] := HexDigits[RandBuf[I] and $0F];
+  end;
+  KcPath := AnsiString(IncludeTrailingPathDelimiter(GetTempDir) +
+    'duetto-tls-' + IntToStr(FpGetPid) + '-' + Copy(string(KcPass), 1, 8) +
+    '.keychain');
   Status := SecKeychainCreate(PAnsiChar(KcPath), Length(KcPass),
-    PAnsiChar(KcPass), False, nil, FTempKeychain);
+    PAnsiChar(KcPass), False, nil, AKeychain);
   if Status <> 0 then
-    raise Exception.CreateFmt('temporary keychain creation failed (%d)',
+    raise EWSTlsServer.CreateFmt('temporary keychain creation failed (%d)',
       [Status]);
 
-  CfData := CFDataCreate(nil, @Bytes[0], Length(Bytes));
-  CfPass := CFStringCreateWithCString(nil,
-    PAnsiChar(AnsiString(APassphrase)), CF_STRING_ENCODING_UTF8);
-  Keys[0] := KeyImportPassphrase;
-  Values[0] := CfPass;
-  Keys[1] := KeyImportKeychain;
-  Values[1] := FTempKeychain;
-  CfOpts := CFDictionaryCreate(nil, @Keys[0], @Values[0], 2,
-    DictKeyCallbacks, DictValueCallbacks);
-  Items := nil;
-  Status := SecPKCS12Import(CfData, CfOpts, @Items);
-  CFRelease(CfOpts);
-  CFRelease(CfPass);
-  CFRelease(CfData);
+  try
+    CfData := CFDataCreate(nil, @Bytes[0], Length(Bytes));
+    CfPass := CFStringCreateWithCString(nil,
+      PAnsiChar(AnsiString(APassphrase)), CF_STRING_ENCODING_UTF8);
+    Keys[0] := KeyImportPassphrase;
+    Values[0] := CfPass;
+    Keys[1] := KeyImportKeychain;
+    Values[1] := AKeychain;
+    CfOpts := CFDictionaryCreate(nil, @Keys[0], @Values[0], 2,
+      DictKeyCallbacks, DictValueCallbacks);
+    Items := nil;
+    Status := SecPKCS12Import(CfData, CfOpts, @Items);
+    CFRelease(CfOpts);
+    CFRelease(CfPass);
+    CFRelease(CfData);
 
-  if (Status <> 0) or (Items = nil) or (CFArrayGetCount(Items) = 0) then
-  begin
-    if Items <> nil then CFRelease(Items);
-    raise Exception.CreateFmt('PKCS#12 import failed for %s (status %d)',
-      [APath, Status]);
-  end;
-  Item0 := CFArrayGetValueAtIndex(Items, 0);
-  IdentRef := CFDictionaryGetValue(Item0, KeyImportItemIdentity);
-  if IdentRef = nil then
-  begin
+    if (Status <> 0) or (Items = nil) or (CFArrayGetCount(Items) = 0) then
+    begin
+      if Items <> nil then CFRelease(Items);
+      raise EWSTlsServer.CreateFmt('PKCS#12 import failed for %s (status %d)',
+        [APath, Status]);
+    end;
+    Item0 := CFArrayGetValueAtIndex(Items, 0);
+    IdentRef := CFDictionaryGetValue(Item0, KeyImportItemIdentity);
+    if IdentRef = nil then
+    begin
+      CFRelease(Items);
+      raise EWSTlsServer.CreateFmt('no identity in %s', [APath]);
+    end;
+    CFRetain(IdentRef);
     CFRelease(Items);
-    raise Exception.CreateFmt('no identity in %s', [APath]);
+    AIdentity := Sec_identity_create(IdentRef);
+    CFRelease(IdentRef);
+    if AIdentity = nil then
+      raise EWSTlsServer.Create('sec_identity_create failed');
+  except
+    if AKeychain <> nil then
+    begin
+      SecKeychainDelete(AKeychain);
+      CFRelease(AKeychain);
+      AKeychain := nil;
+    end;
+    raise;
   end;
-  CFRetain(IdentRef);
-  CFRelease(Items);
-  FTlsIdentity := Sec_identity_create(IdentRef);
-  CFRelease(IdentRef);
-  if FTlsIdentity = nil then
-    raise Exception.Create('sec_identity_create failed');
 end;
 
 procedure TWSNetworkFrameworkTransport.Open;
@@ -1030,16 +1439,25 @@ end;
 
 procedure TWSNetworkFrameworkTransport.Run(ATimeoutMs: Integer);
 begin
-  if ATimeoutMs < 0 then
-    Dispatch_semaphore_wait(FStopSem, DISPATCH_TIME_FOREVER)
-  else
-    Dispatch_semaphore_wait(FStopSem,
-      Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
+  // Check FStopping before FListenerFailed: fatal listener callbacks publish
+  // FListenerFailed before FStopping, so observing FStopping guarantees
+  // FListenerFailed is visible and never returns silently on a fatal stop.
+  if RunAllowed then
+  begin
+    if ATimeoutMs < 0 then
+      Dispatch_semaphore_wait(FStopSem, DISPATCH_TIME_FOREVER)
+    else
+      Dispatch_semaphore_wait(FStopSem,
+        Dispatch_time(0, Int64(ATimeoutMs) * NsPerMs));
+  end;
+  CheckIdLimit;
+  if InterLockedExchangeAdd(FListenerFailed, 0) <> 0 then
+    raise EWSTransport.Create('Network.framework listener failed');
 end;
 
 procedure TWSNetworkFrameworkTransport.Stop;
 begin
-  FStopping := True;
+  InterLockedExchange(FStopping, 1);
   Dispatch_semaphore_signal(FStopSem);
 end;
 

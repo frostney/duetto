@@ -8,7 +8,7 @@
 
 program WS.Deflate.Test;
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 uses
   SysUtils,
@@ -26,6 +26,9 @@ type
     procedure TestZeros1M;
     procedure TestChunkedFeed;
     procedure TestIncompressibleSingleFeed;
+    procedure TestCompressToReuse;
+    procedure TestInflaterShrinksAfterLargeMessage;
+    procedure TestBusyThenIdle;
   end;
 
   TDeflateTakeover = class(TTestSuite)
@@ -33,6 +36,7 @@ type
     procedure SetupTests; override;
     procedure TestSharedWindowShrinksRepeats;
     procedure TestNoTakeoverDoesNot;
+    procedure TestFinalBlockAcrossWindow;
   end;
 
   TDeflateDefence = class(TTestSuite)
@@ -351,7 +355,43 @@ begin
   end;
 end;
 
+procedure TDeflateTakeover.TestFinalBlockAcrossWindow;
+const
+  // A final stored block with LEN = 32769, NLEN = 32766. Its last
+  // five bytes cross the ring boundary. The next block refers to them.
+  Header: RawByteString = #1#$01#$80#$FE#$7F;
+  RepeatHello: RawByteString = #$F2#$00#$11#$00#$00;
+var
+  Payload, Encoded, Expected: RawByteString;
+  D: TWSInflater;
+  I: Integer;
+begin
+  Payload := StringOfChar('x', 32764) + 'Hello';
+  Encoded := Header + Payload + RepeatHello;
+  Expected := Payload + 'Hello';
+  D := TWSInflater.Create(15, False, Length(Expected));
+  try
+    // Repeat on one inflater so the second restart also accounts for
+    // the non-zero cursor and the back-reference in the first message.
+    for I := 1 to 2 do
+    begin
+      D.BeginMessage;
+      Expect<Boolean>(D.Feed(@Encoded[1], Length(Encoded))).ToBe(True);
+      Expect<Boolean>(D.Finish).ToBe(True);
+      Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Expected));
+      Expect<Boolean>(CompareMem(D.OutData, @Expected[1], Length(Expected))).ToBe(True);
+    end;
+  finally
+    D.Free;
+  end;
+end;
+
 procedure TDeflateDefence.TestCorruptStream;
+const
+  // Empty stored-block header followed by one partial LEN byte: leaves
+  // bits buffered in the block decoder so Finish must reject it rather
+  // than completing LEN/NLEN with the synthetic 00 00 FF FF tail.
+  PartialStored: array[0..1] of Byte = ($00, $00);
 var
   D: TWSInflater;
   Junk: array[0..15] of Byte;
@@ -363,6 +403,14 @@ begin
   try
     D.BeginMessage;
     OK := D.Feed(@Junk[0], Length(Junk)) and D.Finish;
+    Expect<Boolean>(OK).ToBe(False);
+  finally
+    D.Free;
+  end;
+  D := TWSInflater.Create(15, False, 1 shl 20);
+  try
+    D.BeginMessage;
+    OK := D.Feed(@PartialStored[0], Length(PartialStored)) and D.Finish;
     Expect<Boolean>(OK).ToBe(False);
   finally
     D.Free;
@@ -448,6 +496,117 @@ begin
   end;
 end;
 
+procedure TDeflateRoundTrip.TestCompressToReuse;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  S: AnsiString;
+  OutPtr: PByte;
+  OutLen: NativeInt;
+  I: Integer;
+begin
+  S := 'reusable scratch buffer payload repeated repeated repeated';
+  C := TWSDeflater.Create(15, False);
+  D := TWSInflater.Create(15, False, 1 shl 20);
+  try
+    for I := 1 to 3 do
+    begin
+      Expect<Boolean>(C.CompressTo(@S[1], Length(S), OutPtr, OutLen)).ToBe(True);
+      Expect<Boolean>(OutLen > 0).ToBe(True);
+      D.BeginMessage;
+      Expect<Boolean>(D.Feed(OutPtr, OutLen)).ToBe(True);
+      Expect<Boolean>(D.Finish).ToBe(True);
+      Expect<Integer>(Integer(D.OutSize)).ToBe(Length(S));
+      Expect<Boolean>(CompareMem(@S[1], @D.OutData[0], Length(S))).ToBe(True);
+    end;
+    Expect<Boolean>(C.CompressTo(nil, 0, OutPtr, OutLen)).ToBe(True);
+    Expect<Integer>(Integer(OutLen)).ToBe(1);
+    Expect<Integer>(OutPtr^).ToBe($00);
+  finally
+    C.Free;
+    D.Free;
+  end;
+end;
+
+procedure TDeflateRoundTrip.TestInflaterShrinksAfterLargeMessage;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  Large, Small, Z: TBytes;
+  PeakCap: NativeInt;
+begin
+  SetLength(Large, 1024 * 1024);
+  FillChar(Large[0], Length(Large), $41);
+  SetLength(Small, 16);
+  FillChar(Small[0], Length(Small), $42);
+  C := TWSDeflater.Create(15, False);
+  D := TWSInflater.Create(15, False, 2 * 1024 * 1024);
+  try
+    Expect<Boolean>(C.CompressMessage(@Large[0], Length(Large), Z)).ToBe(True);
+    D.BeginMessage;
+    Expect<Boolean>(D.Feed(@Z[0], Length(Z))).ToBe(True);
+    Expect<Boolean>(D.Finish).ToBe(True);
+    Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Large));
+    PeakCap := Length(D.OutData);
+    Expect<Boolean>(PeakCap >= Length(Large)).ToBe(True);
+
+    // Next BeginMessage must release the oversized spike buffer.
+    D.BeginMessage;
+    Expect<Boolean>(Length(D.OutData) < PeakCap).ToBe(True);
+
+    Expect<Boolean>(C.CompressMessage(@Small[0], Length(Small), Z)).ToBe(True);
+    Expect<Boolean>(D.Feed(@Z[0], Length(Z))).ToBe(True);
+    Expect<Boolean>(D.Finish).ToBe(True);
+    Expect<Integer>(Integer(D.OutSize)).ToBe(Length(Small));
+    Expect<Boolean>(CompareMem(@Small[0], @D.OutData[0], Length(Small))).ToBe(True);
+  finally
+    C.Free;
+    D.Free;
+  end;
+end;
+
+procedure TDeflateRoundTrip.TestBusyThenIdle;
+var
+  C: TWSDeflater;
+  D: TWSInflater;
+  Msg, OutB, Z: TBytes;
+  Capacity: NativeInt;
+  P: PByte;
+  Reset: Boolean;
+begin
+  SetLength(Msg, 600 * 1024);
+  FillChar(Msg[0], Length(Msg), $61);
+  for Reset := False to True do
+  begin
+    C := TWSDeflater.Create(15, Reset);
+    D := TWSInflater.Create(15, Reset, Length(Msg));
+    try
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Capacity := Length(D.OutData);
+      P := @D.OutData[0];
+      D.BeginMessage;
+      Expect<Boolean>((Length(D.OutData) = Capacity) and
+        (@D.OutData[0] = P) and D.HasOversizeScratch).ToBe(True);
+      Expect<Boolean>(C.CompressMessage(@Msg[0], Length(Msg), Z)).ToBe(True);
+      Expect<Boolean>(D.Feed(@Z[0], Length(Z)) and D.Finish).ToBe(True);
+      Expect<Boolean>((D.OutSize = Length(Msg)) and
+        CompareMem(@Msg[0], @D.OutData[0], Length(Msg))).ToBe(True);
+      Expect<Boolean>(C.HasOversizeScratch).ToBe(True);
+      C.TrimScratch;
+      D.TrimScratch;
+      Expect<Boolean>(D.HasOversizeScratch or C.HasOversizeScratch).ToBe(False);
+      Expect<Boolean>(RoundTrip(C, D, Msg, OutB)).ToBe(True);
+      Expect<Boolean>(SameBytes(Msg, OutB)).ToBe(True);
+      D.BeginMessage;
+      Expect<Boolean>(D.HasOversizeScratch).ToBe(False);
+    finally
+      D.Free;
+      C.Free;
+    end;
+  end;
+end;
+
 procedure TDeflateRoundTrip.SetupTests;
 begin
   Test('empty message is #$00 and round-trips',  TestEmptyMessage);
@@ -456,12 +615,16 @@ begin
   Test('1 MB zeros round trip + ratio sanity',   TestZeros1M);
   Test('chunked Feed at every split',            TestChunkedFeed);
   Test('incompressible message in one Feed',     TestIncompressibleSingleFeed);
+  Test('CompressTo reuses buffer across calls',  TestCompressToReuse);
+  Test('inflater shrinks buffer after large message', TestInflaterShrinksAfterLargeMessage);
+  Test('a sustained run retains capacity until idle trim', TestBusyThenIdle);
 end;
 
 procedure TDeflateTakeover.SetupTests;
 begin
   Test('shared window shrinks repeats',          TestSharedWindowShrinksRepeats);
   Test('no_context_takeover resets window',      TestNoTakeoverDoesNot);
+  Test('BFINAL retains history across a window wrap', TestFinalBlockAcrossWindow);
 end;
 
 procedure TDeflateDefence.SetupTests;

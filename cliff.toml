@@ -27,7 +27,7 @@ body = """
   {%- set summary = commit.message | split(pat="\n") | first | trim %}
   - {% if commit.breaking %}**Breaking:** {% endif %}{{ summary }}
   {%- if commit.breaking and commit.breaking_description and commit.breaking_description | trim != summary %}
-  {{ "  — " }}{{ commit.breaking_description | replace(from="\n", to=" ") | trim }}
+  {{ "  — " }}{{ commit.breaking_description | split(pat="\n\n") | first | replace(from="\n", to=" ") | trim }}
   {%- endif %}
 {%- endfor %}
 {% endfor %}\n

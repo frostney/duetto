@@ -15,12 +15,19 @@
    regenerate the changelog (`git-cliff --tag <version> -o CHANGELOG.md`).
    Changelog lands **before** the tag so the tagged commit contains it
    (the `/create-release` skill's ordering). Squash-merge it.
-3. Tag the merge commit `<version>` (annotated, unprefixed) and push
-   the tag. Pushing it triggers
-   [release.yml](../.github/workflows/release.yml), which checks that the
-   tag matches `version` in `lwpt.toml` and publishes the GitHub Release
-   with that version's `CHANGELOG.md` section as its notes. Do not create
-   the Release by hand.
+3. Fetch the merged commit and wait for its **main push** CI run. Before
+   tagging, run `python3 tools/release_gate.py <merge-sha> --tag <version>`
+   with Python 3.11+ and an authenticated GitHub CLI. Supply the full
+   40-character merge SHA. This checks all six platforms, both Linux
+   Autobahn directions and the native macOS suite on that exact commit.
+   A missing, skipped or unsuccessful required result blocks tag creation.
+   The command verifies the manifest and creates the annotated local tag.
+4. Push just that tag with `git push origin refs/tags/<version>`.
+   Consumers can resolve it immediately. The
+   [release workflow](../.github/workflows/release.yml) repeats the CI
+   check on the commit the tag resolves to, verifies the manifest and
+   publishes the GitHub Release with the generated changelog section.
+   Do not create the Release by hand.
 
 If wording in the changelog is wrong, fix the underlying commit message
 convention going forward and regenerate — entries are not hand-edited.
@@ -31,7 +38,7 @@ Downstream lwpt projects depend on duetto in their `lwpt.toml`:
 
 ```toml
 [dependencies]
-duetto = "frostney/duetto@^0.6.0"
+duetto = "frostney/duetto@^0.10.1"
 ```
 
 During the sandbox phase the dependency can also be a local path
@@ -97,12 +104,12 @@ configured server
 - **`TWSTransportTls.HandshakeDeadlineMs`.** Defaults to 10 s. It bounds
   the TLS handshake on epoll and IOCP, and the transport's close drain
   after the session has dropped a connection: TLS connections on epoll,
-  every graceful close on IOCP, any close deferred behind a send on macOS.
-  A peer that stops reading can therefore hold a descriptor for up to
-  `CloseTimeoutMs` plus this value, since this budget starts only once the
-  session has dropped the connection. The exception is an IOCP TLS
-  connection closed while a send is in flight: its drain deadline starts
-  only when that send completes, so that wait has no bound. A plaintext listener on Windows or
+  every graceful close on IOCP (including TLS connections closed while a
+  send is in flight, duetto#99), and any close deferred behind a send on
+  macOS (via a cancellable dispatch source timer, duetto#108). A peer that
+  stops reading can therefore hold a descriptor for up to `CloseTimeoutMs`
+  plus this value, since this budget starts only once the session has
+  dropped the connection. A plaintext listener on Windows or
   macOS sets it by passing a record with `Enabled = False` to the TLS
   constructor overload. The other `TWSTransportTls` fields bound
   per-connection TLS buffers on epoll and IOCP; their defaults are
@@ -111,6 +118,64 @@ configured server
 The 16 KiB request header cap is fixed. A client whose upgrade request
 carries a larger header block, for example through large cookies a proxy
 forwards, gets `431 Request Header Fields Too Large`.
+
+## Resume a paused producer
+
+Within a connection callback, `PendingOutput` includes the protocol queue
+and bytes still held by the transport. A producer can stop at a high
+watermark and request one callback at a lower threshold. In this example
+the producer pauses at 1 MiB and resumes at or below 256 KiB. Each
+callback sends at most 32 frames before yielding the connection.
+
+```pascal
+procedure TFeed.Pump(AConn: TWSConnection);
+var
+  Frame: TBytes;
+  I: Integer;
+begin
+  for I := 1 to 32 do
+  begin
+    if AConn.Proto.CloseSent or not HasFrame then Exit;
+    if (AConn.PendingOutput >= 1024 * 1024) and
+      AConn.NotifyWhenDrained(256 * 1024, Pump) then Exit;
+    Frame := NextFrame;
+    if not AConn.SendBinary(PByte(Frame), Length(Frame)) then Exit;
+  end;
+  if HasFrame then AConn.Post(Pump);
+end;
+```
+
+Start an idle producer from another thread with `Server.Wake(Id, Feed.Pump)`.
+The host owns the frames and decides when to coalesce or drop them. Keep
+the handler alive while a post or drain request is pending.
+
+`NotifyWhenDrained` returns True when it arms a callback. It returns False
+if output is already low, the connection is closing or the request was
+cancelled. A new request replaces the previous one. Pass `nil` with a
+nonnegative threshold to cancel. A negative threshold raises
+`EArgumentOutOfRangeException` and leaves the earlier request in place.
+Delivery runs on the connection's callback context and may arm a new
+request. Closing cancels delivery. A raised exception has the same
+containment as a `Post` callback.
+
+Leave enough headroom for one more frame before `MaxPendingOutput`.
+That limit applies to the protocol queue alone. A drain notification
+describes local buffering and makes no claim about delivery to the peer.
+
+## Compression and idle memory
+
+`wsecho` allocates compression state when a peer negotiates it. This
+keeps setup work out of the first message. For a large mostly idle
+population try `--lazy-deflate`, or set `LazyDeflate := True` before
+opening connections in the server or client. Each direction then pays
+its own allocation cost on first use. Once every peer has sent and
+received compressed data, either mode uses about the same memory.
+See the [Linux measurements](comparison.md#compression-on-linux-arm64).
+
+To disable negotiation altogether, use `wsecho --no-deflate`. Combining
+it with `--lazy-deflate` is an error. `BufferTrimIdleMs` controls the
+quiet window for releasing large scratch buffers in either mode.
+Trimming retains the dictionary required by the next message.
 
 ## Runtime dependencies
 
@@ -122,13 +187,17 @@ Network.framework and IOCP transports are self-contained. Server-side
   from the usual library paths. They ship with any current distribution's
   `openssl` / `libssl3` package; without them the TLS server context
   fails to build at startup.
-- **Windows (IOCP, x64 and win32).** Nothing extra — lwpt 0.7.0's server
+- **Windows (IOCP, x64 and win32).** Nothing extra — lwpt 0.10.0's server
   accept rides SChannel natively, so no OpenSSL DLLs are shipped, loaded,
   or searched for. One behavioural note: SChannel requires the PKCS#12
-  private key in a persisted CNG container, so lwpt imports it under the
-  running user's profile for the context's lifetime and deletes it on
-  release; a hard kill can leave one container behind in
-  `%APPDATA%\Microsoft\Crypto\Keys`.
+  private key in a persisted CNG container, so lwpt imports the bundle
+  under the running user's profile for the context's lifetime and deletes
+  what it imported on release. It also adds the bundle's intermediates to
+  the user's Intermediate Certification Authorities store, so SChannel
+  sends the full chain, and withdraws them on release. A hard kill can
+  leave a container per keyed certificate in the bundle behind in
+  `%APPDATA%\Microsoft\Crypto\Keys`, and those intermediates in the
+  user's store.
 - **macOS (Network.framework).** Nothing extra — TLS terminates inside
   the platform stack.
 
@@ -147,8 +216,11 @@ safe shape:
 ```
 
 - `--bind` takes one IPv4 or IPv6 literal (`127.0.0.1`, `::1`, no
-  brackets) and listens only there; without it `wsecho` listens on every
-  interface. Hostnames are refused, never resolved.
+  brackets) and listens only there; hostnames are refused, never resolved.
+  Without `--bind` (empty bind address `''`), macOS (`Network.framework`)
+  listens dual-stack while Linux (`epoll`) and Windows (`IOCP`) bind IPv4
+  only (`0.0.0.0`). On Linux, binding `::` sets `IPV6_V6ONLY=1` (matching
+  Windows IOCP), so IPv4 clients cannot reach a `::` listener on Linux.
 - `--pkcs12-pass-file` reads the passphrase from a file, minus one
   trailing newline, so a file written by `echo` works. Create it
   readable by the service user only from the start:
@@ -173,3 +245,24 @@ safe shape:
 - The two passphrase flags are mutually exclusive, and either one
   overrides `WSECHO_PKCS12_PASS`. Any passphrase source without
   `--pkcs12` is refused rather than served as plaintext.
+
+### Live certificate rotation (`ReloadTls` / `SIGHUP`)
+
+`TWSServer.ReloadTls(const APkcs12Path, APassphrase: string)` rotates the
+TLS identity on a running `wss://` listener from any thread without
+dropping active connections (duetto#82):
+
+- **Validation before swap.** The new PKCS#12 bundle and passphrase are
+  loaded and validated first. If loading fails (bad passphrase, corrupt or
+  missing file, plaintext server), `ReloadTls` raises `EWSTlsServer` and
+  leaves the existing certificate active.
+- **Transport behavior.** On Linux (epoll) and Windows (IOCP), lwpt's
+  `TTransportSecurityServerContext.Reload` swaps the server context in
+  place for subsequent handshakes. On macOS (Network.framework), a new
+  `nw_listener` is created with the refreshed `SecIdentity` while existing
+  connections stay open on their dispatch queues.
+- **`wsecho` on Unix.** Sending `SIGHUP` (`kill -HUP <pid>`) to a TLS
+  `wsecho` process reloads the configured `--pkcs12` bundle and passphrase
+  source in place and logs the outcome. Windows has no `SIGHUP` signal
+  trigger; Windows servers invoke `TWSServer.ReloadTls` directly from
+  their own admin endpoint or file watcher.

@@ -2,6 +2,84 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.10.1] - 2026-12-16
+
+### Bug Fixes
+
+- verify Pong payload and post-ping echo, and sweep upgrade close splits (#150)
+
+## [0.10.0] - 2026-12-16
+
+### Bug Fixes
+
+- handle BFINAL deflate blocks, UTF-8 close reasons, and RFC negotiation details (#140)
+
+### Internal
+
+- split client compression subgroups per process to prevent wstest OOM (#147)
+- install LWPT with the shared release action (#145)
+- synchronize server bad-close probe before reading flags (#143)
+- split server compression subgroups per process to prevent wstest OOM (#141)
+- enforce conformance and release gates and validate wsecho startup (#139)
+- publish the weekly skills refresh as the skills App so its pull request checks run (#136)
+- refresh project Agent Skills and move the weekly refresh to known-good-route 8ee85dc (#135)
+
+### New Features
+
+- harden transport lifecycle invariants and add output drain notifications (#144)
+- unify upgrade close handling, expose peer close status, and add OnFragment (#142)
+- enforce TLS handshake deadlines and fix connection timing and Windows TLS coverage (#138)
+
+### Performance
+
+- verify ordered benchmark input, trim idle codec scratch, and add LazyDeflate (#146)
+
+## [0.9.0] - 2026-12-02
+
+### Bug Fixes
+
+- reject mid-fragment data sends and oversize control payloads (#129)
+- add hysteresis and idle trim to >512 KiB buffer shrink (#130)
+- poll inbound socket before idle timeout close (#101) (#128)
+- guard TlsRead against SIGPIPE on Linux (#79) (#127)
+- **Breaking:** 0.8.0 post-release audit cleanup and CI stability (#131)
+  — Run now raises EWSTransport (sticky) on fatal reactor or listener failure across all three transports; server AddHeader/ResponseHeaders now reject reserved headers and duplicate non-Set-Cookie headers (returning 403 on bad ResponseHeaders); client AddHeader rejects duplicate names, ASCII control chars, Content-Length and Transfer-Encoding; conflicting TlsOptions (CaFile with TrustAnchorsPem, or ClientPkcs12Path with ClientPkcs12) raise; and client subprotocol negotiation rejects unoffered Sec-WebSocket-Protocol responses (introduced in 0.8.0).
+
+## [0.8.0] - 2026-12-01
+
+### Documentation
+
+- update architecture, benchmarks, deployment, and ADRs for 0.8.0 (#125)
+
+### New Features
+
+- Happy Eyeballs v2, custom headers/subprotocols, TlsOptions, fragments, Linux SIGPIPE shield (#124)
+- PeerAddress, Ping, subprotocol/101 headers, streaming fragments, ReloadTls (#123)
+- ID-safe Post, coalesced Wake, PendingOutput, O(1) ConnMap (#121)
+
+### Performance
+
+- macOS #108/gather/pipeline, IOCP pools/GQCSEx/#99, epoll #101/#48/#47 (#122)
+- fast UTF-8/masking, buffer shrink, idle sweeper, WS.Shared.inc (#119)
+
+## [0.7.0] - 2026-11-27
+
+### Bug Fixes
+
+- stop macOS serving connections before your handlers are set (#111)
+
+### Documentation
+
+- import AGENTS.md through a regular CLAUDE.md (#112)
+
+### Internal
+
+- take httpclient, testing and cli from lwpt 0.10.0 (#117)
+- refresh project Agent Skills (#109)
+- builds use lwpt 0.8.0 and its v4 lockfile (#110)
+- take the wsinterop battery out of analysis scope and lower the file ceilings (#105)
+- add grilling, domain-modeling and codebase-design (#96)
+
 ## [0.6.0] - 2026-10-04
 
 ### Bug Fixes

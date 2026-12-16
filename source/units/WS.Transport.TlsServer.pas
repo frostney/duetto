@@ -60,7 +60,7 @@ unit WS.Transport.TlsServer;
 // same partial-accept contract WS.Transport already publishes, which is
 // why the session layer above needs no changes for TLS.
 //
-// One lwpt subtlety drives the FWriteRetry state:
+// One lwpt subtlety drives the FRetryBytes count:
 // TransportSecurityServerWrite copies the WHOLE offer into an internal
 // retry buffer before encrypting, and demands that an incomplete write
 // be resumed with a nil/zero-length buffer. So a short encrypt still
@@ -76,7 +76,7 @@ unit WS.Transport.TlsServer;
 // checks DeadlineExpired from its event loop; the budget is enforced
 // inside Ingest.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -188,7 +188,7 @@ type
     FOnPlaintext: TWSTlsPlaintextEvent;
     FOnCiphertext: TWSTlsCiphertextEvent;
     FHandshakeDone: Boolean;
-    FWriteRetry: Boolean;
+    FRetryBytes: Integer;
     FCloseNotifyQueued: Boolean;
     FDead: Boolean;
     FPeerClosed: Boolean;
@@ -258,6 +258,11 @@ type
     // behind and the one that needs a self-posted carrier.
     function PendingCiphertext: NativeInt;
 
+    // Buffered ciphertext plus the offer lwpt still owns for retry.
+    // For producer accounting only. A retry alone cannot complete a
+    // socket write, so the pump still uses PendingCiphertext.
+    function PendingOutput: NativeInt;
+
     // True when the most recent pump handed the wire ciphertext to move.
     // False after a pump means the engine offered the socket nothing —
     // a write retry parked on tssWantRead (it needs INPUT, not a
@@ -284,6 +289,13 @@ function WSTlsResolvePolicy(const ATls: TWSTransportTls): TWSTlsPolicy;
 // accepted connection begins against it.
 function WSTlsCreateServerContext(const ATls: TWSTransportTls;
   const APolicy: TWSTlsPolicy): TTransportSecurityServerContext;
+
+// Thread-safe certificate rotation on an existing server context (#82).
+// Raises EWSTlsServer on nil context, empty path, or invalid PKCS#12
+// (leaving the existing snapshot serving).
+procedure WSTlsReloadServerContext(
+  const AContext: TTransportSecurityServerContext;
+  const APkcs12Path, APassphrase: string);
 
 implementation
 
@@ -444,6 +456,23 @@ begin
   end;
 end;
 
+procedure WSTlsReloadServerContext(
+  const AContext: TTransportSecurityServerContext;
+  const APkcs12Path, APassphrase: string);
+begin
+  if AContext = nil then
+    raise EWSTlsServer.Create('ReloadTls called on a listener without TLS');
+  if APkcs12Path = '' then
+    raise EWSTlsServer.Create('ReloadTls needs a PKCS#12 identity path');
+  try
+    AContext.Reload(APkcs12Path, UnicodeString(APassphrase));
+  except
+    on E: Exception do
+      raise EWSTlsServer.CreateFmt('server TLS reload %s: %s',
+        [APkcs12Path, E.Message]);
+  end;
+end;
+
 { TWSTlsServerSession }
 
 constructor TWSTlsServerSession.Create(
@@ -500,7 +529,7 @@ begin
   // this side can hand the wire will advance it — only feeding the
   // peer's records into lwpt's read BIO does, which happens when intake
   // is allowed to run.
-  Result := (not FDead) and FWriteRetry and
+  Result := (not FDead) and (FRetryBytes > 0) and
     (TransportSecurityPendingCiphertext(FConn) = 0);
 end;
 
@@ -531,7 +560,7 @@ end;
 
 function TWSTlsServerSession.NeedsWritable: Boolean;
 begin
-  Result := (not FDead) and (FWriteRetry or
+  Result := (not FDead) and ((FRetryBytes > 0) or
     (TransportSecurityPendingCiphertext(FConn) > 0));
 end;
 
@@ -541,6 +570,12 @@ begin
   // lwpt about it would be a question about nothing.
   if FDead then Exit(0);
   Result := TransportSecurityPendingCiphertext(FConn);
+end;
+
+function TWSTlsServerSession.PendingOutput: NativeInt;
+begin
+  if FDead then Exit(0);
+  Result := PendingCiphertext + FRetryBytes;
 end;
 
 // Hand the socket everything lwpt has produced, consuming exactly what
@@ -585,7 +620,7 @@ var
   R: TTransportSecurityIOResult;
 begin
   Result := True;
-  while FWriteRetry and (not FDead) do
+  while (FRetryBytes > 0) and (not FDead) do
   begin
     if not FlushEgress then Exit(False);
     if TransportSecurityPendingCiphertext(FConn) > 0 then Exit;
@@ -597,9 +632,10 @@ begin
     end;
     if R.State = tssDone then
     begin
-      FWriteRetry := False;
+      FRetryBytes := 0;
       Exit;
     end;
+    Dec(FRetryBytes, R.BytesProcessed);
     // tssWantRead (a renegotiation read) or a round that neither
     // consumed plaintext nor produced ciphertext: no way forward now.
     if (R.State = tssWantRead) or ((R.BytesProcessed = 0) and
@@ -648,10 +684,10 @@ begin
   Result := False;
   while (not FDead) and (not FDetached) do
   begin
-    if FWriteRetry then
+    if FRetryBytes > 0 then
     begin
       if not ResumeWrite then Exit;
-      if FWriteRetry then Exit; // still owed; reading would raise
+      if FRetryBytes > 0 then Exit; // still owed; reading would raise
     end;
     if not FlushEgress then Exit;
     if TransportSecurityPendingCiphertext(FConn) > 0 then Exit;
@@ -810,10 +846,10 @@ begin
   if (ALen <= 0) or (P = nil) then Exit(0);
   if not FHandshakeDone then Exit(0); // nothing rides before activation
 
-  if FWriteRetry then
+  if FRetryBytes > 0 then
   begin
     if not ResumeWrite then Exit(-1);
-    if FWriteRetry then Exit(0);
+    if FRetryBytes > 0 then Exit(0);
   end;
   if not FlushEgress then Exit(-1);
   if TransportSecurityPendingCiphertext(FConn) > 0 then Exit(0);
@@ -834,7 +870,7 @@ begin
   // lwpt copied all N bytes before encrypting and owns whatever it could
   // not consume, so the whole offer is accepted even on a short encrypt;
   // re-offering the tail here would duplicate it on the wire.
-  FWriteRetry := R.BytesProcessed < N;
+  FRetryBytes := N - R.BytesProcessed;
   if not FlushEgress then Exit(-1);
   Result := N;
 end;
@@ -851,10 +887,10 @@ begin
     Fail;
     Exit(True);
   end;
-  if FWriteRetry then
+  if FRetryBytes > 0 then
   begin
     if not ResumeWrite then Exit(True);
-    if FWriteRetry then Exit(False);
+    if FRetryBytes > 0 then Exit(False);
   end;
   if not FlushEgress then Exit(True);
   if TransportSecurityPendingCiphertext(FConn) > 0 then Exit(False);

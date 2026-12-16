@@ -21,7 +21,7 @@ unit WS.Protocol;
 // Ingest is not re-entrant: do not call it from inside its own
 // callbacks.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -38,8 +38,11 @@ const
   // peer that exceeds it is failed with 1009. TWSProtocol, TWSClient and
   // TWSServer all default to it.
   WS_DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
+  // RFC 6455 §5.5 maximum payload length of any control frame (ping/pong/close).
+  WS_MAX_CONTROL_PAYLOAD = 125;
 
 type
+  EWSProtocol = class(Exception);
   TWSRole = (wsrServer, wsrClient);
 
   // Room for any frame header (DirectHeader), so callers need not know
@@ -49,9 +52,11 @@ type
   // P/Len point into protocol-owned buffers or into the buffer handed to
   // Ingest, valid only for the duration of the callback. Copy if you need
   // to keep the bytes.
-  TWSMessageEvent = procedure(AText: Boolean; P: PByte; Len: NativeInt) of object;
-  TWSControlEvent = procedure(P: PByte; Len: NativeInt) of object;
-  TWSCloseEvent   = procedure(ACode: Word; const AReason: string) of object;
+  TWSMessageEvent  = procedure(AText: Boolean; P: PByte; Len: NativeInt) of object;
+  TWSFragmentEvent = procedure(AText, AFirst, AFinal: Boolean; P: PByte;
+    Len: NativeInt) of object;
+  TWSControlEvent  = procedure(P: PByte; Len: NativeInt) of object;
+  TWSCloseEvent    = procedure(ACode: Word; const AReason: string) of object;
 
   TWSProtocol = class
   private
@@ -61,11 +66,15 @@ type
     // inbound reassembly
     FCarry: TBytes;            // partial header / control frame from prior Ingest
     FCarryLen: NativeInt;
+    FCarryPeak: NativeInt;
+    FCarrySmallClears: Integer;
     FMsg: TBytes;              // assembled uncompressed message
     FMsgLen: NativeInt;
+    FMsgSmallMsgs: Integer;
     FInMessage: Boolean;
     FMsgText: Boolean;
     FMsgCompressed: Boolean;
+    FMsgFragFirst: Boolean;
     FUtf8: UInt32;
 
     // data-frame payload being streamed (header already consumed). A
@@ -81,13 +90,22 @@ type
     // outbound queue
     FOut: TBytes;
     FOutOff, FOutLen: NativeInt;
+    FOutPeak: NativeInt;
+    FOutSmallDrains: Integer;
+    FOutInFragment: Boolean;
+    FOutFragText: Boolean;
+    FOutFragStarted: Boolean;
 
     // close / failure state
     FCloseSent, FCloseReceived, FFailed, FDrain: Boolean;
     FCloseCode: Word;
     FCloseReason: string;
+    FPeerCloseCode: Word;
+    FPeerCloseReason: string;
 
-    // permessage-deflate (nil when not negotiated)
+    // Negotiation determines wire behavior. In lazy mode either codec
+    // can still be nil when the extension is active.
+    FDeflate: TWSDeflateParams;
     FDeflater: TWSDeflater;
     FInflater: TWSInflater;
 
@@ -95,12 +113,17 @@ type
     FRng: array[0..3] of UInt32;
 
     FOnMessage: TWSMessageEvent;
+    FOnFragment: TWSFragmentEvent;
     FOnPing, FOnPong: TWSControlEvent;
     FOnClose: TWSCloseEvent;
 
+    procedure CreateDeflater;
+    procedure CreateInflater;
     function NextMaskKey: UInt32;
     function OutReserve(ALen: NativeInt): PByte;
     procedure OutAppend(P: PByte; ALen: NativeInt);
+    procedure SendFrameEx(AOpcode: Byte; AFin, ARsv1: Boolean; P: PByte;
+      ALen: NativeInt);
     procedure SendFrame(AOpcode: Byte; ARsv1: Boolean; P: PByte; ALen: NativeInt);
     procedure SendDataMessage(AOpcode: Byte; P: PByte; ALen: NativeInt);
     function Fail(ACode: Word; const AReason: string): Boolean;
@@ -112,10 +135,12 @@ type
     function AssembleMaskedChunk(P: PByte; ALen: NativeInt): Boolean;
     function FinishMessage: Boolean;
     function FinishInPlace(P: PByte; ALen: NativeInt): Boolean;
+    function DeliverFragment(AFinal: Boolean; P: PByte; ALen: NativeInt): Boolean;
     function DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
+    procedure ClearCarry; inline;
   public
     constructor Create(ARole: TWSRole; const ADeflate: TWSDeflateParams;
-      AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE);
+      AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE; ALazyDeflate: Boolean = False);
     destructor Destroy; override;
 
     // Feed bytes read from the socket. Mutates the buffer (see the unit
@@ -123,15 +148,30 @@ type
     // flush the out queue, then close TCP.
     function Ingest(P: PByte; ALen: NativeInt): Boolean;
 
+    // Whole-message sends. Raise EWSProtocol if a fragmented BeginMessage
+    // stream is open (use SendFragment/EndMessage to finish it) or ALen < 0.
+    // Valid calls are no-ops after a close is queued; misuse raises regardless.
     procedure SendText(const S: RawByteString); overload;
     procedure SendText(P: PByte; ALen: NativeInt); overload;
     procedure SendBinary(P: PByte; ALen: NativeInt);
+    // Fragmented / streamed send (RFC 6455 §5.4, #42). Control frames
+    // (SendPing/SendPong/SendClose) may interleave between fragments;
+    // calling SendText/SendBinary while a stream is open raises EWSProtocol.
+    function BeginMessage(AText: Boolean): Boolean;
+    function SendFragment(P: PByte; ALen: NativeInt;
+      AFinal: Boolean = False): Boolean;
+    function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
+    // Control frames (RFC 6455 §5.5). Raise EWSProtocol if ALen < 0 or
+    // ALen > WS_MAX_CONTROL_PAYLOAD; valid calls are no-ops after a close
+    // is queued, while misuse raises regardless.
     procedure SendPing(P: PByte; ALen: NativeInt);
     procedure SendPong(P: PByte; ALen: NativeInt);
     // ACode is reported locally as CloseCode as given; on the wire only
     // codes a peer may legally receive are sent (WSValidCloseCode) — a
     // reserved or out-of-range code such as 1005/1006/1015 goes out as
     // a close frame with no status, the §7.4.1 "no status" form.
+    // Invalid UTF-8 raises EWSProtocol before changing state. The full
+    // reason stays local, with at most 123 complete UTF-8 bytes sent.
     procedure SendClose(ACode: Word = 1000; const AReason: string = '');
 
     // Enqueue raw pre-framed bytes (e.g. the server's 101 response) so they
@@ -143,6 +183,26 @@ type
     // OutConsume(however many the socket took).
     function OutPtr: PByte; inline;
     function OutPending: NativeInt; inline;
+    // Current backing-array capacities (in bytes) of the three reusable
+    // buffers; primarily for diagnostics and memory-hysteresis tests.
+    function OutCapacity: NativeInt; inline;
+    function MsgCapacity: NativeInt; inline;
+    function CarryCapacity: NativeInt; inline;
+
+    // Release idle protocol and compression scratch buffers currently above
+    // the 512 KiB shrink floor. Safe to call between Ingest/send calls on
+    // idle connections so a one-off large spike is freed even if no further
+    // small messages arrive; in-use buffers are left untouched.
+    procedure TrimBuffers;
+    // True when any reusable buffer, including codec scratch, exceeds
+    // the 512 KiB shrink floor, so the server only arms its idle trim timer
+    // for connections that actually hold a spike.
+    function HasOversizeBuffers: Boolean; inline;
+    // True once the corresponding permessage-deflate codec has been allocated.
+    // Eager connections allocate both on Create; lazy ones allocate each
+    // direction independently on first compressed send or receive.
+    function HasDeflater: Boolean; inline;
+    function HasInflater: Boolean; inline;
 
     // Direct send (gather write). When nothing is queued and a data
     // message needs no transformation — server role (unmasked), no
@@ -166,10 +226,18 @@ type
     property Failed: Boolean read FFailed;
     property CloseSent: Boolean read FCloseSent;
     property CloseReceived: Boolean read FCloseReceived;
+    // Only a valid Close received on the wire sets these. A local
+    // decision or protocol error can also set CloseCode and CloseReason.
+    property PeerCloseCode: Word read FPeerCloseCode;
+    property PeerCloseReason: string read FPeerCloseReason;
     property CloseCode: Word read FCloseCode;
     property CloseReason: string read FCloseReason;
 
     property OnMessage: TWSMessageEvent read FOnMessage write FOnMessage;
+    // Opt-in streaming receive callback (#42). When assigned, uncompressed
+    // fragments are delivered as they arrive without copying into FMsg,
+    // while MaxMessage and streaming UTF-8 validation remain enforced.
+    property OnFragment: TWSFragmentEvent read FOnFragment write FOnFragment;
     property OnPing: TWSControlEvent read FOnPing write FOnPing;
     property OnPong: TWSControlEvent read FOnPong write FOnPong;
     property OnClose: TWSCloseEvent read FOnClose write FOnClose;
@@ -179,8 +247,39 @@ type
 // 1004/1005/1006/1015 are reserved for local reporting only; 1012-1014
 // were registered post-RFC (load balancer signals) and are accepted.
 function WSValidCloseCode(ACode: Word): Boolean;
+// Validate outbound payload lengths against RFC 6455 rules; raise
+// EWSProtocol on violation so neither WS.Protocol nor WS.Server duplicates
+// the checks or error text.
+procedure WSValidateDataLength(ALen: NativeInt);
+procedure WSValidateControlLength(ALen: NativeInt);
 
 implementation
+
+const
+  // Release FOut / FMsg / FCarry back to nil once drained past this
+  // floor after BufferShrinkHysteresis consecutive below-floor cycles so
+  // a one-off multi-megabyte spike does not pin megabytes forever while a
+  // sustained >512 KiB stream keeps its backing arrays warm without
+  // reallocating and page-faulting on every message.
+  BufferShrinkFloor = 512 * 1024;
+  BufferShrinkHysteresis = 8;
+
+function ShouldShrinkBuffer(ACap, AUsed: NativeInt;
+  var ASmallCount: Integer): Boolean; inline;
+begin
+  Result := False;
+  if (ACap <= BufferShrinkFloor) or (AUsed > BufferShrinkFloor) then
+  begin
+    ASmallCount := 0;
+    Exit;
+  end;
+  Inc(ASmallCount);
+  if ASmallCount >= BufferShrinkHysteresis then
+  begin
+    ASmallCount := 0;
+    Result := True;
+  end;
+end;
 
 function WSValidCloseCode(ACode: Word): Boolean;
 begin
@@ -192,13 +291,22 @@ begin
   end;
 end;
 
+procedure WSValidateDataLength(ALen: NativeInt);
+begin
+  if ALen < 0 then
+    raise EWSProtocol.Create('data message length cannot be negative');
+end;
+
+procedure WSValidateControlLength(ALen: NativeInt);
+begin
+  if (ALen < 0) or (ALen > WS_MAX_CONTROL_PAYLOAD) then
+    raise EWSProtocol.Create('control frame payload length must be 0..125 bytes');
+end;
+
 { TWSProtocol }
 
 constructor TWSProtocol.Create(ARole: TWSRole;
-  const ADeflate: TWSDeflateParams; AMaxMessage: NativeInt);
-var
-  OwnBits, PeerBits: Integer;
-  OwnNoCtx, PeerNoCtx: Boolean;
+  const ADeflate: TWSDeflateParams; AMaxMessage: NativeInt; ALazyDeflate: Boolean);
 begin
   inherited Create;
   FRole := ARole;
@@ -207,23 +315,13 @@ begin
   if AMaxMessage < 0 then AMaxMessage := 0;
   FMaxMessage := AMaxMessage;
   FCloseCode := 1005; // "no status received" until told otherwise
+  FPeerCloseCode := 1006; // no Close frame received (RFC 6455 §7.1.5)
 
-  if ADeflate.Enabled then
+  FDeflate := ADeflate;
+  if FDeflate.Enabled and (not ALazyDeflate) then
   begin
-    // Each side compresses with its own window/takeover params and
-    // inflates with the peer's.
-    if ARole = wsrServer then
-    begin
-      OwnBits := ADeflate.ServerMaxBits;   OwnNoCtx := ADeflate.ServerNoTakeover;
-      PeerBits := ADeflate.ClientMaxBits;  PeerNoCtx := ADeflate.ClientNoTakeover;
-    end
-    else
-    begin
-      OwnBits := ADeflate.ClientMaxBits;   OwnNoCtx := ADeflate.ClientNoTakeover;
-      PeerBits := ADeflate.ServerMaxBits;  PeerNoCtx := ADeflate.ServerNoTakeover;
-    end;
-    FDeflater := TWSDeflater.Create(OwnBits, OwnNoCtx);
-    FInflater := TWSInflater.Create(PeerBits, PeerNoCtx, AMaxMessage);
+    CreateDeflater;
+    CreateInflater;
   end;
 
   if ARole = wsrClient then
@@ -232,6 +330,24 @@ begin
       WSRandomBytes(@FRng[0], SizeOf(FRng));
     until (FRng[0] or FRng[1] or FRng[2] or FRng[3]) <> 0;
   end;
+end;
+
+procedure TWSProtocol.CreateDeflater;
+begin
+  if FRole = wsrServer then
+    FDeflater := TWSDeflater.Create(FDeflate.ServerMaxBits, FDeflate.ServerNoTakeover)
+  else
+    FDeflater := TWSDeflater.Create(FDeflate.ClientMaxBits, FDeflate.ClientNoTakeover);
+end;
+
+procedure TWSProtocol.CreateInflater;
+begin
+  if FRole = wsrServer then
+    FInflater := TWSInflater.Create(FDeflate.ClientMaxBits,
+      FDeflate.ClientNoTakeover, FMaxMessage)
+  else
+    FInflater := TWSInflater.Create(FDeflate.ServerMaxBits,
+      FDeflate.ServerNoTakeover, FMaxMessage);
 end;
 
 destructor TWSProtocol.Destroy;
@@ -268,13 +384,72 @@ begin
   Result := FOutLen - FOutOff;
 end;
 
+function TWSProtocol.OutCapacity: NativeInt;
+begin
+  Result := Length(FOut);
+end;
+
+function TWSProtocol.MsgCapacity: NativeInt;
+begin
+  Result := Length(FMsg);
+end;
+
+function TWSProtocol.CarryCapacity: NativeInt;
+begin
+  Result := Length(FCarry);
+end;
+
+procedure TWSProtocol.TrimBuffers;
+begin
+  if FDeflater <> nil then FDeflater.TrimScratch;
+  if (FInflater <> nil) and (not FInMessage) then FInflater.TrimScratch;
+  if (FOutLen = FOutOff) and (Length(FOut) > BufferShrinkFloor) then
+  begin
+    FOut := nil;
+    FOutOff := 0;
+    FOutLen := 0;
+    FOutPeak := 0;
+    FOutSmallDrains := 0;
+  end;
+  if (not FInMessage) and (FMsgLen = 0) and (Length(FMsg) > BufferShrinkFloor) then
+  begin
+    FMsg := nil;
+    FMsgSmallMsgs := 0;
+  end;
+  if (FCarryLen = 0) and (Length(FCarry) > BufferShrinkFloor) then
+  begin
+    FCarry := nil;
+    FCarryPeak := 0;
+    FCarrySmallClears := 0;
+  end;
+end;
+
+function TWSProtocol.HasOversizeBuffers: Boolean;
+begin
+  Result := (Length(FOut) > BufferShrinkFloor) or
+    (Length(FMsg) > BufferShrinkFloor) or
+    (Length(FCarry) > BufferShrinkFloor) or
+    ((FDeflater <> nil) and FDeflater.HasOversizeScratch) or
+    ((FInflater <> nil) and FInflater.HasOversizeScratch);
+end;
+
+function TWSProtocol.HasDeflater: Boolean;
+begin
+  Result := FDeflater <> nil;
+end;
+
+function TWSProtocol.HasInflater: Boolean;
+begin
+  Result := FInflater <> nil;
+end;
+
 function TWSProtocol.DirectHeader(AText: Boolean; ALen: NativeInt;
   out AHdr: TWSFrameHeaderBuf): Integer;
 const
   Opcodes: array[Boolean] of Byte = (WS_OP_BINARY, WS_OP_TEXT);
 begin
-  if (FRole <> wsrServer) or (FDeflater <> nil) or FCloseSent or
-     (FOutLen > FOutOff) then
+  if (FRole <> wsrServer) or FDeflate.Enabled or FCloseSent or
+     FOutInFragment or (FOutLen > FOutOff) then
     Exit(0);
   Result := WriteFrameHeader(@AHdr[0], True, False, Opcodes[AText], False, 0,
     ALen);
@@ -303,6 +478,9 @@ begin
   begin
     FOutOff := 0;
     FOutLen := 0;
+    if ShouldShrinkBuffer(Length(FOut), FOutPeak, FOutSmallDrains) then
+      FOut := nil;
+    FOutPeak := 0;
   end;
 end;
 
@@ -328,6 +506,7 @@ begin
   Need := FOutLen + ALen;
   if Need > Length(FOut) then
     SetLength(FOut, Need + Need shr 1 + 256);
+  if Need > FOutPeak then FOutPeak := Need;
   Result := @FOut[FOutLen];
   FOutLen := Need;
 end;
@@ -338,7 +517,7 @@ begin
   MovePayload(P, OutReserve(ALen), ALen);
 end;
 
-procedure TWSProtocol.SendFrame(AOpcode: Byte; ARsv1: Boolean;
+procedure TWSProtocol.SendFrameEx(AOpcode: Byte; AFin, ARsv1: Boolean;
   P: PByte; ALen: NativeInt);
 var
   Hdr: array[0..WS_MAX_HEADER - 1] of Byte;
@@ -348,7 +527,7 @@ begin
   if FRole = wsrClient then
   begin
     Key := NextMaskKey;
-    HLen := WriteFrameHeader(@Hdr[0], True, ARsv1, AOpcode, True, Key, ALen);
+    HLen := WriteFrameHeader(@Hdr[0], AFin, ARsv1, AOpcode, True, Key, ALen);
     OutAppend(@Hdr[0], HLen);
     // Mask while copying into our out buffer — never the caller's.
     if ALen > 0 then
@@ -356,28 +535,71 @@ begin
   end
   else
   begin
-    HLen := WriteFrameHeader(@Hdr[0], True, ARsv1, AOpcode, False, 0, ALen);
+    HLen := WriteFrameHeader(@Hdr[0], AFin, ARsv1, AOpcode, False, 0, ALen);
     OutAppend(@Hdr[0], HLen);
     OutAppend(P, ALen);
   end;
+end;
+
+procedure TWSProtocol.SendFrame(AOpcode: Byte; ARsv1: Boolean;
+  P: PByte; ALen: NativeInt);
+begin
+  SendFrameEx(AOpcode, True, ARsv1, P, ALen);
 end;
 
 // Any payload transformation added here must also make DirectHeader
 // refuse, or the direct (gather-write) path would skip it.
 procedure TWSProtocol.SendDataMessage(AOpcode: Byte; P: PByte; ALen: NativeInt);
 var
-  Z: TBytes;
   ZP: PByte;
+  ZLen: NativeInt;
 begin
+  WSValidateDataLength(ALen);
+  if FOutInFragment then
+    raise EWSProtocol.Create(
+      'cannot send whole data message while a fragmented message is open');
   if FCloseSent then Exit;
-  if FDeflater <> nil then
+  if FDeflate.Enabled then
   begin
-    if not FDeflater.CompressMessage(P, ALen, Z) then Exit; // deflater dead
-    if Length(Z) > 0 then ZP := @Z[0] else ZP := nil;
-    SendFrame(AOpcode, True, ZP, Length(Z));
+    if FDeflater = nil then CreateDeflater;
+    if not FDeflater.CompressTo(P, ALen, ZP, ZLen) then Exit; // deflater dead
+    SendFrame(AOpcode, True, ZP, ZLen);
   end
   else
     SendFrame(AOpcode, False, P, ALen);
+end;
+
+function TWSProtocol.BeginMessage(AText: Boolean): Boolean;
+begin
+  if FFailed or FCloseSent or FOutInFragment then Exit(False);
+  FOutInFragment := True;
+  FOutFragText := AText;
+  FOutFragStarted := False;
+  Result := True;
+end;
+
+function TWSProtocol.SendFragment(P: PByte; ALen: NativeInt;
+  AFinal: Boolean): Boolean;
+var
+  Op: Byte;
+begin
+  if (not FOutInFragment) or FFailed or FCloseSent or (ALen < 0) then
+    Exit(False);
+  if not FOutFragStarted then
+  begin
+    if FOutFragText then Op := WS_OP_TEXT else Op := WS_OP_BINARY;
+    FOutFragStarted := True;
+  end
+  else
+    Op := WS_OP_CONT;
+  SendFrameEx(Op, AFinal, False, P, ALen);
+  if AFinal then FOutInFragment := False;
+  Result := True;
+end;
+
+function TWSProtocol.EndMessage(P: PByte; ALen: NativeInt): Boolean;
+begin
+  Result := SendFragment(P, ALen, True);
 end;
 
 procedure TWSProtocol.SendText(const S: RawByteString);
@@ -400,19 +622,21 @@ end;
 
 procedure TWSProtocol.SendPing(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  WSValidateControlLength(ALen);
+  if not FCloseSent then
     SendFrame(WS_OP_PING, False, P, ALen);
 end;
 
 procedure TWSProtocol.SendPong(P: PByte; ALen: NativeInt);
 begin
-  if (not FCloseSent) and (ALen <= 125) then
+  WSValidateControlLength(ALen);
+  if not FCloseSent then
     SendFrame(WS_OP_PONG, False, P, ALen);
 end;
 
 procedure TWSProtocol.QueueClose(ACode: Word; const AReason: string);
 var
-  Buf: array[0..124] of Byte;
+  Buf: array[0..WS_MAX_CONTROL_PAYLOAD - 1] of Byte;
   N: NativeInt;
 begin
   if FCloseSent then Exit;
@@ -428,7 +652,12 @@ begin
     Buf[0] := ACode shr 8;
     Buf[1] := ACode and $FF;
     N := Length(AReason);
-    if N > 123 then N := 123;
+    if N > WS_MAX_CONTROL_PAYLOAD - 2 then
+    begin
+      N := WS_MAX_CONTROL_PAYLOAD - 2;
+      // The first omitted byte must start a new UTF-8 character.
+      while (N > 0) and ((Ord(AReason[N + 1]) and $C0) = $80) do Dec(N);
+    end;
     if N > 0 then Move(AReason[1], Buf[2], N);
     SendFrame(WS_OP_CLOSE, False, @Buf[0], N + 2);
   end;
@@ -436,6 +665,8 @@ end;
 
 procedure TWSProtocol.SendClose(ACode: Word; const AReason: string);
 begin
+  if (AReason <> '') and not Utf8Valid(@AReason[1], Length(AReason)) then
+    raise EWSProtocol.Create('close reason is not UTF-8');
   if not FCloseSent then
   begin
     FCloseCode := ACode;
@@ -471,7 +702,9 @@ begin
   case H.Opcode of
     WS_OP_PING:
       begin
-        SendPong(P, H.PayloadLen);
+        // RFC 6455 §5.5.2 exempts only a received Close. A locally
+        // initiated Close still permits the mandatory automatic Pong.
+        if not FCloseReceived then SendFrame(WS_OP_PONG, False, P, H.PayloadLen);
         if Assigned(FOnPing) then FOnPing(P, H.PayloadLen);
       end;
     WS_OP_PONG:
@@ -493,6 +726,8 @@ begin
           if N > 0 then Move(P[2], Reason[1], N);
         end;
         FCloseReceived := True;
+        FPeerCloseCode := Code;
+        FPeerCloseReason := Reason;
         FDrain := True;
         if not FCloseSent then
         begin
@@ -505,13 +740,40 @@ begin
   end;
 end;
 
+function TWSProtocol.DeliverFragment(AFinal: Boolean; P: PByte;
+  ALen: NativeInt): Boolean;
+var
+  First: Boolean;
+begin
+  Result := True;
+  if AFinal then
+  begin
+    if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
+      Exit(Fail(1007, 'truncated UTF-8 at message end'));
+    FMsgLen := 0;
+  end;
+  First := FMsgFragFirst;
+  FMsgFragFirst := False;
+  if Assigned(FOnFragment) then
+    FOnFragment(FMsgText, First, AFinal, P, ALen);
+  // A final compressed fragment borrows the inflater's output until
+  // the handler returns. Keep it busy across a callback-side TrimBuffers.
+  if AFinal then FInMessage := False;
+end;
+
 // The one place a complete message leaves the machine.
 function TWSProtocol.DeliverMessage(P: PByte; ALen: NativeInt): Boolean;
 begin
   Result := True;
-  FInMessage := False;
   FMsgLen := 0;
+  // Both assembly and inflate output can be borrowed by this handler.
   if Assigned(FOnMessage) then FOnMessage(FMsgText, P, ALen);
+  FInMessage := False;
+  // Release a spike assembly buffer after consecutive small messages
+  // (P may point into FMsg during FOnMessage above). FCarry hysteresis is
+  // owned by ClearCarry at the end of Ingest.
+  if (FMsgLen = 0) and ShouldShrinkBuffer(Length(FMsg), ALen, FMsgSmallMsgs) then
+    FMsg := nil;
 end;
 
 // An uncompressed message whose whole payload is one final frame sitting
@@ -521,6 +783,8 @@ function TWSProtocol.FinishInPlace(P: PByte; ALen: NativeInt): Boolean;
 begin
   if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
     Exit(Fail(1007, 'truncated UTF-8 at message end'));
+  if Assigned(FOnFragment) then
+    Exit(DeliverFragment(True, P, ALen));
   Result := DeliverMessage(P, ALen);
 end;
 
@@ -550,11 +814,15 @@ begin
       if FUtf8 <> UTF8_ACCEPT then
         Exit(Fail(1007, 'truncated UTF-8 at message end'));
     end;
+    if Assigned(FOnFragment) then
+      Exit(DeliverFragment(True, P, N));
   end
   else
   begin
     if FMsgText and (FUtf8 <> UTF8_ACCEPT) then
       Exit(Fail(1007, 'truncated UTF-8 at message end'));
+    if Assigned(FOnFragment) then
+      Exit(DeliverFragment(True, nil, 0));
     N := FMsgLen;
     if N > 0 then P := @FMsg[0] else P := nil;
   end;
@@ -577,10 +845,14 @@ begin
     FInMessage := True;
     FMsgText := H.Opcode = WS_OP_TEXT;
     FMsgCompressed := H.Rsv1;
+    FMsgFragFirst := True;
     FUtf8 := UTF8_ACCEPT;
     FMsgLen := 0;
     if FMsgCompressed then
+    begin
+      if FInflater = nil then CreateInflater;
       FInflater.BeginMessage;
+    end;
   end;
 
   // Cumulative uncompressed cap, checked at header time so an oversize
@@ -621,6 +893,11 @@ begin
     if FMsgText then
       if not Utf8Advance(FUtf8, P, ALen) then
         Exit(Fail(1007, 'invalid UTF-8'));
+    if Assigned(FOnFragment) then
+    begin
+      Inc(FMsgLen, ALen);
+      Exit(DeliverFragment(False, P, ALen));
+    end;
     MovePayload(P, MsgReserve(ALen), ALen);
     Inc(FMsgLen, ALen);
   end;
@@ -640,19 +917,37 @@ end;
 
 // Assembly of a masked, uncompressed payload chunk: unmask straight
 // into the assembly buffer (one pass instead of unmask-then-copy), then
-// validate UTF-8 over the unmasked bytes.
+// validate UTF-8 over the unmasked bytes. When OnFragment is assigned,
+// unmask in place and deliver directly without copying into FMsg.
 function TWSProtocol.AssembleMaskedChunk(P: PByte; ALen: NativeInt): Boolean;
 var
   Dst: PByte;
 begin
   Result := True;
   if ALen = 0 then Exit;
+  if Assigned(FOnFragment) then
+  begin
+    ApplyMask(P, ALen, FStreamKey, FStreamOff);
+    if FMsgText then
+      if not Utf8Advance(FUtf8, P, ALen) then
+        Exit(Fail(1007, 'invalid UTF-8'));
+    Inc(FMsgLen, ALen);
+    Exit(DeliverFragment(False, P, ALen));
+  end;
   Dst := MsgReserve(ALen);
   ApplyMaskCopy(P, Dst, ALen, FStreamKey, FStreamOff);
   if FMsgText then
     if not Utf8Advance(FUtf8, Dst, ALen) then
       Exit(Fail(1007, 'invalid UTF-8'));
   Inc(FMsgLen, ALen);
+end;
+
+procedure TWSProtocol.ClearCarry;
+begin
+  FCarryLen := 0;
+  if ShouldShrinkBuffer(Length(FCarry), FCarryPeak, FCarrySmallClears) then
+    FCarry := nil;
+  FCarryPeak := 0;
 end;
 
 function TWSProtocol.Ingest(P: PByte; ALen: NativeInt): Boolean;
@@ -670,6 +965,7 @@ var
     if (N > 0) and (ASrc <> @FCarry[0]) then
       Move(ASrc^, FCarry[0], N);
     FCarryLen := N;
+    if N > FCarryPeak then FCarryPeak := N;
   end;
 
 begin
@@ -689,6 +985,7 @@ begin
       SetLength(FCarry, FCarryLen + ALen);
     MovePayload(P, @FCarry[FCarryLen], ALen);
     Inc(FCarryLen, ALen);
+    if FCarryLen > FCarryPeak then FCarryPeak := FCarryLen;
     Work := @FCarry[0];
     WLen := FCarryLen;
     FromCarry := True;
@@ -762,7 +1059,7 @@ begin
     if H.Rsv2 or H.Rsv3 then
       Exit(Fail(1002, 'reserved bits set'));
     if H.Rsv1 then
-      if (FInflater = nil) or H.IsControl or (H.Opcode = WS_OP_CONT) then
+      if (not FDeflate.Enabled) or H.IsControl or (H.Opcode = WS_OP_CONT) then
         Exit(Fail(1002, 'unexpected RSV1'));
 
     // Masking direction (§5.1).
@@ -827,7 +1124,7 @@ begin
       FCarryLen := WLen - Off;
   end
   else
-    FCarryLen := 0;
+    ClearCarry;
 end;
 
 end.

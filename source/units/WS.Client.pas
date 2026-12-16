@@ -8,39 +8,36 @@ unit WS.Client;
 // the TLS shim, the opening handshake, and a pump loop. ReadMessage blocks
 // until a complete message arrives (pings are answered invisibly along the
 // way) or the connection ends; a bounded overload caps the wait instead.
-// An optional OnMessage handler takes delivery synchronously, inside the
+// An optional OnMessage or OnFragment handler takes delivery inside the
 // read, for applications that must answer a message before anything
 // later in the same read is acted on.
 //
 // Failure contract: a dead peer, a reset, a failed send or a TLS error
 // never raises out of a send, a read or Close. It ends the connection
 // (Open goes False), and the next ReadMessage reports it (False /
-// wrrClosed, CloseCode 1006 unless a close frame arrived). Connect raises
+// wrrClosed, PeerCloseCode 1006 unless a Close arrived). Connect raises
 // on a failure to connect, always EWSClient, TLS failures included.
 // Otherwise only misuse raises (EWSClient: a send on a connection that
-// has already ended, a read from inside OnMessage), plus whatever an
-// OnMessage handler raises, which propagates out of the call that was
+// has already ended, a read from inside a handler), plus whatever a
+// delivery handler raises, which propagates out of the call that was
 // reading.
 //
 // EINTR (a signal landing in a blocking call) is retried on plaintext
-// sockets and, inside OpenSSL, on Linux wss://. lwpt's SecureTransport
-// (macOS) and Schannel (Windows) paths do not retry it, so a signal can
-// still end a wss:// connection there.
+// sockets and on Unix wss:// waits inside lwpt's TransportSecurity.
 //
 // SIGPIPE: plaintext sends carry MSG_NOSIGNAL on Linux, and Darwin
 // sockets set SO_NOSIGPIPE, which also covers lwpt's SecureTransport
-// writes. On Linux, wss:// writes go through OpenSSL's own socket BIO,
-// which this unit cannot flag: a write into a reset TLS connection (the
-// close_notify a teardown sends included) can still raise SIGPIPE there
-// until lwpt sends with MSG_NOSIGNAL (duetto#79). A Linux process using
-// wss:// should ignore SIGPIPE until then.
+// writes. On Linux, wss:// calls through OpenSSL's socket BIO run inside
+// a per-thread SIGPIPE shield (block + sigtimedwait drain) so a write or
+// close_notify into a reset peer fails cleanly instead of killing a
+// host process that leaves SIGPIPE at SIG_DFL (#79).
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
 uses
-  SysUtils,
+  Classes, SysUtils,
   {$ifdef UNIX}
   BaseUnix, Sockets,
   {$endif}
@@ -48,19 +45,15 @@ uses
   WinSock2,
   {$endif}
   TransportSecurity,
-  WS.Clock, WS.Handshake, WS.Protocol;
+  WS.Client.Connect, WS.Clock, WS.Handshake, WS.Protocol;
 
 type
   EWSClient = class(Exception);
 
-  TWSPlatformSocket = Tsocket;
+  TWSPlatformSocket = WS.Client.Connect.TWSPlatformSocket;
 
 const
-  {$ifdef WINDOWS}
-  WSSocketInvalid = INVALID_SOCKET;
-  {$else}
-  WSSocketInvalid = TWSPlatformSocket(-1);
-  {$endif}
+  WSSocketInvalid = WS.Client.Connect.WSSocketInvalid;
 
   // TWSClient's timeout defaults, in milliseconds. See the properties.
   WSDefaultConnectTimeoutMs = 10000;
@@ -70,6 +63,25 @@ const
 type
   // Outcome of the bounded ReadMessage overload.
   TWSReadResult = (wrrMessage, wrrTimeout, wrrClosed);
+
+  // Client TLS trust policy (#40). Default (wtmSystemAndAnchors) keeps
+  // platform trust verification on and merges any TrustAnchorsPem/CaFile.
+  // wtmAnchorsOnly trusts only the configured anchors (useful for private
+  // CAs without modifying the OS trust store).
+  TWSClientTrustMode = (wtmSystemAndAnchors, wtmAnchorsOnly);
+
+  // Outbound client TLS options (#40), mapped onto lwpt's
+  // TTransportSecurityClientOptions. A zero-valued record (WSClientDefaultTls)
+  // takes the exact option-less default verification path.
+  TWSClientTls = record
+    TrustAnchorsPem: TBytes;
+    CaFile: string;
+    TrustMode: TWSClientTrustMode;
+    ClientPkcs12: TBytes;
+    ClientPkcs12Path: string;
+    ClientPkcs12Passphrase: string;
+    InsecureSkipVerify: Boolean;
+  end;
 
   // A pointer-to-bytes view wide enough that an open-array parameter
   // sees the caller's length, never its own: lwpt's TransportSecurityRead
@@ -85,6 +97,8 @@ type
   // bytes to keep them.
   TWSClientMessage = procedure(AClient: TWSClient; AText: Boolean;
     P: PByte; Len: NativeInt) of object;
+  TWSClientFragment = procedure(AClient: TWSClient;
+    AText, AFirst, AFinal: Boolean; P: PByte; Len: NativeInt) of object;
 
   TWSClient = class
   private
@@ -94,12 +108,22 @@ type
     FProto: TWSProtocol;
     FOpen: Boolean;
     FDeflate: TWSDeflateParams;
+    FLazyDeflate: Boolean;
     FOnMessage: TWSClientMessage;
-    FDelivering: Boolean; // inside OnMessage, i.e. inside FProto.Ingest
+    FOnFragment: TWSClientFragment;
+    FDelivering: Boolean; // inside a callback from FProto.Ingest
     FConnectTimeoutMs: Integer;
     FHandshakeTimeoutMs: Integer;
     FCloseTimeoutMs: Integer;
+    FBufferTrimIdleMs: Integer;
+    FLastActivityMs: QWord;
     FTlsError: string; // the last TLS failure, for Connect's message
+    FTlsTimedOut: Boolean; // True when the last TLS failure was a timeout
+    FOrigin: string;
+    FExtraHeaders: string;
+    FProtocols: string;
+    FSelectedProtocol: string;
+    FTlsOptions: TWSClientTls;
 
     // pending complete messages (several can arrive in one TCP read)
     FQueue: array of record Text: Boolean; Data: TBytes; end;
@@ -107,25 +131,46 @@ type
 
     FRecvBuf: TBytes;
 
+    procedure SetOrigin(const AValue: string);
+    procedure SetOnMessage(AHandler: TWSClientMessage);
+    procedure SetOnFragment(AHandler: TWSClientFragment);
     procedure ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
-    function RawRead(P: PByte; ALen: Integer): Integer;
-    function RawWrite(P: PByte; ALen: Integer): Integer;
+    procedure Deliver(AText, AFirst, AFinal: Boolean; P: PByte; ALen: NativeInt);
     function TlsRead(P: PByte; ALen: Integer): Integer;
     function TlsWrite(P: PByte; ALen: Integer): Integer;
     procedure FlushOut;
-    function PumpOnce: Boolean;
+    procedure NoteOversizeActivity; inline;
+    procedure MaybeTrimIdleBuffers;
+    procedure Ingest(P: PByte; ALen: NativeInt);
+    procedure PumpOnce;
     function WaitReadable(ATimeoutMs: Integer): Boolean;
     procedure PopMessage(out AText: Boolean; out AData: TBytes); inline;
     procedure RefuseReadInHandler; inline;
     procedure ReleaseTransport;
     procedure ResetConnection;
-    procedure StartTls(const AHost: string);
+    function BuildTlsOptions: TTransportSecurityClientOptions;
+    procedure StartTls(const AHost, APeer: string;
+      const AOpts: TTransportSecurityClientOptions; ADeadline: QWord);
     function ReadUpgradeResponse(ADeadline: QWord; out AHeaderEnd: Integer;
       const APeer: string): RawByteString;
     procedure AwaitCloseEcho;
+  protected
+    function RawRead(P: PByte; ALen: Integer): Integer; virtual;
+    function RawWrite(P: PByte; ALen: Integer): Integer; virtual;
+    procedure FinishUpgrade(const AKey: string; AOfferDeflate: Boolean;
+      AMaxMessage: NativeInt; ADeadline: QWord; const APeer: string);
   public
     constructor Create;
     destructor Destroy; override;
+
+    // Custom handshake headers (#38) and subprotocol offer (#37), applied
+    // by the next Connect. Names and values are validated against CR/LF
+    // injection; AddHeader rejects reserved negotiation headers (Host,
+    // Upgrade, Connection, Origin, Sec-WebSocket-*) — use Origin,
+    // SetProtocols, and Connect's AOfferDeflate parameter instead.
+    procedure AddHeader(const AName, AValue: string);
+    procedure ClearHeaders;
+    procedure SetProtocols(const AProtocols: array of string);
 
     // url: ws[s]://[userinfo@]host[:port][/path][?query], host a name, an
     // IPv4 address or a bracketed IPv6 literal ('ws://[::1]:9001/').
@@ -138,7 +183,7 @@ type
     // connect, TLS, a timeout or a rejected upgrade — and leaves no
     // socket or TLS session behind. A client is reusable: Connect after
     // Close, after a failed Connect or after a connection ended by itself
-    // (a dead peer, a raising OnMessage) first releases everything the
+    // (a dead peer, a raising receive handler) first releases everything the
     // previous connection held, its undrained ReadMessage queue
     // included. Until then that queue stays readable, so messages that
     // arrived before a close are not lost to it. Connect on an open
@@ -146,8 +191,19 @@ type
     procedure Connect(const AUrl: string; AOfferDeflate: Boolean = False;
       AMaxMessage: NativeInt = WS_DEFAULT_MAX_MESSAGE);
 
+    // Whole-message sends. Raise EWSClient if not connected, if a fragmented
+    // BeginMessage stream is currently open, or if ALen < 0.
     procedure SendText(const S: RawByteString);
     procedure SendBinary(P: PByte; ALen: NativeInt);
+    // Fragmented / streamed send (#42). Control frames (Ping/Close) may
+    // interleave between fragments; SendText/SendBinary raise EWSClient
+    // until EndMessage or SendFragment(..., AFinal=True) finishes the stream.
+    function BeginMessage(AText: Boolean): Boolean;
+    function SendFragment(P: PByte; ALen: NativeInt;
+      AFinal: Boolean = False): Boolean;
+    function EndMessage(P: PByte = nil; ALen: NativeInt = 0): Boolean;
+    // Application-initiated Ping (RFC 6455 §5.5). Raises EWSClient if not
+    // connected or if Length(S) > 125.
     procedure Ping(const S: RawByteString = '');
 
     // Blocks until a message arrives. False = connection closed (see
@@ -186,9 +242,12 @@ type
       ATimeoutMs: Integer): TWSReadResult; overload;
 
     // Initiate the closing handshake, wait at most CloseTimeoutMs for the
-    // echo, then drop TCP regardless. Never raises on a dead connection;
-    // an exception from OnMessage during the wait propagates, after the
-    // socket and TLS session have been released.
+    // echo, then drop TCP regardless. AReason must be valid UTF-8 (trimmed
+    // to a complete UTF-8 prefix within 123 bytes on the wire); invalid
+    // UTF-8 raises EWSClient before touching the connection or transport,
+    // leaving it open and usable. Never raises on a dead connection; an
+    // exception from OnMessage or OnFragment during the wait propagates,
+    // after the socket and TLS session have been released.
     procedure Close(ACode: Word = 1000; const AReason: string = '');
 
     // Optional synchronous delivery, the client's counterpart of the
@@ -213,36 +272,39 @@ type
     // the unbounded form returns False once the connection has ended;
     // the bounded form returns wrrTimeout or wrrClosed. Messages queued
     // before the handler was assigned are still returned by ReadMessage.
-    property OnMessage: TWSClientMessage read FOnMessage write FOnMessage;
+    property OnMessage: TWSClientMessage read FOnMessage write SetOnMessage;
+
+    // Choose OnFragment before Connect, with OnMessage unset. This uses
+    // the same synchronous pump and handler rules, including for data
+    // pipelined behind the 101. Each call borrows P for Len bytes. Copy
+    // any bytes you retain. AFirst starts a message and AFinal commits it,
+    // possibly with Len = 0. A text character may span callbacks. Discard
+    // an unfinished message on failure. Compressed messages arrive in
+    // one validated call. Changing this mode while open raises EWSClient.
+    property OnFragment: TWSClientFragment read FOnFragment write SetOnFragment;
 
     // Timeouts, in milliseconds, read by the next Connect or Close. Every
     // bound runs on WSMonotonicMs, so a wall-clock step cannot move it.
     //
-    // ConnectTimeoutMs (default 10 s) bounds the TCP connect, shared by
-    // every address a name resolves to. They are tried one after another
-    // in the resolver's order (there is no RFC 6555 racing), each with an
-    // equal share of what is left of the budget, so an IPv6 address that
-    // drops SYNs leaves the IPv4 one after it time to connect. A refused
-    // address normally fails at once, but Windows retries SYNs against a
-    // refusal for about two seconds: where localhost lists ::1 first and
-    // the server listens on IPv4 only, that delay comes first. Name
-    // resolution itself is not bounded. <= 0 waits as
-    // long as the OS keeps trying (minutes on Linux against a host that
-    // drops SYNs).
+    // ConnectTimeoutMs (default 10 s) bounds the TCP connect, shared across
+    // every address a name resolves to. Addresses are interleaved by family
+    // (IPv6/IPv4) and raced with RFC 8305 Happy Eyeballs v2 (250 ms stagger,
+    // shortened when the remaining budget is tighter); the first connected
+    // socket wins and the rest are closed. Name resolution itself is not
+    // bounded. <= 0 waits as long as the OS keeps trying (minutes on Linux
+    // against a host that drops SYNs).
     //
     // HandshakeTimeoutMs (default 10 s) starts once TCP is connected and
-    // bounds the wait for the 101 (the upgrade request itself is a plain
-    // blocking send). <= 0 waits indefinitely. Over wss:// it is weaker.
-    // The TLS handshake counts against the budget but is not cut short by
-    // it: lwpt's TransportSecurity keeps a handshake deadline armed for
-    // the life of the session, so a long-lived connection would fail once
-    // it had passed, and the deadline only fires on a non-blocking socket
-    // anyway. Bounding the TLS handshake needs both: the socket kept
-    // non-blocking through it, and an lwpt call that disarms the deadline
-    // afterwards. Until then it runs without one. The wait for the 101 is
-    // bounded only until the first TLS bytes arrive, as in the bounded
-    // ReadMessage: from then on the read blocks until a whole application
-    // record completes. A server that stalls inside TLS is not bounded.
+    // bounds the opening handshake: over ws:// the wait for the 101 (the
+    // plaintext upgrade send is blocking), and over wss:// TLS negotiation,
+    // the encrypted upgrade send and the 101 wait under one shared
+    // monotonic budget via lwpt's StartBoundedTransportSecurity (including
+    // silent peers and incomplete TLS records). Once the 101 is parsed,
+    // TransportSecurityClearDeadline disarms the deadline and restores
+    // blocking mode so established connections outlive the handshake
+    // budget. <= 0 waits indefinitely (unbounded opt-out). Platform trust
+    // evaluation (including network fetches of missing intermediates under
+    // wtmSystemAndAnchors) is not interrupted by a socket deadline.
     //
     // CloseTimeoutMs (default 5 s) bounds Close's wait for the peer's
     // close echo; TCP is dropped when it runs out. <= 0 skips the wait:
@@ -256,19 +318,69 @@ type
       write FHandshakeTimeoutMs;
     property CloseTimeoutMs: Integer read FCloseTimeoutMs
       write FCloseTimeoutMs;
+    // Quiet window, in milliseconds, before ReadMessage(..., ATimeoutMs)
+    // releases oversized (>512 KiB) idle protocol buffers on timeout.
+    // Default 5000 ms (matches TWSServer.BufferTrimIdleMs); <= 0 disables
+    // idle trimming. Polling with ATimeoutMs <= 0 keeps buffers warm
+    // between messages until this window has elapsed without send or
+    // receive activity.
+    property BufferTrimIdleMs: Integer read FBufferTrimIdleMs
+      write FBufferTrimIdleMs;
 
     property Open: Boolean read FOpen;
+    property Proto: TWSProtocol read FProto;
     property Deflate: TWSDeflateParams read FDeflate;
+    // Set before Connect to allocate each negotiated codec on first use.
+    property LazyDeflate: Boolean read FLazyDeflate write FLazyDeflate;
+    property Origin: string read FOrigin write SetOrigin;
+    property SelectedProtocol: string read FSelectedProtocol;
+    property TlsOptions: TWSClientTls read FTlsOptions write FTlsOptions;
+    // DER-encoded peer leaf certificate for an active wss:// session, or
+    // empty on ws:// or when not connected (#40).
+    function PeerCertificate: TBytes;
+    // The local decision (also when the peer replies differently), the
+    // peer's status when it closed first, or 1006 on unexplained loss.
     function CloseCode: Word;
     function CloseReason: string;
+    // Retained through Close until the next Connect. No received Close
+    // gives 1006, an empty Close gives 1005. Neither is a wire code.
+    function CloseReceived: Boolean;
+    function PeerCloseCode: Word;
+    function PeerCloseReason: string;
   end;
+
+function WSClientDefaultTls: TWSClientTls;
 
 implementation
 
 uses
   WS.Url;
 
-{ sockets }
+function WSClientDefaultTls: TWSClientTls;
+begin
+  Result := Default(TWSClientTls);
+end;
+
+function ReadFileBytes(const APath: string): TBytes;
+var
+  FS: TFileStream;
+  Len: Int64;
+begin
+  try
+    FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    try
+      Len := FS.Size;
+      SetLength(Result, Len);
+      if Len > 0 then FS.ReadBuffer(Result[0], Len);
+    finally
+      FS.Free;
+    end;
+  except
+    on E: Exception do
+      raise EWSClient.CreateFmt('cannot read TLS file %s: %s',
+        [APath, E.Message]);
+  end;
+end;
 
 const
   {$ifdef LINUX}
@@ -278,398 +390,48 @@ const
   {$else}
   WSSendFlags = 0;
   {$endif}
-  {$ifdef DARWIN}
-  // <sys/socket.h>. Darwin has no MSG_NOSIGNAL; set on the socket, it
-  // covers every send through it, lwpt's SecureTransport writes included.
-  WSSoNoSigPipe = $1022;
-  {$endif}
-  WSNoDeadline = 0;
 
-// The deadline for a timeout property: WSNoDeadline when ATimeoutMs <= 0.
-function DeadlineAfter(ATimeoutMs: Integer): QWord;
-begin
-  if ATimeoutMs <= 0 then Exit(WSNoDeadline);
-  Result := WSMonotonicMs + QWord(ATimeoutMs);
-end;
-
-// Milliseconds left before ADeadline: -1 (wait without limit) for
-// WSNoDeadline, 0 once it has passed.
-function RemainingMs(ADeadline: QWord): Integer;
-var
-  Left: Int64;
-begin
-  if ADeadline = WSNoDeadline then Exit(-1);
-  Left := Int64(ADeadline) - Int64(WSMonotonicMs);
-  if Left <= 0 then Exit(0);
-  if Left > High(Integer) then Exit(High(Integer));
-  Result := Integer(Left);
-end;
-
-procedure CloseSocketHandle(ASock: TWSPlatformSocket);
-begin
-  {$ifdef UNIX}
-  CloseSocket(ASock);
-  {$else}
-  WinSock2.closesocket(ASock);
-  {$endif}
-end;
-
-// Wait at most ATimeoutMs milliseconds (-1 = no limit) for ASock to turn
-// readable, or writable when AWrite. > 0 = ready, 0 = the time ran out
-// or a signal cut the wait short (callers re-derive what is left of
-// their deadline), < 0 = the wait itself failed.
-//
-// An error or a hangup counts as ready: the call that follows is what
-// turns it into the right close code or failure, and swallowing it here
-// would only stall until the deadline.
-//
-// POSIX uses poll rather than select: select's fd_set caps at
-// FD_MAXFDSET (1024) and fpFD_SET silently does nothing above it, which
-// would leave the set empty and turn every wait into a full-length false
-// timeout in a process holding many descriptors.
-function WaitSocket(ASock: TWSPlatformSocket; AWrite: Boolean;
-  ATimeoutMs: Integer): Integer;
-var
-  {$ifdef UNIX}
-  PFD: TPollFd;
-  {$else}
-  Ready, Failed: TFDSet;
-  TV: TTimeVal;
-  PTV: PTimeVal;
-  {$endif}
-begin
-  {$ifdef UNIX}
-  PFD.fd := ASock;
-  if AWrite then PFD.events := POLLOUT else PFD.events := POLLIN;
-  PFD.revents := 0;
-  Result := FpPoll(@PFD, 1, ATimeoutMs);
-  if Result < 0 then
-  begin
-    if fpGetErrno = ESysEINTR then Result := 0;
-    Exit;
-  end;
-  if (Result > 0) and ((PFD.revents and
-      (PFD.events or POLLERR or POLLHUP or POLLNVAL)) = 0) then
-    Result := 0;
-  {$else}
-  // One socket per set, and the sets store handles rather than indexing
-  // by them, so FD_SETSIZE is moot; WinSock ignores nfds.
-  Ready.fd_count := 1;
-  Ready.fd_array[0] := ASock;
-  Failed.fd_count := 1;
-  Failed.fd_array[0] := ASock;
-  PTV := nil;
-  if ATimeoutMs >= 0 then
-  begin
-    TV.tv_sec := ATimeoutMs div 1000;
-    TV.tv_usec := (ATimeoutMs mod 1000) * 1000;
-    PTV := @TV;
-  end;
-  // A failed non-blocking connect shows up in the exception set only.
-  if AWrite then
-    Result := WinSock2.select(0, nil, @Ready, @Failed, PTV)
-  else
-    Result := WinSock2.select(0, @Ready, nil, nil, PTV);
-  // WinSock has no EINTR: a failed select is a failed wait.
-  if Result = SOCKET_ERROR then Result := -1;
-  {$endif}
-end;
-
-function SetNonBlocking(ASock: TWSPlatformSocket; AOn: Boolean): Boolean;
-var
-  {$ifdef UNIX}
-  Flags: cint;
-  {$else}
-  Mode: u_long;
-  {$endif}
-begin
-  {$ifdef UNIX}
-  Flags := FpFcntl(ASock, F_GETFL);
-  if Flags < 0 then Exit(False);
-  if AOn then
-    Flags := Flags or O_NONBLOCK
-  else
-    Flags := Flags and not O_NONBLOCK;
-  Result := FpFcntl(ASock, F_SETFL, Flags) = 0;
-  {$else}
-  Mode := Ord(AOn);
-  Result := WinSock2.ioctlsocket(ASock, LongInt(FIONBIO), Mode) = 0;
-  {$endif}
-end;
-
-// The connect's own outcome, read once the socket turned writable.
-function PendingConnectError(ASock: TWSPlatformSocket): Integer;
-var
-  {$ifdef UNIX}
-  Len: TSockLen;
-  {$else}
-  Len: LongInt;
-  {$endif}
-begin
-  Result := 0;
-  Len := SizeOf(Result);
-  {$ifdef UNIX}
-  if fpGetSockOpt(ASock, SOL_SOCKET, SO_ERROR, @Result, @Len) <> 0 then
-    Result := fpGetErrno;
-  {$else}
-  if WinSock2.getsockopt(ASock, SOL_SOCKET, SO_ERROR, PChar(@Result),
-      Len) <> 0 then
-    Result := WSAGetLastError;
-  {$endif}
-end;
-
-// Socket options every client connection carries.
-procedure ConfigureClientSocket(ASock: TWSPlatformSocket);
-var
-  One: Integer;
-begin
-  One := 1;
-  {$ifdef DARWIN}
-  fpSetSockOpt(ASock, SOL_SOCKET, WSSoNoSigPipe, @One, SizeOf(One));
-  {$endif}
-  {$ifdef UNIX}
-  fpSetSockOpt(ASock, IPPROTO_TCP, TCP_NODELAY, @One, SizeOf(One));
-  {$else}
-  WinSock2.setsockopt(ASock, IPPROTO_TCP, TCP_NODELAY, @One, SizeOf(One));
-  {$endif}
-end;
-
-// Connect one resolved address before ADeadline (WSNoDeadline = as long
-// as the OS keeps trying). Returns a connected socket, back in blocking
-// mode and configured for the client, or WSSocketInvalid with AError
-// saying why — 'timed out' when the deadline ran out first. Callers with
-// several addresses (ResolveAndConnect) give each a share of one deadline.
-//
-// The connect runs non-blocking so the deadline can cut it short. A
-// signal interrupting it (EINTR) does not abort it: the connection keeps
-// establishing in the background, so it is awaited like EINPROGRESS.
-function ConnectAddress(AFamily: Integer; AAddr: PSockAddr;
-  AAddrLen: Integer; ADeadline: QWord; out AError: string): TWSPlatformSocket;
-var
-  Sock: TWSPlatformSocket;
-  Code, Ready: Integer;
-  Pending: Boolean;
-begin
-  Result := WSSocketInvalid;
-  AError := '';
-  {$ifdef UNIX}
-  Sock := fpSocket(AFamily, SOCK_STREAM, 0);
-  if Sock < 0 then
-  {$else}
-  Sock := WinSock2.socket(AFamily, SOCK_STREAM, IPPROTO_TCP);
-  if Sock = WSSocketInvalid then
-  {$endif}
-  begin
-    AError := 'socket() failed';
-    Exit;
-  end;
-  try
-    if not SetNonBlocking(Sock, True) then
-    begin
-      AError := 'cannot make the socket non-blocking';
-      Exit;
-    end;
-
-    {$ifdef UNIX}
-    Pending := fpConnect(Sock, AAddr, AAddrLen) <> 0;
-    if Pending then Code := fpGetErrno else Code := 0;
-    if Pending and (Code <> ESysEINPROGRESS) and (Code <> ESysEINTR) then
-    {$else}
-    Pending := WinSock2.connect(Sock, AAddr, AAddrLen) = SOCKET_ERROR;
-    if Pending then Code := WSAGetLastError else Code := 0;
-    if Pending and (Code <> WSAEWOULDBLOCK) then
-    {$endif}
-    begin
-      AError := Format('%s (%d)', [SysErrorMessage(Code), Code]);
-      Exit;
-    end;
-
-    while Pending do
-    begin
-      Ready := RemainingMs(ADeadline);
-      if Ready = 0 then
-      begin
-        AError := 'timed out';
-        Exit;
-      end;
-      Ready := WaitSocket(Sock, True, Ready);
-      if Ready < 0 then
-      begin
-        AError := 'readiness wait failed';
-        Exit;
-      end;
-      Pending := Ready = 0; // out of time or interrupted: re-derive, wait on
-    end;
-    Code := PendingConnectError(Sock);
-    if Code <> 0 then
-    begin
-      AError := Format('%s (%d)', [SysErrorMessage(Code), Code]);
-      Exit;
-    end;
-
-    if not SetNonBlocking(Sock, False) then
-    begin
-      AError := 'cannot make the socket blocking again';
-      Exit;
-    end;
-    ConfigureClientSocket(Sock);
-    Result := Sock;
-  finally
-    if Result = WSSocketInvalid then CloseSocketHandle(Sock);
-  end;
-end;
-
-{ name resolution }
-
-// getaddrinfo with AF_UNSPEC on every platform, so names go through the
-// system resolver (nsswitch on Linux, the hosts file before DNS; the
-// system resolver on macOS and Windows) and come back IPv4 and IPv6
-// alike, in the order it sorts them (RFC 6724). The struct differs by
-// platform: glibc and musl put ai_addr ahead of ai_canonname; Darwin,
-// the BSDs, Android's bionic and WinSock the other way round; WinSock's
-// ai_addrlen is a size_t rather than a socklen_t.
+{$ifdef LINUX}
 type
-  PWSAddrInfo = ^TWSAddrInfo;
-  {$push}
-  {$packrecords c}
-  TWSAddrInfo = record
-    ai_flags: LongInt;
-    ai_family: LongInt;
-    ai_socktype: LongInt;
-    ai_protocol: LongInt;
-    {$ifdef WINDOWS}
-    ai_addrlen: PtrUInt;
-    {$else}
-    ai_addrlen: TSockLen;
-    {$endif}
-    {$if defined(LINUX) and not defined(ANDROID)}
-    ai_addr: PSockAddr;
-    ai_canonname: PAnsiChar;
-    {$else}
-    ai_canonname: PAnsiChar;
-    ai_addr: PSockAddr;
-    {$endif}
-    ai_next: PWSAddrInfo;
+  TSigPipeGuard = record
+    OldSet: TSigSet;
+    WasBlocked: Boolean;
   end;
-  {$pop}
 
-const
-  // AI_NUMERICHOST: the same bit in glibc, Darwin and WinSock. An IPv6
-  // literal is parsed, never looked up.
-  WSAiNumericHost = $0004;
+function C_sigtimedwait(ASet: PSigSet; AInfo: Pointer;
+  ATimeout: PTimeSpec): cint; cdecl; external 'c' name 'sigtimedwait';
 
-{$ifdef WINDOWS}
-function C_getaddrinfo(ANodeName, AServiceName: PAnsiChar;
-  AHints: PWSAddrInfo; out AResult: PWSAddrInfo): LongInt; stdcall;
-  external WINSOCK2_DLL name 'getaddrinfo';
-procedure C_freeaddrinfo(AInfo: PWSAddrInfo); stdcall;
-  external WINSOCK2_DLL name 'freeaddrinfo';
-
+// Per-thread SIGPIPE shield around OpenSSL socket BIO calls (SSL_connect,
+// SSL_read alert/renegotiation writes, SSL_write, and SSL_shutdown) on
+// Linux (#79): lwpt's client OpenSSL BIO writes without MSG_NOSIGNAL, so a
+// host with default SIGPIPE disposition would die on a reset wss:// peer.
+// Blocking SIGPIPE for the call and draining any pending thread-directed
+// SIGPIPE keeps the process alive without mutating global signal handlers.
+procedure EnterSigPipeGuard(out AGuard: TSigPipeGuard);
 var
-  WinSockInitialized: Boolean = False;
-
-procedure EnsureWinSockInitialized;
-var
-  Data: TWSAData;
+  PipeSet: TSigSet;
 begin
-  if WinSockInitialized then Exit;
-  if WSAStartup($0202, Data) <> 0 then
-    raise EWSClient.Create('WSAStartup failed');
-  WinSockInitialized := True;
+  FpSigEmptySet(PipeSet);
+  FpSigAddSet(PipeSet, SIGPIPE);
+  FpSigEmptySet(AGuard.OldSet);
+  FpSigProcMask(SIG_BLOCK, @PipeSet, @AGuard.OldSet);
+  AGuard.WasBlocked := FpSigIsMember(AGuard.OldSet, SIGPIPE) <> 0;
 end;
 
-// WinSock's getaddrinfo returns a WSA error code.
-function ResolveErrorText(ACode: LongInt): string;
+procedure LeaveSigPipeGuard(const AGuard: TSigPipeGuard);
+var
+  PipeSet: TSigSet;
+  ZeroTs: TTimeSpec;
 begin
-  Result := Format('%s (%d)', [SysErrorMessage(ACode), ACode]);
-end;
-{$else}
-// libc is linked already (WS.Frame's memcpy, WS.Clock on Darwin).
-function C_getaddrinfo(ANodeName, AServiceName: PAnsiChar;
-  AHints: PWSAddrInfo; out AResult: PWSAddrInfo): cint; cdecl;
-  external 'c' name 'getaddrinfo';
-procedure C_freeaddrinfo(AInfo: PWSAddrInfo); cdecl;
-  external 'c' name 'freeaddrinfo';
-function C_gai_strerror(ACode: cint): PAnsiChar; cdecl;
-  external 'c' name 'gai_strerror';
-
-// An EAI_* code, which is no errno.
-function ResolveErrorText(ACode: LongInt): string;
-begin
-  Result := Format('%s (%d)', [string(C_gai_strerror(ACode)), ACode]);
+  if AGuard.WasBlocked then Exit;
+  FpSigEmptySet(PipeSet);
+  FpSigAddSet(PipeSet, SIGPIPE);
+  ZeroTs.tv_sec := 0;
+  ZeroTs.tv_nsec := 0;
+  C_sigtimedwait(@PipeSet, nil, @ZeroTs);
+  FpSigProcMask(SIG_SETMASK, @AGuard.OldSet, nil);
 end;
 {$endif}
-
-// Try every address AUrl.Host resolves to, in order, each through
-// ConnectAddress with a socket of its own family, until one connects.
-// ATimeoutMs is ConnectTimeoutMs (see the property for the timing); its
-// deadline starts once the name has resolved, and each attempt gets an
-// equal share of what is left of it, so an address that drops SYNs
-// cannot starve the ones after it.
-function ResolveAndConnect(const AUrl: TWSUrl;
-  ATimeoutMs: Integer): TWSPlatformSocket;
-var
-  Hints: TWSAddrInfo;
-  Info, Current: PWSAddrInfo;
-  Host, Service: AnsiString;
-  Err, Failed: string;
-  Code, Left: LongInt;
-  Deadline, Attempt: QWord;
-begin
-  {$ifdef WINDOWS}
-  EnsureWinSockInitialized;
-  {$endif}
-  FillChar(Hints, SizeOf(Hints), 0);
-  Hints.ai_family := AF_UNSPEC;
-  Hints.ai_socktype := SOCK_STREAM;
-  Hints.ai_protocol := IPPROTO_TCP;
-  if AUrl.IPv6Literal then Hints.ai_flags := WSAiNumericHost;
-  Host := AnsiString(AUrl.Host);
-  Service := AnsiString(IntToStr(AUrl.Port));
-  Info := nil;
-  Code := C_getaddrinfo(PAnsiChar(Host), PAnsiChar(Service), @Hints, Info);
-  if (Code <> 0) and AUrl.IPv6Literal then
-    // Numeric-only: the literal's shape is what failed (see WS.Url).
-    raise EWSClient.CreateFmt('bad IPv6 literal [%s]: %s',
-      [AUrl.Host, ResolveErrorText(Code)]);
-  if Code <> 0 then
-    raise EWSClient.CreateFmt('cannot resolve %s: %s',
-      [AUrl.Host, ResolveErrorText(Code)]);
-
-  Result := WSSocketInvalid;
-  Failed := '';
-  Deadline := DeadlineAfter(ATimeoutMs);
-  try
-    Left := 0;
-    Current := Info;
-    while Current <> nil do
-    begin
-      Inc(Left);
-      Current := Current^.ai_next;
-    end;
-    Current := Info;
-    while (Current <> nil) and (Result = WSSocketInvalid) do
-    begin
-      Attempt := Deadline;
-      if (Deadline <> WSNoDeadline) and (Left > 1) then
-        Attempt := WSMonotonicMs + QWord(RemainingMs(Deadline) div Left);
-      Result := ConnectAddress(Current^.ai_family, Current^.ai_addr,
-        Integer(Current^.ai_addrlen), Attempt, Err);
-      // Every attempt's reason, in order: the first one is often the
-      // telling one (an IPv6 timeout ahead of an IPv4 refusal).
-      if Result = WSSocketInvalid then
-        if Failed = '' then Failed := Err else Failed := Failed + '; ' + Err;
-      Dec(Left);
-      Current := Current^.ai_next;
-    end;
-  finally
-    C_freeaddrinfo(Info);
-  end;
-  if Failed = '' then Failed := 'no address';
-  if Result = WSSocketInvalid then
-    raise EWSClient.CreateFmt('connect to %s failed: %s',
-      [AUrl.Authority, Failed]);
-end;
 
 { TWSClient }
 
@@ -680,6 +442,7 @@ begin
   FConnectTimeoutMs := WSDefaultConnectTimeoutMs;
   FHandshakeTimeoutMs := WSDefaultHandshakeTimeoutMs;
   FCloseTimeoutMs := WSDefaultCloseTimeoutMs;
+  FBufferTrimIdleMs := 5000;
   SetLength(FRecvBuf, 64 * 1024);
 end;
 
@@ -690,18 +453,76 @@ begin
   inherited;
 end;
 
+procedure TWSClient.SetOrigin(const AValue: string);
+begin
+  if (AValue <> '') and (not HandshakeValidHeaderValue(AValue)) then
+    raise EWSClient.Create('invalid Origin header value');
+  FOrigin := AValue;
+end;
+
+procedure TWSClient.AddHeader(const AName, AValue: string);
+begin
+  if not HandshakeValidHeaderName(AName) then
+    raise EWSClient.CreateFmt('invalid request header name ''%s''', [AName]);
+  if HandshakeIsReservedClientHeader(AName) then
+    raise EWSClient.CreateFmt('reserved handshake header ''%s''; use the ' +
+      'typed client options instead', [AName]);
+  if HandshakeHasHeaderName(FExtraHeaders, AName) then
+    raise EWSClient.CreateFmt('duplicate request header ''%s''', [AName]);
+  if not HandshakeValidHeaderValue(AValue) then
+    raise EWSClient.CreateFmt('invalid request header value for ''%s''', [AName]);
+  FExtraHeaders := FExtraHeaders + AName + ': ' + AValue + #13#10;
+end;
+
+procedure TWSClient.ClearHeaders;
+begin
+  FExtraHeaders := '';
+end;
+
+procedure TWSClient.SetProtocols(const AProtocols: array of string);
+var
+  Joined, Err: string;
+begin
+  if not HandshakeJoinProtocols(AProtocols, Joined, Err) then
+    raise EWSClient.Create(Err);
+  FProtocols := Joined;
+end;
+
+function TWSClient.PeerCertificate: TBytes;
+begin
+  if FUseTls and FTls.Active then
+    Result := TransportSecurityPeerCertificate(FTls)
+  else
+    Result := nil;
+end;
+
 // Close the TLS session and the socket, whatever state they are in. Safe
 // to repeat; the protocol object and the queue are left alone, so
 // CloseCode and undrained messages stay readable.
 procedure TWSClient.ReleaseTransport;
+{$ifdef LINUX}
+var
+  SigGuard: TSigPipeGuard;
+{$endif}
 begin
   if FTls.Active then
-  try
-    CloseTransportSecurity(FTls);
-  except
-    // A session that already failed may fail its close_notify too; the
-    // socket below goes regardless.
-    on ETransportSecurityError do;
+  begin
+    {$ifdef LINUX}
+    EnterSigPipeGuard(SigGuard);
+    {$endif}
+    try
+      try
+        CloseTransportSecurity(FTls);
+      except
+        // A session that already failed may fail its close_notify too; the
+        // socket below goes regardless.
+        on ETransportSecurityError do;
+      end;
+    finally
+      {$ifdef LINUX}
+      LeaveSigPipeGuard(SigGuard);
+      {$endif}
+    end;
   end;
   if FSock <> WSSocketInvalid then
   begin
@@ -719,7 +540,10 @@ begin
   FQHead := 0;
   FQTail := 0;
   FDeflate := Default(TWSDeflateParams);
+  FSelectedProtocol := '';
   FTlsError := '';
+  FTlsTimedOut := False;
+  FLastActivityMs := 0;
   FOpen := False;
 end;
 
@@ -729,28 +553,70 @@ end;
 // the callers' FOpen := False path handles it and nothing escapes a send,
 // a read or Close.
 function TWSClient.TlsRead(P: PByte; ALen: Integer): Integer;
+{$ifdef LINUX}
+var
+  SigGuard: TSigPipeGuard;
+{$endif}
 begin
+  FTlsError := '';
+  FTlsTimedOut := False;
+  {$ifdef LINUX}
+  EnterSigPipeGuard(SigGuard);
+  {$endif}
   try
-    Result := TransportSecurityRead(FTls, PWSByteSpan(P)^, ALen);
-  except
-    on E: ETransportSecurityError do
-    begin
-      FTlsError := E.Message;
-      Result := -1;
+    try
+      Result := TransportSecurityRead(FTls, PWSByteSpan(P)^, ALen);
+    except
+      on E: ETransportSecurityTimeout do
+      begin
+        FTlsTimedOut := True;
+        FTlsError := E.Message;
+        Result := -1;
+      end;
+      on E: ETransportSecurityError do
+      begin
+        FTlsError := E.Message;
+        Result := -1;
+      end;
     end;
+  finally
+    {$ifdef LINUX}
+    LeaveSigPipeGuard(SigGuard);
+    {$endif}
   end;
 end;
 
 function TWSClient.TlsWrite(P: PByte; ALen: Integer): Integer;
+{$ifdef LINUX}
+var
+  SigGuard: TSigPipeGuard;
+{$endif}
 begin
+  FTlsError := '';
+  FTlsTimedOut := False;
+  {$ifdef LINUX}
+  EnterSigPipeGuard(SigGuard);
+  {$endif}
   try
-    Result := TransportSecurityWrite(FTls, P, ALen);
-  except
-    on E: ETransportSecurityError do
-    begin
-      FTlsError := E.Message;
-      Result := -1;
+    try
+      Result := TransportSecurityWrite(FTls, P, ALen);
+    except
+      on E: ETransportSecurityTimeout do
+      begin
+        FTlsTimedOut := True;
+        FTlsError := E.Message;
+        Result := -1;
+      end;
+      on E: ETransportSecurityError do
+      begin
+        FTlsError := E.Message;
+        Result := -1;
+      end;
     end;
+  finally
+    {$ifdef LINUX}
+    LeaveSigPipeGuard(SigGuard);
+    {$endif}
   end;
 end;
 
@@ -795,31 +661,83 @@ begin
       Exit;
     end;
     FProto.OutConsume(W);
+    NoteOversizeActivity;
+  end;
+end;
+
+procedure TWSClient.NoteOversizeActivity;
+begin
+  if (FProto <> nil) and (FBufferTrimIdleMs > 0) and
+     FProto.HasOversizeBuffers then
+    FLastActivityMs := WSMonotonicMs;
+end;
+
+procedure TWSClient.MaybeTrimIdleBuffers;
+var
+  Now_: QWord;
+begin
+  if (FProto = nil) or (FBufferTrimIdleMs <= 0) or
+     (not FProto.HasOversizeBuffers) then
+    Exit;
+  Now_ := WSMonotonicMs;
+  if FLastActivityMs = 0 then
+  begin
+    FLastActivityMs := Now_;
+    Exit;
+  end;
+  if (Now_ - FLastActivityMs) >= QWord(FBufferTrimIdleMs) then
+  begin
+    FProto.TrimBuffers;
+    if not FProto.HasOversizeBuffers then
+      FLastActivityMs := 0;
+  end;
+end;
+
+procedure TWSClient.SetOnMessage(AHandler: TWSClientMessage);
+begin
+  if Assigned(AHandler) and Assigned(FOnFragment) then
+    raise EWSClient.Create('choose either OnMessage or OnFragment');
+  FOnMessage := AHandler;
+end;
+
+procedure TWSClient.SetOnFragment(AHandler: TWSClientFragment);
+begin
+  if FOpen or FDelivering then
+    raise EWSClient.Create('set OnFragment before Connect');
+  if Assigned(AHandler) and Assigned(FOnMessage) then
+    raise EWSClient.Create('choose either OnMessage or OnFragment');
+  FOnFragment := AHandler;
+end;
+
+procedure TWSClient.Deliver(AText, AFirst, AFinal: Boolean; P: PByte;
+  ALen: NativeInt);
+var
+  Returned: Boolean;
+begin
+  // A send inside an earlier callback in this same read may have failed.
+  if not FOpen then Exit;
+  FDelivering := True;
+  Returned := False;
+  try
+    if Assigned(FOnFragment) then
+      FOnFragment(Self, AText, AFirst, AFinal, P, ALen)
+    else
+      FOnMessage(Self, AText, P, ALen);
+    Returned := True;
+  finally
+    FDelivering := False;
+    // An exception unwinding Ingest loses the rest of the read.
+    if not Returned then FOpen := False;
   end;
 end;
 
 procedure TWSClient.ProtoMessage(AText: Boolean; P: PByte; ALen: NativeInt);
 var
   N: Integer;
-  Returned: Boolean;
 begin
   if Assigned(FOnMessage) then
   begin
-    // A send inside an earlier handler call of this same read may have
-    // found the socket dead; the rest of the read is not the
-    // application's to see.
-    if not FOpen then Exit;
-    FDelivering := True;
-    Returned := False;
-    try
-      FOnMessage(Self, AText, P, ALen);
-      Returned := True;
-    finally
-      FDelivering := False;
-      // An exception is unwinding Ingest mid-read: the rest of the read
-      // is lost, so the stream cannot be trusted again.
-      if not Returned then FOpen := False;
-    end;
+    Deliver(AText, True, True, P, ALen);
     Exit;
   end;
   N := Length(FQueue);
@@ -834,21 +752,75 @@ begin
   Inc(FQTail);
 end;
 
-// No deadline for the TLS handshake itself, deliberately: lwpt keeps the
-// deadline it is given armed on the session for good, and every later
-// read or write that has to wait re-checks it — on macOS that is any
-// record split across TCP segments — so a long-lived connection would
-// fail once the handshake budget had passed. The deadline also fires
-// only when a call would block, and this socket blocks, so a bounded TLS
-// handshake needs the socket non-blocking through it as well as a way to
-// disarm the deadline afterwards. See HandshakeTimeoutMs.
-procedure TWSClient.StartTls(const AHost: string);
+function TWSClient.BuildTlsOptions: TTransportSecurityClientOptions;
 begin
+  if (FTlsOptions.CaFile <> '') and (Length(FTlsOptions.TrustAnchorsPem) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either CaFile or TrustAnchorsPem, not both');
+  if (FTlsOptions.ClientPkcs12Path <> '') and
+     (Length(FTlsOptions.ClientPkcs12) > 0) then
+    raise EWSClient.Create(
+      'invalid TLS options: set either ClientPkcs12Path or ClientPkcs12, not both');
+  Result := DefaultTransportSecurityClientOptions;
+  if FTlsOptions.CaFile <> '' then
+    Result.TrustAnchors := ReadFileBytes(FTlsOptions.CaFile)
+  else
+    Result.TrustAnchors := FTlsOptions.TrustAnchorsPem;
+  if FTlsOptions.TrustMode = wtmAnchorsOnly then
+    Result.TrustMode := tstmAnchorsOnly
+  else
+    Result.TrustMode := tstmSystemAndAnchors;
+  if FTlsOptions.ClientPkcs12Path <> '' then
+    Result.ClientPkcs12 := ReadFileBytes(FTlsOptions.ClientPkcs12Path)
+  else
+    Result.ClientPkcs12 := FTlsOptions.ClientPkcs12;
+  Result.ClientPkcs12Passphrase :=
+    UnicodeString(FTlsOptions.ClientPkcs12Passphrase);
+  Result.InsecureSkipVerify := FTlsOptions.InsecureSkipVerify;
+end;
+
+// Over wss:// with a positive HandshakeTimeoutMs, one monotonic deadline
+// covers TLS negotiation and the encrypted HTTP 101 upgrade; Connect
+// disarms it via TransportSecurityClearDeadline before ordinary traffic
+// starts so long-lived connections outlive the handshake budget. When
+// ADeadline = WSNoDeadline (HandshakeTimeoutMs <= 0), the unbounded
+// StartTransportSecurity overloads preserve the caller's socket mode.
+procedure TWSClient.StartTls(const AHost, APeer: string;
+  const AOpts: TTransportSecurityClientOptions; ADeadline: QWord);
+var
+  Remaining: Integer;
+  {$ifdef LINUX}
+  SigGuard: TSigPipeGuard;
+  {$endif}
+begin
+  {$ifdef LINUX}
+  EnterSigPipeGuard(SigGuard);
+  {$endif}
   try
-    StartTransportSecurity(FTls, FSock, AHost);
-  except
-    on E: ETransportSecurityError do
-      raise EWSClient.Create('TLS handshake failed: ' + E.Message);
+    try
+      if ADeadline <> WSNoDeadline then
+      begin
+        Remaining := RemainingMs(ADeadline);
+        if Remaining <= 0 then
+          raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+            [APeer, FHandshakeTimeoutMs]);
+        StartBoundedTransportSecurity(FTls, FSock, AHost, AOpts, Remaining);
+      end
+      else if TransportSecurityClientOptionsAreDefault(AOpts) then
+        StartTransportSecurity(FTls, FSock, AHost)
+      else
+        StartTransportSecurity(FTls, FSock, AHost, AOpts);
+    except
+      on E: ETransportSecurityTimeout do
+        raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+          [APeer, FHandshakeTimeoutMs]);
+      on E: ETransportSecurityError do
+        raise EWSClient.Create('TLS handshake failed: ' + E.Message);
+    end;
+  finally
+    {$ifdef LINUX}
+    LeaveSigPipeGuard(SigGuard);
+    {$endif}
   end;
   if not FTls.Active then
     raise EWSClient.Create('TLS handshake failed');
@@ -856,21 +828,19 @@ end;
 
 // Read the upgrade response up to its header terminator; bytes after it
 // (AHeaderEnd onwards) are frame data the server pipelined behind the
-// 101. Every blocking read waits on a readiness poll sized by what is
-// left of ADeadline first.
+// 101. Plaintext waits on a readiness poll sized by what is left of
+// ADeadline; bounded TLS relies on StartBoundedTransportSecurity's
+// socket deadline across partial records and buffered plaintext.
 function TWSClient.ReadUpgradeResponse(ADeadline: QWord;
   out AHeaderEnd: Integer; const APeer: string): RawByteString;
 var
   Buf: array[0..8191] of Byte;
-  Got, Ready: Integer;
+  Got, Ready, Scanned: Integer;
 begin
   Result := '';
   AHeaderEnd := 0;
   repeat
-    // Over TLS only the first read waits on the raw socket: a 101 spread
-    // over several records can already sit decrypted or buffered inside
-    // the TLS layer, where a readiness poll cannot see it.
-    if (ADeadline <> WSNoDeadline) and not (FUseTls and (Result <> '')) then
+    if (ADeadline <> WSNoDeadline) and not FUseTls then
     begin
       Ready := RemainingMs(ADeadline);
       if Ready > 0 then Ready := WaitSocket(FSock, False, Ready);
@@ -888,16 +858,50 @@ begin
     Got := RawRead(@Buf[0], SizeOf(Buf));
     if Got <= 0 then
     begin
+      if FTlsTimedOut then
+        raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+          [APeer, FHandshakeTimeoutMs]);
       if FTlsError <> '' then
         raise EWSClient.Create('connection lost in handshake: ' + FTlsError);
       raise EWSClient.Create('connection lost in handshake');
     end;
-    SetLength(Result, Length(Result) + Got);
-    Move(Buf[0], Result[Length(Result) - Got + 1], Got);
-    if Length(Result) > 64 * 1024 then
+    Scanned := Length(Result);
+    SetLength(Result, Scanned + Got);
+    Move(Buf[0], Result[Scanned + 1], Got);
+    AHeaderEnd := HandshakeFindEnd(@Result[1], Length(Result), Scanned);
+    if (AHeaderEnd > 64 * 1024) or
+       ((AHeaderEnd = 0) and (Length(Result) >= 64 * 1024)) then
       raise EWSClient.Create('handshake response too large');
-    AHeaderEnd := HandshakeFindEnd(Result);
   until AHeaderEnd > 0;
+end;
+
+procedure TWSClient.FinishUpgrade(const AKey: string; AOfferDeflate: Boolean;
+  AMaxMessage: NativeInt; ADeadline: QWord; const APeer: string);
+var
+  Raw: RawByteString;
+  HdrEnd: Integer;
+  Err: string;
+begin
+  Raw := ReadUpgradeResponse(ADeadline, HdrEnd, APeer);
+  if not ClientParseResponse(Copy(Raw, 1, HdrEnd), AKey, AOfferDeflate,
+      FProtocols, FDeflate, FSelectedProtocol, Err) then
+    raise EWSClient.Create('handshake rejected: ' + Err);
+  if FUseTls and (ADeadline <> WSNoDeadline) then
+    try
+      TransportSecurityClearDeadline(FTls);
+    except
+      on E: ETransportSecurityError do
+        raise EWSClient.Create('TLS handshake failed: ' + E.Message);
+    end;
+
+  FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage, FLazyDeflate);
+  if Assigned(FOnFragment) then FProto.OnFragment := Deliver
+  else FProto.OnMessage := ProtoMessage;
+  FOpen := True;
+
+  // Anything the server pipelined behind its 101 goes straight in.
+  if HdrEnd < Length(Raw) then
+    Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd);
 end;
 
 procedure TWSClient.Connect(const AUrl: string; AOfferDeflate: Boolean;
@@ -905,48 +909,65 @@ procedure TWSClient.Connect(const AUrl: string; AOfferDeflate: Boolean;
 var
   Url: TWSUrl;
   Key, Req, Err: string;
-  Raw: RawByteString;
-  HdrEnd: Integer;
+  Sent, Written: Integer;
   Deadline: QWord;
+  TlsOpts: TTransportSecurityClientOptions;
 begin
-  // Inside OnMessage the previous connection's read is still running on
+  // Inside a handler the previous connection's read is still running on
   // the protocol object a reconnect would free.
   if FDelivering then
-    raise EWSClient.Create('cannot connect from inside OnMessage');
+    raise EWSClient.Create('cannot connect from inside a delivery handler');
   if FOpen then raise EWSClient.Create('already connected');
   ResetConnection;
   // Refused before any socket exists, a URL carrying CR/LF included.
   if not WSParseUrl(AUrl, Url, Err) then raise EWSClient.Create(Err);
   FUseTls := Url.Secure;
+  TlsOpts := DefaultTransportSecurityClientOptions;
+  if FUseTls then
+  begin
+    TlsOpts := BuildTlsOptions;
+    if not TransportSecurityClientOptionsAreDefault(TlsOpts) then
+      try
+        ValidateTransportSecurityClientOptions(TlsOpts);
+      except
+        on E: ETransportSecurityError do
+          raise EWSClient.Create('invalid TLS options: ' + E.Message);
+      end;
+  end;
 
   try
-    FSock := ResolveAndConnect(Url, FConnectTimeoutMs);
+    try
+      FSock := WSClientResolveAndConnect(Url, FConnectTimeoutMs);
+    except
+      on E: EWSClientConnect do
+        raise EWSClient.Create(E.Message);
+    end;
     Deadline := DeadlineAfter(FHandshakeTimeoutMs);
-    if FUseTls then StartTls(Url.Host);
+    if FUseTls then StartTls(Url.Host, Url.Authority, TlsOpts, Deadline);
 
     Key := ClientGenerateKey;
     Req := ClientBuildRequest(Url.HostHeader, Url.Resource, Key,
-      AOfferDeflate);
-    if RawWrite(@Req[1], Length(Req)) <> Length(Req) then
-      raise EWSClient.Create('handshake send failed');
+      AOfferDeflate, FOrigin, FProtocols, FExtraHeaders);
+    Sent := 0;
+    while Sent < Length(Req) do
+    begin
+      Written := RawWrite(@Req[Sent + 1], Length(Req) - Sent);
+      if Written <= 0 then
+      begin
+        if FTlsTimedOut then
+          raise EWSClient.CreateFmt('handshake with %s timed out after %d ms',
+            [Url.Authority, FHandshakeTimeoutMs]);
+        if FTlsError <> '' then
+          raise EWSClient.Create('handshake send failed: ' + FTlsError);
+        raise EWSClient.Create('handshake send failed');
+      end;
+      Inc(Sent, Written);
+    end;
 
-    Raw := ReadUpgradeResponse(Deadline, HdrEnd, Url.Authority);
-    if not ClientParseResponse(Copy(Raw, 1, HdrEnd), Key, AOfferDeflate,
-        FDeflate, Err) then
-      raise EWSClient.Create('handshake rejected: ' + Err);
-
-    FProto := TWSProtocol.Create(wsrClient, FDeflate, AMaxMessage);
-    FProto.OnMessage := ProtoMessage;
-    FOpen := True;
-
-    // Anything the server pipelined behind its 101 goes straight in.
-    if HdrEnd < Length(Raw) then
-      if not FProto.Ingest(@Raw[HdrEnd + 1], Length(Raw) - HdrEnd) then
-        FOpen := False;
-    FlushOut;
+    FinishUpgrade(Key, AOfferDeflate, AMaxMessage, Deadline, Url.Authority);
   except
     // Nothing half-open survives a failed Connect (a raising OnMessage
-    // on a pipelined message included). The protocol object stays for
+    // or OnFragment on pipelined data included). The protocol object stays for
     // CloseCode until the next Connect or Free.
     FOpen := False;
     ReleaseTransport;
@@ -954,21 +975,23 @@ begin
   end;
 end;
 
-function TWSClient.PumpOnce: Boolean;
+procedure TWSClient.Ingest(P: PByte; ALen: NativeInt);
+var
+  Accepted: Boolean;
+begin
+  Accepted := FProto.Ingest(P, ALen);
+  NoteOversizeActivity;
+  FlushOut; // a Close echo must leave before retiring this connection
+  if not Accepted or FProto.CloseDone then FOpen := False;
+end;
+
+procedure TWSClient.PumpOnce;
 var
   Got: Integer;
 begin
-  Result := False;
   Got := RawRead(@FRecvBuf[0], Length(FRecvBuf));
-  if Got <= 0 then
-  begin
-    FOpen := False;
-    Exit;
-  end;
-  Result := FProto.Ingest(@FRecvBuf[0], Got);
-  FlushOut; // pongs / close echoes leave immediately
-  if not Result then FOpen := False;
-  if FProto.CloseDone then FOpen := False;
+  if Got <= 0 then FOpen := False
+  else Ingest(@FRecvBuf[0], Got);
 end;
 
 // True when the socket has bytes to read within ATimeoutMs milliseconds
@@ -1005,7 +1028,7 @@ begin
   // Ingest is not re-entrant, and FRecvBuf is what the running handler
   // may be looking at.
   if FDelivering then
-    raise EWSClient.Create('cannot read from inside OnMessage');
+    raise EWSClient.Create('cannot read from inside a delivery handler');
 end;
 
 function TWSClient.ReadMessage(out AText: Boolean; out AData: TBytes): Boolean;
@@ -1049,6 +1072,7 @@ begin
       Exit(wrrMessage);
     end;
     if not FOpen then Exit(wrrClosed);
+    MaybeTrimIdleBuffers;
     Exit(wrrTimeout);
   end;
 
@@ -1069,35 +1093,67 @@ begin
     if not FOpen then Exit(wrrClosed);
     Remaining := Int64(Deadline) - Int64(WSMonotonicMs);
   end;
+  MaybeTrimIdleBuffers;
   Result := wrrTimeout;
 end;
 
 procedure TWSClient.SendText(const S: RawByteString);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  FProto.SendText(S);
+  try
+    FProto.SendText(S);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
 end;
 
 procedure TWSClient.SendBinary(P: PByte; ALen: NativeInt);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  FProto.SendBinary(P, ALen);
+  try
+    FProto.SendBinary(P, ALen);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
+end;
+
+function TWSClient.BeginMessage(AText: Boolean): Boolean;
+begin
+  if not FOpen then raise EWSClient.Create('not connected');
+  Result := FProto.BeginMessage(AText);
+end;
+
+function TWSClient.SendFragment(P: PByte; ALen: NativeInt;
+  AFinal: Boolean): Boolean;
+begin
+  if not FOpen then raise EWSClient.Create('not connected');
+  Result := FProto.SendFragment(P, ALen, AFinal);
+  if Result then FlushOut;
+end;
+
+function TWSClient.EndMessage(P: PByte; ALen: NativeInt): Boolean;
+begin
+  Result := SendFragment(P, ALen, True);
 end;
 
 procedure TWSClient.Ping(const S: RawByteString);
 begin
   if not FOpen then raise EWSClient.Create('not connected');
-  if S <> '' then
-    FProto.SendPing(@S[1], Length(S))
-  else
-    FProto.SendPing(nil, 0);
+  try
+    if S <> '' then
+      FProto.SendPing(@S[1], Length(S))
+    else
+      FProto.SendPing(nil, 0);
+  except
+    on E: EWSProtocol do raise EWSClient.Create(E.Message);
+  end;
   FlushOut;
 end;
 
 // Pump until the peer's close echo arrives or CloseTimeoutMs runs out.
-// Messages arriving meanwhile still queue (or reach OnMessage).
+// Messages arriving meanwhile still queue (or reach OnMessage / OnFragment).
 procedure TWSClient.AwaitCloseEcho;
 var
   Deadline: QWord;
@@ -1122,24 +1178,34 @@ begin
   end;
   if FDelivering then
   begin
-    // Inside OnMessage the read below us is still running and cannot be
+    // Inside OnMessage or OnFragment the read below us is still running and cannot be
     // re-entered to wait for the echo: send the close frame and leave the
     // echo to the reads that follow, or to a later Close.
     if FOpen then
     begin
-      FProto.SendClose(ACode, AReason);
+      try
+        FProto.SendClose(ACode, AReason);
+      except
+        on E: EWSProtocol do raise EWSClient.Create(E.Message);
+      end;
       FlushOut;
     end;
     Exit;
   end;
-  // CloseDone, not CloseSent: a close sent from inside OnMessage still
+  // CloseDone, not CloseSent: a close sent from inside OnMessage or OnFragment still
   // gets its bounded wait for the echo here.
+  // A rejected caller-supplied reason leaves the connection usable.
+  if FOpen and not FProto.CloseDone then
+    try
+      FProto.SendClose(ACode, AReason);
+    except
+      on E: EWSProtocol do raise EWSClient.Create(E.Message);
+    end;
   try
     if FOpen and not FProto.CloseDone then
     begin
-      FProto.SendClose(ACode, AReason); // no-op once a close went out
       FlushOut;
-      AwaitCloseEcho; // an OnMessage raise unwinds through here
+      AwaitCloseEcho; // a receive-handler raise unwinds through here
     end;
   finally
     FOpen := False;
@@ -1149,12 +1215,29 @@ end;
 
 function TWSClient.CloseCode: Word;
 begin
-  if FProto <> nil then Result := FProto.CloseCode else Result := 1006;
+  if (FProto = nil) or (not FOpen and not FProto.CloseSent and
+     not FProto.CloseReceived) then Exit(1006);
+  Result := FProto.CloseCode;
 end;
 
 function TWSClient.CloseReason: string;
 begin
   if FProto <> nil then Result := FProto.CloseReason else Result := '';
+end;
+
+function TWSClient.CloseReceived: Boolean;
+begin
+  Result := (FProto <> nil) and FProto.CloseReceived;
+end;
+
+function TWSClient.PeerCloseCode: Word;
+begin
+  if FProto <> nil then Result := FProto.PeerCloseCode else Result := 1006;
+end;
+
+function TWSClient.PeerCloseReason: string;
+begin
+  if FProto <> nil then Result := FProto.PeerCloseReason else Result := '';
 end;
 
 end.

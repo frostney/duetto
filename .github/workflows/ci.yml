@@ -33,23 +33,27 @@ name: CI
 #             Server direction only; client direction stays on Linux.
 #
 
-# The lwpt toolchain comes from its published release (checksum-
-# verified per-platform tarball, no sibling checkout, no bootstrap);
-# dependencies resolve from the lwpt release tag lwpt.toml pins (which
-# may trail LWPT_VERSION) and are verified against the committed
-# lockfile + .lwpt/modules tree via install --frozen.
+# setup-lwpt installs LWPT_VERSION from the matching release archive.
+# lwpt install --frozen verifies the dependencies pinned by lwpt.toml
+# and lwpt.lock against the committed .lwpt/modules tree.
 
 on:
   push:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      split_server:
+        description: Run base and each compression subgroup in fresh fuzzingclient processes
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 env:
-  LWPT_VERSION: "0.8.0"
+  LWPT_VERSION: "0.11.0"
+  WINDOWS_FPC_ROOT: 'C:\fpc322'
 
 jobs:
   test:
@@ -63,34 +67,24 @@ jobs:
         include:
           - target: x86_64-linux
             runner: ubuntu-latest
-            lwpt-asset: linux-x64
             fpc-install: apt
             format-check: true   # one runner runs format-check (platform-independent)
           - target: aarch64-linux
             runner: ubuntu-24.04-arm
-            lwpt-asset: linux-arm64
             fpc-install: apt
           - target: aarch64-darwin
             runner: macos-latest
-            lwpt-asset: macos-arm64
             fpc-install: brew
           - target: x86_64-darwin
             runner: macos-15-intel
-            lwpt-asset: macos-x64
             fpc-install: brew
           - target: x86_64-win64
             runner: windows-latest
-            lwpt-asset: windows-x64
-            lwpt-archive: zip
             fpc-install: choco
-            fpc-win-target: x86_64-win64
             exe: .exe
           - target: i386-win32
             runner: windows-latest
-            lwpt-asset: windows-x86
-            lwpt-archive: zip
             fpc-install: choco
-            fpc-win-target: i386-win32
             exe: .exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -110,12 +104,9 @@ jobs:
           fpc -iV
           [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
 
-      - name: Install FPC (brew)
+      - name: Install verified FPC 3.2.2 (macOS)
         if: matrix.fpc-install == 'brew'
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+        run: tools/install-macos-fpc.sh ${{ matrix.target }}
 
       # One official installer carries native win32 and the win64 cross
       # set (choco's package is i386-only and downloads.freepascal.org
@@ -130,72 +121,16 @@ jobs:
           Write-Host "downloaded $($f.Length) bytes"
           $hash = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
           if ($hash -ne "8c255390544b051388b577eb61c6191a04883264afe0e3369b3600a56daf7bde") { Write-Error "installer SHA-256 mismatch: $hash"; exit 1 }
-          $proc = Start-Process -Wait -PassThru -FilePath $f.FullName -ArgumentList "/VERYSILENT","/NORESTART","/SP-","/DIR=C:\fpc322"
+          $proc = Start-Process -Wait -PassThru -FilePath $f.FullName -ArgumentList "/VERYSILENT","/NORESTART","/SP-","/DIR=$env:WINDOWS_FPC_ROOT"
           Write-Host "installer exit code $($proc.ExitCode)"
           if ($proc.ExitCode -ne 0) { exit 1 }
 
-      - name: Locate FPC (Windows)
-        if: matrix.fpc-install == 'choco'
-        run: |
-          # Add the FPC bin to PATH for subsequent steps. Chocolatey has
-          # used both C:\fpc and C:\tools\freepascal layouts over time.
-          FPC_BIN=""
-          for candidate_root in /c/fpc322 /c/tools/freepascal /c/fpc; do
-            if [ -d "$candidate_root" ]; then
-              FPC_BIN=$(find "$candidate_root" -name fpc.exe -type f 2>/dev/null | head -1)
-              if [ -n "$FPC_BIN" ]; then break; fi
-            fi
-          done
-          if [ -z "$FPC_BIN" ]; then echo "::error::Chocolatey FPC install: fpc.exe not found"; exit 1; fi
-          echo "Using FPC at $FPC_BIN"
-          echo "$(dirname "$FPC_BIN")" >> "$GITHUB_PATH"
-          echo "LWPT_FPC=$(cygpath -w "$FPC_BIN")" >> "$GITHUB_ENV"
-          INSTANTFPC_BIN=$(find "$(dirname "$FPC_BIN")" -name instantfpc.exe -type f 2>/dev/null | head -1)
-          if [ -n "$INSTANTFPC_BIN" ]; then
-            echo "LWPT_INSTANTFPC=$(cygpath -w "$INSTANTFPC_BIN")" >> "$GITHUB_ENV"
-          fi
-          FPC_UNIT_PATHS=""
-          for unit_dir in rtl rtl-objpas rtl-generics rtl-extra fcl-base fcl-process paszlib hash; do
-            UNIT_PATH=""
-            for unit_target in ${{ matrix.fpc-win-target }} i386-win32 x86_64-win64; do
-              UNIT_PATH=$(find /c/fpc322 /c/tools/freepascal /c/fpc -path "*/units/${unit_target}/${unit_dir}" -type d 2>/dev/null | head -1 || true)
-              if [ -n "$UNIT_PATH" ]; then break; fi
-            done
-            if [ -n "$UNIT_PATH" ]; then
-              UNIT_PATH_WIN=$(cygpath -w "$UNIT_PATH")
-              if [ -z "$FPC_UNIT_PATHS" ]; then
-                FPC_UNIT_PATHS="$UNIT_PATH_WIN"
-              else
-                FPC_UNIT_PATHS="${FPC_UNIT_PATHS};${UNIT_PATH_WIN}"
-              fi
-            fi
-          done
-          echo "LWPT_FPC_UNIT_PATHS=$FPC_UNIT_PATHS" >> "$GITHUB_ENV"
-          # win64 legs: the combo install's cross backend produces
-          # genuine x86_64 binaries (fpc.exe defaults to i386-win32).
-          if [ "${{ matrix.fpc-win-target }}" = "x86_64-win64" ]; then
-            PPCX64=$(find /c/fpc322 -name ppcrossx64.exe -type f 2>/dev/null | head -1)
-            if [ -z "$PPCX64" ]; then echo "::error::ppcrossx64.exe not found in the combo install"; exit 1; fi
-            echo "LWPT_FPC=$(cygpath -w "$PPCX64")" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install lwpt (release binary, checksum-verified)
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          ASSET="lwpt-${LWPT_VERSION}-${{ matrix.lwpt-asset }}"
-          BASE="https://github.com/frostney/lwpt/releases/download/${LWPT_VERSION}"
-          EXT="tar.gz"
-          if [ "${{ matrix.lwpt-archive }}" = "zip" ]; then EXT="zip"; fi
-          curl -fsSLO "${BASE}/${ASSET}.${EXT}"
-          curl -fsSLO "${BASE}/lwpt-${LWPT_VERSION}-checksums.txt"
-          if command -v shasum >/dev/null 2>&1; then
-            shasum -a 256 -c <(grep "${ASSET}.${EXT}" "lwpt-${LWPT_VERSION}-checksums.txt")
-          else
-            sha256sum -c <(grep "${ASSET}.${EXT}" "lwpt-${LWPT_VERSION}-checksums.txt")
-          fi
-          if [ "$EXT" = "zip" ]; then unzip -q "${ASSET}.zip"; else tar xzf "${ASSET}.tar.gz"; fi
-          echo "$RUNNER_TEMP/${ASSET}" >> "$GITHUB_PATH"
+      - name: Install LWPT
+        uses: frostney/setup-lwpt@7db1bcf0bea3964a19208bc980344cc20bf74359
+        with:
+          version: ${{ env.LWPT_VERSION }}
+          windows-target: ${{ runner.os == 'Windows' && matrix.target || '' }}
+          windows-fpc-root: ${{ runner.os == 'Windows' && env.WINDOWS_FPC_ROOT || '' }}
 
       - name: lwpt install --frozen (verify lockfile + committed modules)
         run: lwpt install --frozen
@@ -222,11 +157,11 @@ jobs:
       - name: lwpt test (co-located unit suites)
         run: lwpt test
 
-      # WSINTEROP_REQUIRE_TLS: the Linux legs carry the server's only
-      # runtime TLS coverage; a missing OpenSSL must fail, not skip.
+      # The openssl CLI generates temporary loopback identities only.
+      # All Windows client and server handshakes run through SChannel.
       - name: wsinterop (live-socket battery, own client vs own server)
         env:
-          WSINTEROP_REQUIRE_TLS: ${{ matrix.fpc-install == 'apt' && '1' || '' }}
+          WSINTEROP_REQUIRE_TLS: '1'
         run: ./build/wsinterop${{ matrix.exe }}
 
       # Cross-implementation net vs the python `websockets` reference,
@@ -267,17 +202,10 @@ jobs:
           fpc -iV
           [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
 
-      - name: Install lwpt (release binary, checksum-verified)
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          ASSET="lwpt-${LWPT_VERSION}-linux-x64"
-          BASE="https://github.com/frostney/lwpt/releases/download/${LWPT_VERSION}"
-          curl -fsSLO "${BASE}/${ASSET}.tar.gz"
-          curl -fsSLO "${BASE}/lwpt-${LWPT_VERSION}-checksums.txt"
-          shasum -a 256 -c <(grep "${ASSET}.tar.gz" "lwpt-${LWPT_VERSION}-checksums.txt")
-          tar xzf "${ASSET}.tar.gz"
-          echo "$RUNNER_TEMP/${ASSET}" >> "$GITHUB_PATH"
+      - name: Install LWPT
+        uses: frostney/setup-lwpt@7db1bcf0bea3964a19208bc980344cc20bf74359
+        with:
+          version: ${{ env.LWPT_VERSION }}
 
       - name: lwpt install + build (wsecho + wsautobahn)
         run: |
@@ -285,14 +213,24 @@ jobs:
           lwpt build wsecho wsautobahn
 
       - name: Autobahn fuzzingclient vs wsecho (server under test)
+        timeout-minutes: 20
+        env:
+          AUTOBAHN_SPLIT: ${{ (github.event_name != 'workflow_dispatch' || inputs.split_server) && '1' || '0' }}
         run: ./tools/autobahn.sh server
 
       - name: Autobahn fuzzingserver vs wsautobahn (client under test)
+        timeout-minutes: 20
         run: ./tools/autobahn.sh client
+
+      - name: Autobahn failure diagnostics
+        if: failure() || cancelled()
+        run: |
+          free -h || true
+          sudo dmesg -T 2>/dev/null | grep -iE "oom|killed process" | tail -n 30 || true
 
       - name: Upload Autobahn reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: autobahn-reports
           retention-days: 30
@@ -316,23 +254,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install FPC (brew)
-        run: |
-          brew install fpc
-          fpc -iV
-          [ "$(fpc -iV)" = "3.2.2" ] || { echo "::error::FPC $(fpc -iV) installed, 3.2.2 pinned"; exit 1; }
+      - name: Install verified FPC 3.2.2 (macOS)
+        run: tools/install-macos-fpc.sh aarch64-darwin
 
-      - name: Install lwpt (release binary, checksum-verified)
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          ASSET="lwpt-${LWPT_VERSION}-macos-arm64"
-          BASE="https://github.com/frostney/lwpt/releases/download/${LWPT_VERSION}"
-          curl -fsSLO "${BASE}/${ASSET}.tar.gz"
-          curl -fsSLO "${BASE}/lwpt-${LWPT_VERSION}-checksums.txt"
-          shasum -a 256 -c <(grep "${ASSET}.tar.gz" "lwpt-${LWPT_VERSION}-checksums.txt")
-          tar xzf "${ASSET}.tar.gz"
-          echo "$RUNNER_TEMP/${ASSET}" >> "$GITHUB_PATH"
+      - name: Install LWPT
+        uses: frostney/setup-lwpt@7db1bcf0bea3964a19208bc980344cc20bf74359
+        with:
+          version: ${{ env.LWPT_VERSION }}
 
       - name: Build wsecho
         run: |
@@ -364,34 +292,12 @@ jobs:
           "$HOME/Library/Python/2.7/bin/wstest" --help >/dev/null
 
       - name: Autobahn fuzzingclient vs wsecho (native, both agents)
-        run: |
-          set -euo pipefail
-          ./build/wsecho --port=9002 --quiet &
-          PID_DEFLATE=$!
-          ./build/wsecho --port=9003 --quiet --no-deflate &
-          PID_PLAIN=$!
-          sleep 1
-          mkdir -p reports-macos
-          cat > "$RUNNER_TEMP/fuzzingclient-macos.json" <<'JSON'
-          {
-              "outdir": "./reports-macos",
-              "servers": [
-                  {"agent": "duetto-macos", "url": "ws://127.0.0.1:9002"},
-                  {"agent": "duetto-macos-nodeflate", "url": "ws://127.0.0.1:9003"}
-              ],
-              "cases": ["*"],
-              "exclude-cases": [],
-              "exclude-agent-cases": {}
-          }
-          JSON
-          "$HOME/Library/Python/2.7/bin/wstest" -m fuzzingclient -s "$RUNNER_TEMP/fuzzingclient-macos.json"
-          kill "$PID_DEFLATE" "$PID_PLAIN" || true
-          python3 tools/autobahn-check.py reports-macos/index.json
+        run: WSTEST="$HOME/Library/Python/2.7/bin/wstest" ./tools/autobahn.sh server-macos
 
       - name: Upload macOS Autobahn reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: autobahn-macos-reports
           retention-days: 30
-          path: reports-macos/
+          path: tests/autobahn/reports/

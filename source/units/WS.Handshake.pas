@@ -4,7 +4,7 @@ unit WS.Handshake;
 // permessage-deflate offer/response negotiation. Pure string work —
 // transports feed it raw header blocks.
 
-{$I Shared.inc}
+{$I WS.Shared.inc}
 
 interface
 
@@ -19,8 +19,9 @@ type
     Enabled: Boolean;
     ServerNoTakeover: Boolean;  // our compressor resets per message (server role)
     ClientNoTakeover: Boolean;  // peer compressor resets per message
-    ServerMaxBits: Integer;     // window bits our compressor uses, 9..15
-    ClientMaxBits: Integer;     // window bits peer compressor uses, 9..15
+    ServerMaxBits: Integer;     // server compressor, 8..15 on receipt
+    ClientMaxBits: Integer;     // client compressor, 8..15 on receipt
+    ServerMaxBitsPresent: Boolean;
     procedure Reset;
   end;
 
@@ -49,7 +50,10 @@ type
     Host: string;
     Key: string;
     Version: Integer;
+    UnsupportedVersion: Boolean;
     Protocols: string;          // raw Sec-WebSocket-Protocol value (app decides)
+    SelectedProtocol: string;   // chosen subprotocol echoed in 101 ('' = none)
+    ExtraHeaders: string;       // validated 'Name: Value'#13#10 lines appended to 101
     Origin: string;             // raw Origin value ('' when absent; app decides)
     Deflate: TWSDeflateParams;  // negotiated result (Enabled=False if none)
     Kind: TWSRequestKind;       // classification (valid even when parse fails)
@@ -78,11 +82,37 @@ function ComputeAccept(const AKey: string): string;
 // pipelined request, never a header of this message.
 function HeaderValue(const ARaw, AName: string): string;
 
+// Header / subprotocol helpers for RFC 6455 §4.1 / §4.2.2 validation.
+function HandshakeValidHeaderName(const S: string): Boolean;
+function HandshakeValidHeaderValue(const S: string): Boolean;
+// True when AName is managed by TWSClient's typed handshake options or
+// WebSocket/HTTP framing (Host, Upgrade, Connection, Origin,
+// Content-Length, Transfer-Encoding, Sec-WebSocket-*).
+function HandshakeIsReservedClientHeader(const AName: string): Boolean;
+// True when AName is managed by the server's 101 response framing
+// (Upgrade, Connection, Sec-WebSocket-Accept/Extensions/Protocol,
+// Content-Length, Transfer-Encoding).
+function HandshakeIsReservedServerHeader(const AName: string): Boolean;
+// True when CRLF-delimited AHeaders already contains a header matching
+// AName (case-insensitive).
+function HandshakeHasHeaderName(const AHeaders, AName: string): Boolean;
+// Validate and join a client subprotocol offer list per RFC 6455 §4.1:
+// rejects empty/invalid tokens and duplicates while preserving order.
+function HandshakeJoinProtocols(const AProtocols: array of string;
+  out AJoined, AErr: string): Boolean;
+// Case-sensitive exact token match against a comma-separated
+// Sec-WebSocket-Protocol offer list (RFC 6455 §4.1).
+function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
+// Pick the first offered subprotocol present in AAllowed ('' if none).
+function HandshakeMatchProtocol(const AOffered: string;
+  const AAllowed: array of string): string;
+
 // --- server role ---------------------------------------------------------
 function ServerParseRequest(const ARaw: RawByteString; AAllowDeflate: Boolean;
   out AHS: TWSServerHandshake): Boolean;
 function ServerBuildResponse(const AHS: TWSServerHandshake): RawByteString;
-function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString;
+function ServerBuildReject(ACode: Integer; const AReason: string;
+  AAdvertiseVersion: Boolean = False): RawByteString;
 
 // --- client role ---------------------------------------------------------
 // Crypto-quality random bytes (/dev/urandom on Unix, Randomize fallback).
@@ -90,13 +120,20 @@ function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString
 procedure WSRandomBytes(P: PByte; N: Integer);
 function ClientGenerateKey: string;
 function ClientBuildRequest(const AHost, APath, AKey: string;
-  AOfferDeflate: Boolean): string;
+  AOfferDeflate: Boolean): string; overload;
+function ClientBuildRequest(const AHost, APath, AKey: string;
+  AOfferDeflate: Boolean; const AOrigin, AProtocols,
+  AExtraHeaders: string): string; overload;
 // AOfferedDeflate must mirror what ClientBuildRequest was called with:
 // a server selecting an extension the client never offered is a §4.1
 // connection failure.
 function ClientParseResponse(const ARaw, AKey: string;
   AOfferedDeflate: Boolean;
-  out ADeflate: TWSDeflateParams; out AErr: string): Boolean;
+  out ADeflate: TWSDeflateParams; out AErr: string): Boolean; overload;
+function ClientParseResponse(const ARaw, AKey: string;
+  AOfferedDeflate: Boolean; const AOfferedProtocols: string;
+  out ADeflate: TWSDeflateParams; out ASelectedProtocol: string;
+  out AErr: string): Boolean; overload;
 
 implementation
 
@@ -243,6 +280,7 @@ begin
   ClientNoTakeover := False;
   ServerMaxBits := 15;
   ClientMaxBits := 15;
+  ServerMaxBitsPresent := False;
 end;
 
 function HandshakeFindEnd(ABuf: PByte; ALen: Integer): Integer; overload;
@@ -313,15 +351,190 @@ begin
   end;
 end;
 
-// Collect every value of header AName (case-insensitive) from a raw header
-// block, joined with ', ' — RFC 7230 list semantics, needed because clients
-// may split Sec-WebSocket-Extensions across multiple header lines.
-function HeaderValue(const ARaw, AName: string): string;
+function HandshakeValidHeaderName(const S: string): Boolean;
 var
-  LineStart, I, Colon: Integer;
-  Line, N: string;
+  I: Integer;
+  C: AnsiChar;
+begin
+  if S = '' then Exit(False);
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    // RFC 7230 tchar subset: printable ASCII minus separators/delimiters.
+    if (Ord(C) <= 32) or (Ord(C) >= 127) or
+       (C in ['(', ')', '<', '>', '@', ',', ';', ':', '\', '"',
+              '/', '[', ']', '?', '=', '{', '}']) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+function HandshakeValidHeaderValue(const S: string): Boolean;
+var
+  I: Integer;
+  B: Byte;
+begin
+  // RFC 9110 §5.5: field values permit VCHAR (0x21..0x7E), SP (0x20),
+  // HTAB (0x09), and obs-text (0x80..0xFF); reject all other CTLs
+  // (0x00..0x08, 0x0A..0x1F, 0x7F).
+  for I := 1 to Length(S) do
+  begin
+    B := Ord(S[I]);
+    if ((B < 32) and (B <> 9)) or (B = 127) then Exit(False);
+  end;
+  Result := True;
+end;
+
+// Client handshake response header checks and protocol joining live below
+// HandshakeHasProtocol because HandshakeJoinProtocols checks duplicates
+// through it.
+function HandshakeIsReservedClientHeader(const AName: string): Boolean;
+begin
+  Result := SameText(AName, 'Host') or
+    SameText(AName, 'Upgrade') or
+    SameText(AName, 'Connection') or
+    SameText(AName, 'Origin') or
+    SameText(AName, 'Content-Length') or
+    SameText(AName, 'Transfer-Encoding') or
+    SameText(AName, 'Sec-WebSocket-Key') or
+    SameText(AName, 'Sec-WebSocket-Accept') or
+    SameText(AName, 'Sec-WebSocket-Version') or
+    SameText(AName, 'Sec-WebSocket-Extensions') or
+    SameText(AName, 'Sec-WebSocket-Protocol');
+end;
+
+function HandshakeIsReservedServerHeader(const AName: string): Boolean;
+begin
+  Result := SameText(AName, 'Upgrade') or
+    SameText(AName, 'Connection') or
+    SameText(AName, 'Content-Length') or
+    SameText(AName, 'Transfer-Encoding') or
+    SameText(AName, 'Sec-WebSocket-Accept') or
+    SameText(AName, 'Sec-WebSocket-Extensions') or
+    SameText(AName, 'Sec-WebSocket-Protocol');
+end;
+
+function HandshakeHasHeaderName(const AHeaders, AName: string): Boolean;
+var
+  I, LineStart, Colon: Integer;
+  Line, Existing: string;
+begin
+  Result := False;
+  if (AHeaders = '') or (AName = '') then Exit;
+  LineStart := 1;
+  I := 1;
+  while I <= Length(AHeaders) do
+  begin
+    if (AHeaders[I] = #13) and (I < Length(AHeaders)) and
+       (AHeaders[I + 1] = #10) then
+    begin
+      Line := Copy(AHeaders, LineStart, I - LineStart);
+      Colon := Pos(':', Line);
+      if Colon > 1 then
+      begin
+        Existing := Copy(Line, 1, Colon - 1);
+        if SameText(Existing, AName) then Exit(True);
+      end;
+      Inc(I, 2);
+      LineStart := I;
+    end
+    else
+      Inc(I);
+  end;
+end;
+
+function HandshakeHasProtocol(const AOffered, ASelected: string): Boolean;
+var
+  Rest, Item: string;
+  P: Integer;
+begin
+  Result := False;
+  if (AOffered = '') or (ASelected = '') then Exit;
+  Rest := AOffered;
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P = 0 then
+    begin
+      Item := Trim(Rest);
+      Rest := '';
+    end
+    else
+    begin
+      Item := Trim(Copy(Rest, 1, P - 1));
+      Rest := Copy(Rest, P + 1, MaxInt);
+    end;
+    if Item = ASelected then Exit(True);
+  end;
+end;
+
+function HandshakeJoinProtocols(const AProtocols: array of string;
+  out AJoined, AErr: string): Boolean;
+var
+  I: Integer;
+  Tok: string;
+begin
+  AJoined := '';
+  AErr := '';
+  for I := 0 to High(AProtocols) do
+  begin
+    Tok := Trim(AProtocols[I]);
+    if (Tok = '') or (not HandshakeValidHeaderName(Tok)) then
+    begin
+      AErr := Format('invalid subprotocol token ''%s''', [AProtocols[I]]);
+      Exit(False);
+    end;
+    if HandshakeHasProtocol(AJoined, Tok) then
+    begin
+      AErr := Format('duplicate subprotocol token ''%s''', [Tok]);
+      Exit(False);
+    end;
+    if AJoined <> '' then AJoined := AJoined + ', ';
+    AJoined := AJoined + Tok;
+  end;
+  Result := True;
+end;
+
+function HandshakeMatchProtocol(const AOffered: string;
+  const AAllowed: array of string): string;
+var
+  Rest, Item: string;
+  P, I: Integer;
 begin
   Result := '';
+  if (AOffered = '') or (Length(AAllowed) = 0) then Exit;
+  Rest := AOffered;
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P = 0 then
+    begin
+      Item := Trim(Rest);
+      Rest := '';
+    end
+    else
+    begin
+      Item := Trim(Copy(Rest, 1, P - 1));
+      Rest := Copy(Rest, P + 1, MaxInt);
+    end;
+    if Item = '' then Continue;
+    for I := 0 to High(AAllowed) do
+      if Item = AAllowed[I] then Exit(Item);
+  end;
+end;
+
+// Collect every value of header AName (case-insensitive) from a raw header
+// block, joined with ', ' — RFC 7230 list semantics — and report how many
+// matching header lines appeared (so callers can distinguish an absent
+// header from a present empty one, or reject duplicate single-value fields).
+procedure HeaderCountAndValue(const ARaw, AName: string;
+  out ACount: Integer; out AVal: string);
+var
+  LineStart, I, Colon: Integer;
+  Line, N, V: string;
+begin
+  ACount := 0;
+  AVal := '';
   LineStart := 1;
   for I := 1 to Length(ARaw) do
     if ARaw[I] = #10 then
@@ -340,11 +553,20 @@ begin
         N := Trim(Copy(Line, 1, Colon - 1));
         if SameText(N, AName) then
         begin
-          if Result <> '' then Result := Result + ', ';
-          Result := Result + Trim(Copy(Line, Colon + 1, MaxInt));
+          Inc(ACount);
+          V := Trim(Copy(Line, Colon + 1, MaxInt));
+          if AVal <> '' then AVal := AVal + ', ';
+          AVal := AVal + V;
         end;
       end;
     end;
+end;
+
+function HeaderValue(const ARaw, AName: string): string;
+var
+  UnusedCount: Integer;
+begin
+  HeaderCountAndValue(ARaw, AName, UnusedCount, Result);
 end;
 
 function StripQuotes(const S: string): string;
@@ -400,25 +622,25 @@ begin
 
     if Name = 'server_no_context_takeover' then
     begin
-      if (Value <> '') or SeenServerNT then Exit;
+      if (EQ <> 0) or SeenServerNT then Exit;
       SeenServerNT := True;
       D.ServerNoTakeover := True;
     end
     else if Name = 'client_no_context_takeover' then
     begin
-      if (Value <> '') or SeenClientNT then Exit;
+      if (EQ <> 0) or SeenClientNT then Exit;
       SeenClientNT := True;
       D.ClientNoTakeover := True;
     end
     else if Name = 'server_max_window_bits' then
     begin
-      // In offers and responses this always carries a value 8..15. We
-      // can honor 9..15 (zlib cannot produce a true 8-bit window), so an
-      // 8 makes this offer unacceptable.
+      // The receiver can inflate every RFC window. Only our own
+      // compressor needs at least 9 bits.
       if SeenServerMB then Exit;
       SeenServerMB := True;
-      if not TryStrToInt(Value, Bits) then Exit;
-      if (Bits < 9) or (Bits > 15) then Exit;
+      if not TryStrToInt(Value, Bits) or (IntToStr(Bits) <> Value) then Exit;
+      if (Bits < 8) or (Bits > 15) or ((Bits = 8) and not AIsResponse) then Exit;
+      D.ServerMaxBitsPresent := True;
       D.ServerMaxBits := Bits;
     end
     else if Name = 'client_max_window_bits' then
@@ -428,12 +650,12 @@ begin
       if Value = '' then
       begin
         // Valid only in an offer: "I could limit my window if you ask."
-        if AIsResponse then Exit;
+        if AIsResponse or (EQ <> 0) then Exit;
       end
       else
       begin
-        if not TryStrToInt(Value, Bits) then Exit;
-        if (Bits < 9) or (Bits > 15) then Exit;
+        if not TryStrToInt(Value, Bits) or (IntToStr(Bits) <> Value) then Exit;
+        if (Bits < 8) or (Bits > 15) or ((Bits = 8) and AIsResponse) then Exit;
         D.ClientMaxBits := Bits;
       end;
     end
@@ -696,9 +918,12 @@ begin
     Exit;
   end;
 
-  AHS.Version := StrToIntDef(H[ShiVersion].Value, -1);
-  if AHS.Version <> 13 then
+  if H[ShiVersion].Value = '13' then
+    AHS.Version := 13
+  else
   begin
+    AHS.Version := StrToIntDef(H[ShiVersion].Value, -1);
+    AHS.UnsupportedVersion := H[ShiVersion].Value <> '';
     AHS.Failure := 'unsupported version';
     Exit;
   end;
@@ -731,6 +956,13 @@ begin
     'Sec-WebSocket-Accept: ');
   B.App(ComputeAccept(AHS.Key));
   B.App(#13#10);
+  if (AHS.SelectedProtocol <> '') and
+     HandshakeValidHeaderValue(AHS.SelectedProtocol) then
+  begin
+    B.App('Sec-WebSocket-Protocol: ');
+    B.App(AHS.SelectedProtocol);
+    B.App(#13#10);
+  end;
   if AHS.Deflate.Enabled then
   begin
     B.App('Sec-WebSocket-Extensions: permessage-deflate');
@@ -738,20 +970,22 @@ begin
       B.App('; server_no_context_takeover');
     if AHS.Deflate.ClientNoTakeover then
       B.App('; client_no_context_takeover');
-    // Echo server_max_window_bits only when the client constrained it;
-    // 15 is the default so a silent 15 needs no parameter.
-    if AHS.Deflate.ServerMaxBits < 15 then
+    // An explicitly offered 15 still requires an answer (§7.1.2.1).
+    if AHS.Deflate.ServerMaxBitsPresent or (AHS.Deflate.ServerMaxBits < 15) then
     begin
       B.App('; server_max_window_bits=');
       B.App(IntToStr(AHS.Deflate.ServerMaxBits));
     end;
     B.App(#13#10);
   end;
+  if AHS.ExtraHeaders <> '' then
+    B.App(AHS.ExtraHeaders);
   B.App(#13#10);
   Result := B.Done;
 end;
 
-function ServerBuildReject(ACode: Integer; const AReason: string): RawByteString;
+function ServerBuildReject(ACode: Integer; const AReason: string;
+  AAdvertiseVersion: Boolean): RawByteString;
 var
   StatusText: string;
   B: TWSStrBuilder;
@@ -770,7 +1004,7 @@ begin
   B.App(' ');
   B.App(StatusText);
   B.App(#13#10'Connection: close'#13#10);
-  if ACode = 426 then
+  if (ACode = 426) or AAdvertiseVersion then
     B.App('Sec-WebSocket-Version: 13'#13#10);
   B.App('Content-Length: ');
   B.App(IntToStr(Length(AReason)));
@@ -822,6 +1056,13 @@ end;
 
 function ClientBuildRequest(const AHost, APath, AKey: string;
   AOfferDeflate: Boolean): string;
+begin
+  Result := ClientBuildRequest(AHost, APath, AKey, AOfferDeflate, '', '', '');
+end;
+
+function ClientBuildRequest(const AHost, APath, AKey: string;
+  AOfferDeflate: Boolean; const AOrigin, AProtocols,
+  AExtraHeaders: string): string;
 var
   B: TWSStrBuilder;
 begin
@@ -835,8 +1076,22 @@ begin
     'Sec-WebSocket-Key: ');
   B.App(AKey);
   B.App(#13#10'Sec-WebSocket-Version: 13'#13#10);
+  if AOrigin <> '' then
+  begin
+    B.App('Origin: ');
+    B.App(AOrigin);
+    B.App(#13#10);
+  end;
+  if AProtocols <> '' then
+  begin
+    B.App('Sec-WebSocket-Protocol: ');
+    B.App(AProtocols);
+    B.App(#13#10);
+  end;
   if AOfferDeflate then
     B.App('Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits'#13#10);
+  if AExtraHeaders <> '' then
+    B.App(AExtraHeaders);
   B.App(#13#10);
   Result := B.Done;
 end;
@@ -845,11 +1100,23 @@ function ClientParseResponse(const ARaw, AKey: string;
   AOfferedDeflate: Boolean;
   out ADeflate: TWSDeflateParams; out AErr: string): Boolean;
 var
-  EOL, SC: Integer;
-  StatusLine, Ext, Name, Params: string;
+  UnusedProto: string;
+begin
+  Result := ClientParseResponse(ARaw, AKey, AOfferedDeflate, '',
+    ADeflate, UnusedProto, AErr);
+end;
+
+function ClientParseResponse(const ARaw, AKey: string;
+  AOfferedDeflate: Boolean; const AOfferedProtocols: string;
+  out ADeflate: TWSDeflateParams; out ASelectedProtocol: string;
+  out AErr: string): Boolean;
+var
+  EOL, SC, ProtoCount: Integer;
+  StatusLine, Ext, Name, Params, Proto: string;
 begin
   Result := False;
   ADeflate.Reset;
+  ASelectedProtocol := '';
   AErr := '';
 
   EOL := Pos(#13#10, ARaw);
@@ -875,6 +1142,38 @@ begin
   begin
     AErr := 'Sec-WebSocket-Accept mismatch';
     Exit;
+  end;
+
+  HeaderCountAndValue(ARaw, 'Sec-WebSocket-Protocol', ProtoCount, Proto);
+  if ProtoCount > 1 then
+  begin
+    AErr := 'server sent multiple Sec-WebSocket-Protocol headers';
+    Exit;
+  end;
+  if ProtoCount = 1 then
+  begin
+    Proto := Trim(Proto);
+    if Proto = '' then
+    begin
+      AErr := 'server sent empty Sec-WebSocket-Protocol';
+      Exit;
+    end;
+    if AOfferedProtocols = '' then
+    begin
+      AErr := 'server selected unoffered subprotocol: ' + Proto;
+      Exit;
+    end;
+    if Pos(',', Proto) > 0 then
+    begin
+      AErr := 'server selected multiple subprotocols: ' + Proto;
+      Exit;
+    end;
+    if not HandshakeHasProtocol(AOfferedProtocols, Proto) then
+    begin
+      AErr := 'server selected unoffered subprotocol: ' + Proto;
+      Exit;
+    end;
+    ASelectedProtocol := Proto;
   end;
 
   Ext := Trim(HeaderValue(ARaw, 'Sec-WebSocket-Extensions'));
