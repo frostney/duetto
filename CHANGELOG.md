@@ -2,6 +2,12 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.10.1] - 2026-12-16
+
+### Bug Fixes
+
+- verify Pong payload and post-ping echo, and sweep upgrade close splits (#150)
+
 ## [0.10.0] - 2026-12-16
 
 ### Bug Fixes
