@@ -26,11 +26,17 @@ type
   end;
 
   TClientUpgradeTests = class(TTestSuite)
+  private
+    procedure ExpectMaskedCloseReply(const AWritten: RawByteString;
+      AExpectedCode: Word);
+    procedure VerifyCloseSplit(const AKey: string;
+      const AChunks: array of RawByteString);
   public
     procedure SetupTests; override;
     procedure TestHeaderCapAllowsPipelinedBody;
     procedure TestHeaderCapRejectsOversizeAndUnterminated;
     procedure TestPipelinedCloseEndsOpenDuringUpgrade;
+    procedure TestPipelinedCloseAtEveryByteBoundary;
   end;
 
 function MakeServerFrame(AOpcode: Byte;
@@ -196,6 +202,66 @@ begin
   end;
 end;
 
+procedure TClientUpgradeTests.ExpectMaskedCloseReply(
+  const AWritten: RawByteString; AExpectedCode: Word);
+var
+  Hdr: TWSFrameHeader;
+  Code: Word;
+begin
+  Expect<Boolean>(Length(AWritten) >= 8).ToBe(True);
+  Expect<Boolean>(ParseFrameHeader(PByte(@AWritten[1]),
+    Length(AWritten), Hdr) = wprOK).ToBe(True);
+  Expect<Boolean>(Hdr.Fin).ToBe(True);
+  Expect<Integer>(Hdr.Opcode).ToBe(WS_OP_CLOSE);
+  Expect<Boolean>(Hdr.Masked).ToBe(True);
+  Expect<Integer>(Hdr.PayloadLen).ToBe(2);
+  Expect<Integer>(Length(AWritten)).ToBe(Hdr.HeaderLen + Hdr.PayloadLen);
+  Code := (Word(Byte(AWritten[Hdr.HeaderLen + 1]) xor Byte(Hdr.MaskKey and $FF)) shl 8) or
+    Word(Byte(AWritten[Hdr.HeaderLen + 2]) xor Byte((Hdr.MaskKey shr 8) and $FF));
+  Expect<Integer>(Code).ToBe(AExpectedCode);
+end;
+
+procedure TClientUpgradeTests.VerifyCloseSplit(const AKey: string;
+  const AChunks: array of RawByteString);
+var
+  Cli: TScriptedClient;
+  IsText, Rejected: Boolean;
+  Data: TBytes;
+  Got: RawByteString;
+begin
+  Cli := TScriptedClient.Create;
+  try
+    Cli.SetChunks(AChunks);
+    Cli.RunUpgrade(AKey);
+
+    Expect<Boolean>(Cli.ReadMessage(IsText, Data)).ToBe(True);
+    Expect<Boolean>(IsText).ToBe(True);
+    SetLength(Got, Length(Data));
+    if Length(Data) > 0 then Move(Data[0], Got[1], Length(Data));
+    Expect<Boolean>(Got = 'OK').ToBe(True);
+    Expect<Boolean>(Cli.ReadMessage(IsText, Data)).ToBe(False);
+
+    Expect<Boolean>(Cli.Open).ToBe(False);
+    Expect<Boolean>(Cli.CloseReceived).ToBe(True);
+    Expect<Integer>(Cli.PeerCloseCode).ToBe(1000);
+    Expect<Boolean>(Cli.PeerCloseReason = 'bye').ToBe(True);
+    Expect<Integer>(Cli.CloseCode).ToBe(1000);
+    Expect<Boolean>(Cli.CloseReason = 'bye').ToBe(True);
+    ExpectMaskedCloseReply(Cli.Written, 1000);
+
+    Rejected := False;
+    try
+      Cli.SendText('late');
+    except
+      on E: EWSClient do
+        Rejected := Pos('not connected', E.Message) > 0;
+    end;
+    Expect<Boolean>(Rejected).ToBe(True);
+  finally
+    Cli.Free;
+  end;
+end;
+
 procedure TClientUpgradeTests.TestPipelinedCloseEndsOpenDuringUpgrade;
 const
   Key = 'dGhlIHNhbXBsZSBub25jZQ==';
@@ -205,8 +271,6 @@ var
   IsText: Boolean;
   Data: TBytes;
   Got: RawByteString;
-  Hdr: TWSFrameHeader;
-  Code: Word;
 begin
   Wire := Make101OfSize(Key, 0) +
     MakeServerFrame(WS_OP_TEXT, 'OK') +
@@ -221,15 +285,7 @@ begin
     Expect<Boolean>(Cli.CloseReceived).ToBe(True);
     Expect<Integer>(Cli.PeerCloseCode).ToBe(1000);
     Expect<Boolean>(Cli.PeerCloseReason = 'bye').ToBe(True);
-    Expect<Boolean>(Length(Cli.Written) >= 8).ToBe(True);
-    Expect<Boolean>(ParseFrameHeader(PByte(@Cli.Written[1]),
-      Length(Cli.Written), Hdr) = wprOK).ToBe(True);
-    Expect<Integer>(Hdr.Opcode).ToBe(WS_OP_CLOSE);
-    Expect<Boolean>(Hdr.Masked).ToBe(True);
-    Expect<Integer>(Hdr.PayloadLen).ToBe(2);
-    Code := (Word(Byte(Cli.Written[Hdr.HeaderLen + 1]) xor Byte(Hdr.MaskKey and $FF)) shl 8) or
-      Word(Byte(Cli.Written[Hdr.HeaderLen + 2]) xor Byte((Hdr.MaskKey shr 8) and $FF));
-    Expect<Integer>(Code).ToBe(1000);
+    ExpectMaskedCloseReply(Cli.Written, 1000);
 
     // The greeting queued ahead of Close remains readable, then wrrClosed.
     Expect<Boolean>(Cli.ReadMessage(IsText, Data, 0) = wrrMessage).ToBe(True);
@@ -243,6 +299,27 @@ begin
   end;
 end;
 
+procedure TClientUpgradeTests.TestPipelinedCloseAtEveryByteBoundary;
+const
+  Key = 'dGhlIHNhbXBsZSBub25jZQ==';
+var
+  Wire: RawByteString;
+  Cut, I: Integer;
+  SingleBytes: array of RawByteString;
+begin
+  Wire := Make101OfSize(Key, 0) +
+    MakeServerFrame(WS_OP_TEXT, 'OK') +
+    MakeServerFrame(WS_OP_CLOSE, #$03#$E8'bye');
+  for Cut := 1 to Length(Wire) - 1 do
+    VerifyCloseSplit(Key,
+      [Copy(Wire, 1, Cut), Copy(Wire, Cut + 1, Length(Wire) - Cut)]);
+
+  SetLength(SingleBytes, Length(Wire));
+  for I := 1 to Length(Wire) do
+    SingleBytes[I - 1] := Wire[I];
+  VerifyCloseSplit(Key, SingleBytes);
+end;
+
 procedure TClientUpgradeTests.SetupTests;
 begin
   Test('65536-byte header allows pipelined body past 65536 total bytes',
@@ -251,6 +328,8 @@ begin
     TestHeaderCapRejectsOversizeAndUnterminated);
   Test('pipelined greeting + Close clears Open and flushes echo in upgrade',
     TestPipelinedCloseEndsOpenDuringUpgrade);
+  Test('101 + greeting + Close yields identical state at every byte split',
+    TestPipelinedCloseAtEveryByteBoundary);
 end;
 
 begin
