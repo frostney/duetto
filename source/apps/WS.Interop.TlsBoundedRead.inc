@@ -434,14 +434,16 @@ var
   SndBuf: LongInt;
   Buf: array[0..8191] of Byte;
   StopAt: QWord;
-  FrameErr: Boolean;
+  FrameErr, TlsStarted: Boolean;
   CloseSt: TTransportSecurityState;
 begin
   FFd := AcceptCancellable(5000);
   if FFd < 0 then Exit;
-  BeginTransportSecurityServer(FConn, FCtx);
+  TlsStarted := False;
   try
     try
+      BeginTransportSecurityServer(FConn, FCtx);
+      TlsStarted := True;
       if not DoHandshakeAndUpgrade(Parsed) then Exit;
       Resp := ServerBuildResponse(Parsed);
 
@@ -706,7 +708,8 @@ begin
       end;
     end;
   finally
-    AbortTransportSecurityServer(FConn);
+    if TlsStarted then
+      AbortTransportSecurityServer(FConn);
     CloseSocket(FFd);
   end;
 end;
@@ -789,7 +792,7 @@ var
   Cli: TWSClient;
   Host: TTlsBoundedCallbackHost;
   SrvT: TServerThread;
-  IsText, IsText1, Ok, PeerOk, ObservedBp: Boolean;
+  IsText, IsText1, Ok, PeerOk, ObservedBp, SrvStarted: Boolean;
   PeerCount: Integer;
   Data: TBytes;
   Raw1: RawByteString;
@@ -980,6 +983,7 @@ begin
 
     // Also verify OnMessage sending from inside a bounded wss:// read.
     SrvT := TServerThread.Create(True);
+    SrvStarted := False;
     Host := TTlsBoundedCallbackHost.Create;
     Cli := TWSClient.Create;
     try
@@ -987,6 +991,7 @@ begin
       SrvT.Srv.OnMessage := Echo.OnMsg;
       SrvT.Srv.Start;
       SrvT.Start;
+      SrvStarted := True;
       Host.SendInHandler := True;
       Cli.TlsOptions := CliTls;
       Cli.OnMessage := Host.HandleMessage;
@@ -1002,7 +1007,13 @@ begin
     finally
       FreeAndNil(Cli);
       Host.Free;
-      StopServerThread(SrvT);
+      if SrvStarted then
+        StopServerThread(SrvT)
+      else if SrvT <> nil then
+      begin
+        FreeAndNil(SrvT.Srv);
+        FreeAndNil(SrvT);
+      end;
     end;
 
     // 4a. Clean peer Close during timed wss:// read
@@ -1161,12 +1172,14 @@ begin
 
     // 6. HandshakeTimeoutMs <= 0 opt-out still supports timed ReadMessage & polls
     SrvT := TServerThread.Create(True);
+    SrvStarted := False;
     Cli := TWSClient.Create;
     try
       SrvT.Srv := TWSServer.Create(0, ATls, True);
       SrvT.Srv.OnMessage := Echo.OnMsg;
       SrvT.Srv.Start;
       SrvT.Start;
+      SrvStarted := True;
       Cli.TlsOptions := CliTls;
       Cli.HandshakeTimeoutMs := 0;
       Cli.Connect(Format('wss://127.0.0.1:%d/', [SrvT.Srv.Port]));
@@ -1184,7 +1197,13 @@ begin
           [Elapsed]));
     finally
       FreeAndNil(Cli);
-      StopServerThread(SrvT);
+      if SrvStarted then
+        StopServerThread(SrvT)
+      else if SrvT <> nil then
+      begin
+        FreeAndNil(SrvT.Srv);
+        FreeAndNil(SrvT);
+      end;
     end;
   finally
     CloseTransportSecurityServerContext(Ctx);
