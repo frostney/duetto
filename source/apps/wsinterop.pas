@@ -6319,6 +6319,7 @@ type
     OversizePingRejected: Boolean;
     BadCloseRejected: Boolean;
     RepeatBadCloseRejected: Boolean;
+    BadCloseDone: LongInt;
     HeaderMode: Integer; // 0=normal, 1=multi Set-Cookie, 2=reserved, 3=dup
     function HandleUpgrade(var AContext: TWSUpgradeContext): Boolean;
     procedure HandleOpen(AConn: TWSConnection);
@@ -6403,18 +6404,22 @@ begin
     else if FragBody = 'bad-close-probe' then
     begin
       try
-        AConn.Close(1000, #$C3#$28);
-      except
-        on EWSProtocol do BadCloseRejected := True;
-      end;
-      if AConn.SendText(@RawByteString('still-open')[1], 10) then
-      begin
-        AConn.Close(1000, 'closing-ok');
         try
           AConn.Close(1000, #$C3#$28);
         except
-          on EWSProtocol do RepeatBadCloseRejected := True;
+          on EWSProtocol do BadCloseRejected := True;
         end;
+        if AConn.SendText(@RawByteString('still-open')[1], 10) then
+        begin
+          AConn.Close(1000, 'closing-ok');
+          try
+            AConn.Close(1000, #$C3#$28);
+          except
+            on EWSProtocol do RepeatBadCloseRejected := True;
+          end;
+        end;
+      finally
+        InterLockedExchange(BadCloseDone, 1);
       end;
     end
     else
@@ -6481,6 +6486,9 @@ end;
 {$endif}
 
 procedure RunServerApiSection(var AStressPhase: ShortString);
+const
+  BadCloseWaitMs = 2000;
+  BadClosePollMs = 5;
 var
   ApiSrvT: TServerThread;
   Host: TApiHost;
@@ -6491,7 +6499,7 @@ var
   Cli_: TWSClient;
   IsText: Boolean;
   Data, Data2: TBytes;
-  CorkT0, CorkFirstMs: QWord;
+  CorkT0, CorkFirstMs, Deadline: QWord;
   {$ifdef LINUX}
   FaultSrv: TWSServer;
   EpFd: Integer;
@@ -6591,10 +6599,19 @@ begin
         (AsRaw(Data2) = 'cork-b'),
         Format('server-api: write corking buffers replies when MaxPendingOutput = 0 (first reply %d ms)',
           [CorkFirstMs]));
+      Host.BadCloseDone := 0;
       Cli_.SendText('bad-close-probe');
-      Check((Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
+      GotFrag := (Cli_.ReadMessage(IsText, Data, 2000) = wrrMessage) and
         IsText and (AsRaw(Data) = 'still-open') and
-        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrClosed) and
+        (Cli_.ReadMessage(IsText, Data2, 2000) = wrrClosed);
+      // AConn.Close flushes immediately before the repeat invalid-UTF-8 Close
+      // check runs on the server thread; wait for HandleFragment to finish.
+      Deadline := WSMonotonicMs + BadCloseWaitMs;
+      while (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) = 0) and
+            (WSMonotonicMs < Deadline) do
+        Sleep(BadClosePollMs);
+      Check(GotFrag and
+        (InterLockedCompareExchange(Host.BadCloseDone, 0, 0) <> 0) and
         Host.BadCloseRejected and Host.RepeatBadCloseRejected and
         (Cli_.CloseCode = 1000) and (Cli_.CloseReason = 'closing-ok'),
         'server-api: invalid UTF-8 Close raises EWSProtocol on open and closing connections without tearing down');
