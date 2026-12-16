@@ -231,10 +231,10 @@ var
   Tls: TWSTransportTls;
   // Lives for the whole run so a reload (#82) can re-read the source.
   PassphraseSource: TPassphraseSource;
-  I: Integer;
+  I, ListenPort: Integer;
 begin
   PortOpt := TIntegerOption.Create('port',
-    'Listen port; 0 binds an ephemeral port (default 9001)');
+    'Listen port from 0 to 65535. 0 binds an ephemeral port (default 9001)');
   NoDeflateOpt := TFlagOption.Create('no-deflate',
     'Refuse permessage-deflate during negotiation');
   QuietOpt := TFlagOption.Create('quiet',
@@ -266,6 +266,9 @@ begin
       if Positionals.Count > 0 then
         raise TParseError.CreateFmt('unexpected argument: %s',
           [Positionals[0]]);
+      ListenPort := PortOpt.ValueOr(9001);
+      if (ListenPort < 0) or (ListenPort > High(Word)) then
+        raise TParseError.Create('--port must be between 0 and 65535');
       if BindOpt.Present and (BindOpt.ValueOr('') = '') then
         raise TParseError.Create('--bind needs an address');
       PassphraseSource := ResolvePassphraseSource(Pkcs12Opt, Pkcs12PassOpt,
@@ -293,7 +296,7 @@ begin
         Tls.Pkcs12Path := Pkcs12Opt.ValueOr('');
         Tls.Pkcs12Passphrase := ReadPassphrase(PassphraseSource);
       end;
-      Srv := TWSServer.Create(PortOpt.ValueOr(9001), Tls,
+      Srv := TWSServer.Create(Word(ListenPort), Tls,
         not NoDeflateOpt.Present, WS_DEFAULT_MAX_MESSAGE, BindOpt.ValueOr(''));
     except
       on E: Exception do
@@ -308,6 +311,16 @@ begin
       Srv.OnMessage := Echo.OnMsg;
       if not QuietOpt.Present then
         Srv.OnOpen := Echo.OnOpen;
+      try
+        Srv.Start;
+      except
+        on E: Exception do
+        begin
+          WriteLn(ErrOutput, 'wsecho: ', E.Message);
+          ExitCode := 1;
+          Exit;
+        end;
+      end;
       WriteLn('listening on ', Srv.Port);
       Flush(Output);
       {$ifdef UNIX}
