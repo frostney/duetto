@@ -352,8 +352,10 @@ were recorded and kept without filtering:
 Running on the two quietest CCD1 physical cores (`CPU 9` server, `CPU 8`
 generator, median SMT sibling busy `0.1%` to `0.8%`, `0.0%` steal)
 brought the same-binary controls below 1% at 20 B (`0.44%` / `0.81%`)
-and `0.91%` to `1.65%` at 1 KiB, and established a reproducible ~2.5%
-regression in `0.3.0` over `0.1.0` across all 16/16 blocks:
+and `0.91%` to `1.65%` at 1 KiB. All 16/16 blocks were negative with
+point estimates around `-2.5%` (`-2.48%` at 20 B, `-2.59%` at 1 KiB),
+while the 95% `t` confidence intervals (`[-3.72%, -1.25%]` and
+`[-3.25%, -1.93%]`) still cross the `-2%` boundary:
 
 | Size | `0.1.0` median [min..max] | `0.3.0` median [min..max] | Controls (`0.1.0` / `0.3.0` med abs) | Block-paired mean (`t` 95% CI) | Bootstrap mean 95% CI | Blocks < 0 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -383,16 +385,20 @@ blocks on `CPU 9 / 8`, 14 s, 100 connections):
 
 | Experiment | Size | Blocks | Same-binary controls (med abs) | Block-paired mean (`t` 95% CI) | Bootstrap mean 95% CI | Freq-adjusted mean |
 | --- | --- | --- | --- | --- | --- | --- |
-| `0.3.0-noeh` vs `0.1.0` (only `HandleHandshakeData` extracted) | 20 B | 4 | 0.92% / 0.76% (0/4 > 2%) | **-1.12%** [-2.36%, +0.12%] | [-1.62%, -0.34%] | - |
-| `0.3.0-noeh` vs `0.1.0` | 1 KiB | 4 | 0.95% / 1.18% (0/4 > 2%) | **-1.43%** [-3.59%, +0.73%] | [-2.21%, -0.07%] | - |
-| `HEAD-fixed` vs `HEAD` (`727dca4`) | 20 B | 6 | 0.67% / 0.44% (0/6 > 2%) | **+0.72%** [+0.08%, +1.37%] | [+0.24%, +1.08%] | **+2.18%** [+0.10%, +4.26%] |
+| `0.3.0-noeh` vs `0.1.0` (only `HandleHandshakeData` extracted) | 20 B | 4 | 0.92% / 0.76% (1/4, 0/4 > 2%) | **-1.12%** [-2.36%, +0.12%] | [-1.62%, -0.34%] | +0.13% [-1.55%, +1.82%] |
+| `0.3.0-noeh` vs `0.1.0` | 1 KiB | 4 | 0.95% / 1.18% (1/4, 0/4 > 2%) | **-1.43%** [-3.59%, +0.73%] | [-2.21%, -0.07%] | -2.33% [-2.87%, -1.79%] |
+| `HEAD-fixed` vs `HEAD` (`727dca4`) | 20 B | 6 | 0.67% / 0.44% (2/6, 0/6 > 2%) | **+0.72%** [+0.08%, +1.37%] | [+0.24%, +1.08%] | **+2.18%** [+0.10%, +4.26%] |
 | `HEAD-fixed` vs `HEAD` (sib 9–19%) | 1 KiB | 6 | 4.15% / 4.62% | -0.44% [-2.87%, +2.00%] | [-2.07%, +1.21%] | -0.11% [-2.20%, +1.98%] |
 | `HEAD-fixed` vs `0.1.0` | 20 B | 6 | 7.34% / 2.00% | **+10.31%** [+5.75%, +14.87%] | [+6.98%, +13.10%] | **+10.56%** [+5.40%, +15.71%] |
 | `HEAD-fixed` vs `0.1.0` | 1 KiB | 6 | 5.88% / 6.91% | **+4.05%** [+0.76%, +7.33%] | [+1.94%, +6.58%] | **+6.20%** [+3.23%, +9.18%] |
 
-Extracting `HandleHandshakeData` cut `0.3.0`'s regression more than in
-half (`-2.48% -> -1.12%` at 20 B; `-2.59% -> -1.43%` at 1 KiB), showing
-that the accidental exception frame pushed `0.3.0` past the 2% budget.
+Extracting `HandleHandshakeData` reduced the raw block-paired point
+estimate by `55%` at 20 B (`-2.48% -> -1.12%`) and `45%` at 1 KiB
+(`-2.59% -> -1.43%`), while the 4-block 95% `t` intervals
+(`[-2.36%, +0.12%]` and `[-3.59%, +0.73%]`) still cross the `-2%`
+boundary (and frequency-adjusted 1 KiB remained `-2.33%`), identifying
+the accidental exception frame as a major contributor without proving
+it was the sole cause of the historical `0.3.0` vs `0.1.0` gap.
 Applying the matching fix to `source/units/WS.Server.pas` (extracting
 `HandleHandshakeData`, guarding `NoteActivity` when idle/ping timers are
 off, and avoiding a duplicate `UpdateTrimClock` call in `IngestAndFlush`)
@@ -413,8 +419,9 @@ frames. Keep the two comparisons distinct:
 
 ### Peer throughput including `tokio-websockets` (`load_test`, 100 connections)
 
-Confirmatory runs with the fixed `duetto` binary on `CPU 9 / 8` (2
-balanced groups, medians and `[min..max]` ranges, `0.0%` steal):
+Confirmatory runs with the `HEAD-fixed` candidate `duetto` binary on
+`CPU 9 / 8` (2 rotated groups across 5 contenders, medians and
+`[min..max]` ranges, `0.0%` steal):
 
 | Payload | duetto | `tokio-websockets` 0.13.4 | `tungstenite` 0.21.0 | `websockets` 17.1 | uWebSockets (reference) |
 | --- | --- | --- | --- | --- | --- |
@@ -424,18 +431,22 @@ balanced groups, medians and `[min..max]` ranges, `0.0%` steal):
 | 256 KiB | 12,763 [12.5k..13.0k] | **13,993** [13.9k..14.1k] | 4,144 [3.9k..4.4k] | 6,475 [6.2k..6.8k] | 12,393 [11.9k..12.9k] |
 
 In the confirmatory separate-core runs (and consistent with an earlier
-3-group `CPU 10 / 12` series: duetto `200.4k` / `189.0k` / `140.1k` /
-`12.8k` vs `tokio-websockets` `189.4k` / `181.0k` / `135.2k` / `14.6k`),
-`duetto` edges out `tokio-websockets` at 20 B (`1.03x`), 1 KiB
-(`1.02x`), and 16 KiB (`1.14x`; `1.04x` on `CPU 10 / 12` where sibling
-busy% was lower for `tokio-websockets`), runs at `94%` to `96%` of
-uWebSockets at 20 B and 1 KiB, and trails `tokio-websockets` at 256 KiB
-(`0.91x`; `0.88x` on `CPU 10 / 12`) where AVX2/AVX-512 masking pulls
-ahead of duetto's SSE2 masking. Note that the `16 KiB` and `256 KiB`
-uWebSockets rows in the `CPU 9 / 8` run saw `10%` to `23%` SMT sibling
-contention (`14.8k` on quieter `CPU 10 / 12`).
+3-rotated-group `CPU 10 / 12` series on pre-fix `main` `727dca4`:
+duetto `200.4k` / `189.0k` / `140.1k` / `12.8k` vs `tokio-websockets`
+`189.4k` / `181.0k` / `135.2k` / `14.6k`), `duetto` edges out
+`tokio-websockets` at 20 B (`1.03x`), 1 KiB (`1.02x`), and 16 KiB
+(`1.14x`; `1.04x` on `CPU 10 / 12` where sibling busy% was lower for
+`tokio-websockets`), runs at `94%` to `96%` of uWebSockets at 20 B and
+1 KiB, and trails `tokio-websockets` at 256 KiB (`0.91x`; `0.88x` on
+`CPU 10 / 12`); the cause of the 256 KiB difference was not profiled
+separately (duetto uses SSE2 masking on x86_64 while `tokio-websockets`
+uses wider SIMD where available, alongside other transport and buffering
+differences). Note that the `16 KiB` and `256 KiB` uWebSockets rows in
+the `CPU 9 / 8` run saw `8%` to `24%` server SMT sibling contention
+(`14.8k` on quieter `CPU 10 / 12`).
 
-Shared-core (`CPU 10 / 10`, 2 balanced groups, same Zen 4 host):
+Shared-core (`CPU 10 / 10`, 2 rotated groups across 5 contenders, same
+Zen 4 host, earlier pre-fix `main` `727dca4` build):
 
 | Payload | duetto | `tokio-websockets` 0.13.4 | `tungstenite` 0.21.0 | `websockets` 17.1 | uWebSockets (reference) |
 | --- | --- | --- | --- | --- | --- |
@@ -449,24 +460,39 @@ Shared-core (`CPU 10 / 10`, 2 balanced groups, same Zen 4 host):
 Unlike the sequential `codecbench.py` numbers above (one Python message
 at a time), `tools/latbench` drives 100 concurrent `TCP_NODELAY`
 connections from a single-threaded Tokio client pinned to `CPU 8`
-against each server on `CPU 9` (2 s warmup, 8 s measurement, 2 balanced
-groups, every echoed payload verified byte for byte).
+against each server on `CPU 9` (`HEAD-fixed` candidate `duetto`, 2 s
+warmup, 8 s measurement, 2 rotated groups across 4 contenders, every
+echoed payload verified byte for byte).
 
-**Closed-loop concurrent load (`--rate=0`, 1 in-flight message per connection):**
+Measurement-window disclosure: the 2026-12-16 latency percentiles in
+this section (closed-loop, paced, and `wss://` below) were captured
+with the then-current completion-window cutoff (`done` in
+`[warmup_end, measure_end]`). Under that cutoff, warmup replies
+completing after `warmup_end` were included and requests admitted before
+`measure_end` that completed after `measure_end` were excluded (which
+could omit a late stall crossing the cutoff). `tools/latbench` has since
+been updated to record latency by admission window
+`[warmup_end, measure_end)` and count completion-window throughput
+separately; the recorded 2026-12-16 distributions are preserved as
+measured rather than rewritten or mixed with later runs (the bare-metal
+Zen 4 host was under heavy shared load during the follow-up pass).
+
+**Closed-loop concurrent load (`--rate=0`, 1 in-flight message per connection, 2026-12-16 completion cutoff):**
 
 | Payload | duetto `p50` / `p99` (`p99.9`) µs | `tokio-websockets` `p50` / `p99` (`p99.9`) µs | `tungstenite` `p50` / `p99` (`p99.9`) µs | uWebSockets `p50` / `p99` (`p99.9`) µs |
 | --- | --- | --- | --- | --- |
-| 20 B | 527.1 / 620.0 (672.7) [p99 557..684] | 525.6 / 550.6 (625.9) [548..553] | 681.2 / 723.0 (786.0) [722..724] | 527.2 / 561.0 (627.6) [555..567] |
+| 20 B | 527.1 / 620.0 (672.7) [p99 556..684] | 525.6 / 550.6 (625.9) [548..553] | 681.2 / 723.0 (786.0) [722..724] | 527.2 / 561.0 (627.6) [555..567] |
 | 1 KiB | **546.8 / 584.0** (694.2) [573..595] | 551.1 / 616.6 (749.4) [616..617] | 695.5 / 915.3 (1,242.0) [842..989] | 548.9 / 621.5 (742.2) [618..625] |
-| 16 KiB | 810.7 / 881.0 (1,014.3) [867..896] | **782.9 / 839.6** (1,048.0) [830..849] | 1,377.2 / 1,816.6 (3,106.8) [1,812..1,822] | 843.3 / 904.2 (1,076.6) [882..926] |
+| 16 KiB | 810.7 / 881.0 (1,014.3) [867..896] | **782.9 / 839.6** (1,048.0) [830..849] | 1,377.2 / 1,816.6 (3,106.8) [1,812..1,821] | 843.3 / 904.2 (1,076.6) [882..926] |
 
 Verified closed-loop throughputs in the same runs: `188.9k` / `182.4k` /
 `122.8k` msg/s for `duetto`, `189.9k` / `179.2k` / `127.2k` for
 `tokio-websockets`, `146.1k` / `143.4k` / `71.7k` for `tungstenite`, and
 `189.1k` / `180.1k` / `118.2k` for `uWebSockets` (zero byte mismatches
-across 35.8 million verified echoes).
+across 36,796,884 verified echoes including warmup; 29,426,070 counted
+in the 8 s measurement windows).
 
-**Paced concurrent load (`--rate=25000` msg/s aggregate across 100 connections):**
+**Paced concurrent load (`--rate=25000` msg/s aggregate across 100 connections, 2026-12-16 completion cutoff):**
 
 | Payload | duetto `p50` / `p99` (`p99.9`) µs | `tokio-websockets` `p50` / `p99` (`p99.9`) µs | `tungstenite` `p50` / `p99` (`p99.9`) µs | uWebSockets `p50` / `p99` (`p99.9`) µs |
 | --- | --- | --- | --- | --- |
@@ -476,20 +502,20 @@ across 35.8 million verified echoes).
 Under quiet host conditions (`CPU 9 / 8`), `duetto`, `tokio-websockets`,
 and `uWebSockets` cluster tightly around `~109–111 µs` `p50` and
 `~316–337 µs` `p99` at 20 B (`tungstenite` at `151.7 / 437.9 µs`). On a
-heavier-load earlier `CPU 10 / 12` series, paced `p99` expanded to
-`1,757–2,883 µs` across the reactor servers (`7,488 µs` for
-`tungstenite`), reflecting shared-host scheduling jitter.
+heavier-load earlier `CPU 10 / 12` series (pre-fix `main` `727dca4`),
+paced `p99` expanded to `1,757–2,883 µs` across the reactor servers
+(`7,488 µs` for `tungstenite`), reflecting shared-host scheduling jitter.
 
 ### TLS (`wss://`) throughput and concurrent latency
 
-Both `duetto` (`wsecho --pkcs12=...`, `WS.Transport.TlsServer`) and
-uWebSockets (`SSLApp`) linked against the same system OpenSSL 3.0.13 on
-`CPU 9 / 8` (`0.0%` steal; `load_test_ssl` 100 connections, 14 s, 3
-balanced groups with strict `--min-windows 3` completeness; `latbench`
-CA-verified via `--ca-cert`, 100 connections closed-loop, 8 s, 2 balanced
-groups):
+Both `duetto` (`HEAD-fixed` candidate `wsecho --pkcs12=...`,
+`WS.Transport.TlsServer`) and uWebSockets (`SSLApp`) linked against the
+same system OpenSSL 3.0.13 on `CPU 9 / 8` (`0.0%` steal; `load_test_ssl`
+100 connections, 14 s, 3 rotated groups with strict `--min-windows 3`
+completeness; `latbench` CA-verified via `--ca-cert`, 100 connections
+closed-loop, 8 s, 2 alternating groups, 2026-12-16 completion cutoff):
 
-| Payload | `duetto` `wss://` (`load_test_ssl`, msg/s) | uWebSockets `wss://` (`load_test_ssl`, msg/s) | `duetto` / uWS | `duetto` `wss://` `p50` / `p99` µs (`latbench`) | uWebSockets `wss://` `p50` / `p99` µs (`latbench`) |
+| Payload | `duetto` `wss://` (`load_test_ssl`, msg/s) | uWebSockets `wss://` (`load_test_ssl`, msg/s) | `duetto` / uWS | `duetto` `wss://` `p50` / `p99` µs (`latbench`, 2026-12-16 cutoff) | uWebSockets `wss://` `p50` / `p99` µs (`latbench`, 2026-12-16 cutoff) |
 | --- | --- | --- | --- | --- | --- |
 | 20 B | 137,805 [136.4k..139.2k] | 169,226 [168.3k..169.7k] | 81% | 863.4 / 1,334.5 (`116.7k` msg/s) | 587.2 / 1,209.9 (`154.8k` msg/s) |
 | 1 KiB | 123,527 [123.4k..128.7k] | 155,399 [152.1k..156.2k] | 79% | 851.4 / 2,196.7 (`99.4k` msg/s) | 754.4 / 1,411.5 (`126.8k` msg/s) |
@@ -498,9 +524,10 @@ groups):
 
 `duetto`'s memory-BIO `WS.Transport.TlsServer` wrapper runs at `79%` to
 `103%` of uWebSockets' direct OpenSSL `SSLApp` (reaching `~138k` msg/s
-at 20 B under quiet `0.1%`–`0.5%` SMT sibling activity and `~775 MiB/s`
-each way at 16 KiB on one server core). The `16 KiB` and `256 KiB` rows
-saw higher shared-host sibling activity (`5%`–`31%`).
+at 20 B under quiet `0.0%`–`0.6%` server SMT sibling activity and
+`~739 MiB/s` each way at 16 KiB on one server core). The `16 KiB` and
+`256 KiB` rows saw higher shared-host server sibling activity
+(`4%`–`21%` at 16 KiB; `1%`–`32%` at 256 KiB).
 
 Completeness disclosure: an earlier 2-group matched `wss://` run had one
 incomplete trial (`duetto-wss` 16 KiB group 2 emitted only two 4-second
@@ -516,11 +543,12 @@ all 3 windows; one `uWS-wss` 256 KiB attempt emitted 1 window
 
 ### Resident memory at 10,000 idle connections (Linux epoll and native Windows IOCP)
 
-#### Linux x86_64 epoll (Zen 4 host, `CPU 10 / 12`)
+#### Linux x86_64 epoll (Zen 4 host, `CPU 10 / 12`, pre-fix `main` `727dca4`)
 
-Measured with `tools/iocpbench.py` (plain, 3 trials) and
-`tools/codecbench.py` (deflate, 2 alternating pairs + 2 plain controls)
-at 10,000 byte-verified connections (`0` swap, `10,007` open fds,
+Measured on 2026-12-16 against pre-fix `main` (`727dca4`) with
+`tools/iocpbench.py` (plain, 3 trials) and `tools/codecbench.py`
+(deflate, 2 alternating pairs + 2 plain controls) at 10,000
+byte-verified connections (`0` swap, `10,007` open fds,
 `/proc/<pid>/smaps_rollup`):
 
 | Mode | Idle after upgrade | 100 active | 1,000 active | 10,000 active / post-echo | Per-conn idle |
@@ -530,29 +558,34 @@ at 10,000 byte-verified connections (`0` swap, `10,007` open fds,
 | Deflate lazy (`codecbench.py`, 2 pairs) | 19.4 MiB | 32.3 MiB | 151.6 MiB | 1,344.7 MiB | - |
 | Deflate eager (`codecbench.py`, 2 pairs) | 1,269.5 MiB | 1,270.3 MiB | 1,277.4 MiB | 1,348.8 MiB | - |
 
-#### Native Windows x64 IOCP with and without the slab pool
+#### Native Windows x64 IOCP revision comparison (`6a1251e`, `dcb5af8`, `727dca4`)
 
-Measured separately on a native Windows runner (`windows-latest`:
-Windows Server 2025 Datacenter 10.0.26100 Build 26100, AMD EPYC 7763
-2c/4t, 15.99 GiB RAM) via `tools/iocpbench.py` (3 balanced alternating
-trials across three FPC 3.2.2 `x86_64-win64` release builds, 10,000
-concurrent byte-verified connections, `10,118` to `10,124` live OS
-handles confirmed per trial; reproducible via the manual
+Measured separately on 2026-12-16 on a native Windows runner
+(`windows-latest`: Windows Server 2025 Datacenter 10.0.26100 Build
+26100, AMD EPYC 7763 2c/4t, 15.99 GiB RAM) via `tools/iocpbench.py`
+(3 rotated trials across three FPC 3.2.2 `x86_64-win64` release builds,
+10,000 concurrent byte-verified connections, `10,118` to `10,124` live
+OS handles confirmed per trial; reproducible via the manual
 `.github/workflows/bench-windows-iocp.yml` workflow):
 
 | Revision | Idle Working Set median [min..max] | Idle Private Bytes | Per-conn Working Set | Nonpaged pool | Post-10k-echo Working Set |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Without slab pool (`6a1251e`, embedded 64 KiB recv + 256 KiB send) | 3,160.0 MiB [3,159.8..3,160.8] | 3,370.5 MiB | 322.8 KiB | 9.82 MiB | 3,160.0 MiB |
-| With slab pool (`dcb5af8`, #122) | **661.8 MiB** [661.6..662.5] | **855.9 MiB** | **67.0 KiB** | 8.52 MiB | **661.8 MiB** |
-| Current `main` (`727dca4`) | **667.6 MiB** [667.5..668.3] | **861.4 MiB** | **67.6 KiB** | 8.92 MiB | **667.6 MiB** |
+| Pre-slab-pool (`6a1251e`, embedded 64 KiB recv + 256 KiB send) | 3,160.0 MiB [3,159.8..3,160.8] | 3,370.5 MiB | 322.8 KiB | 9.82 MiB | 3,160.0 MiB |
+| Post-#122 (`dcb5af8`, adds IOCP slab pool + transport updates) | **661.8 MiB** [661.6..662.5] | **855.9 MiB** | **67.0 KiB** | 8.52 MiB | **661.8 MiB** |
+| Pre-fix `main` (`727dca4`) | **667.6 MiB** [667.5..668.3] | **861.4 MiB** | **67.6 KiB** | 8.92 MiB | **667.6 MiB** |
 
-The slab pool in #122 cuts 10,000-idle-connection Working Set by
-**2,498.2 MiB (-79.1%, 4.77x smaller)** and Private Bytes by
-**2,514.7 MiB (-74.6%)**. The saving matches removing the embedded
-256 KiB per-connection `FSendBuffer` (~2.50 GiB across 10,000 sockets);
-the remaining `~67 KiB/conn` is the 64 KiB `FReceiveBuffer` kept armed
-for each pending overlapped `WSARecv` plus per-connection session state,
-and stays flat after sweeping 10,000 byte-verified echoes.
+Between `6a1251e` and `dcb5af8` (#122, which replaced the embedded
+256 KiB per-connection `FSendBuffer` with a shared slab pool alongside
+other transport changes in that commit), 10,000-idle-connection Working
+Set dropped by **2,498.2 MiB (-79.1%, 4.77x smaller)** and Private Bytes
+by **2,514.7 MiB (-74.6%)**. That reduction closely matches removing the
+embedded 256 KiB per-connection `FSendBuffer` (`~2.44 GiB` / `2,500 MiB`
+across 10,000 sockets); the remaining `~67 KiB/conn` corresponds to the
+64 KiB `FReceiveBuffer` kept armed for each pending overlapped `WSARecv`
+plus per-connection session state, and stays flat after sweeping 10,000
+byte-verified echoes. Because this compares whole commits (`6a1251e`,
+`dcb5af8`, `727dca4`) rather than an isolated single-mechanism toggle,
+it reflects the full revision difference across those builds.
 
 ## Correctness, cross-checked
 
@@ -615,8 +648,11 @@ Remaining unmeasured areas after the 2026-12 follow-up:
   Network.framework and Windows IOCP (both transports have conformance
   and IOCP now has 10k-idle memory evidence, but neither has loopback
   throughput tables yet).
-- AVX2 / AVX-512 payload masking on x86_64 to close the `256 KiB` gap
-  against `tokio-websockets` (`0.88x–0.91x`).
+- Profile the `256 KiB` gap against `tokio-websockets` (`0.88x–0.91x`),
+  including whether wider x86_64 masking (AVX2 / AVX-512) closes it.
+- Re-run `tools/latbench` (plaintext and `wss://`) on a quiet bare-metal
+  Linux host using the updated admission-window latency cutoff once host
+  load permits.
 - Non-loopback NIC measurements over real Ethernet, including whether
   the shared-core large-payload cost of the epoll read bound shows up
   outside loopback.

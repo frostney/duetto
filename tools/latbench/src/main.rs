@@ -18,6 +18,12 @@
 // Setup, measurement, and shutdown are bounded by --io-timeout (default 2s)
 // so unresponsive peers fail cleanly with non-zero exit and no JSON output
 // without adding per-message timer overhead on the hot path.
+//
+// Latency samples include every request admitted during [warmup_end, measure_end),
+// even if its reply arrives after measure_end (drained within --io-timeout), and
+// exclude warmup requests that complete after warmup_end. Completion throughput
+// (completed_messages / throughput_msg_s) counts replies finishing within
+// [warmup_end, measure_end] separately.
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
@@ -312,6 +318,7 @@ async fn run(args: Args) -> Result<String, String> {
             let measure_end = warmup_end + measure_dur;
 
             let mut samples: Vec<u64> = Vec::with_capacity(4096);
+            let mut completed_in_window: u64 = 0;
             let mut verified_messages: u64 = 0;
 
             let mut next_due = per_conn_interval.map(|iv| {
@@ -339,7 +346,11 @@ async fn run(args: Args) -> Result<String, String> {
                     if overdue {
                         due
                     } else {
-                        Instant::now()
+                        let actual_send = Instant::now();
+                        if actual_send >= measure_end {
+                            break;
+                        }
+                        actual_send
                     }
                 } else {
                     now
@@ -393,42 +404,49 @@ async fn run(args: Args) -> Result<String, String> {
 
                 verified_messages += 1;
                 if done >= warmup_end && done <= measure_end {
+                    completed_in_window += 1;
+                }
+                if send_origin >= warmup_end && send_origin < measure_end {
                     let rtt_ns = done.saturating_duration_since(send_origin).as_nanos() as u64;
                     samples.push(rtt_ns);
                 }
             }
 
             let _ = tokio::time::timeout(close_timeout, ws.close()).await;
-            Ok::<(Vec<u64>, u64), String>((samples, verified_messages))
+            Ok::<(Vec<u64>, u64, u64), String>((samples, completed_in_window, verified_messages))
         }));
     }
 
-    // One top-level watchdog bounds the entire measurement + close phase with
-    // zero per-message timer overhead on the hot path.
+    // One top-level watchdog bounds the entire measurement + drain + close phase
+    // with zero per-message timer overhead on the hot path.
     let watchdog = warmup_dur
         .saturating_add(measure_dur)
-        .saturating_add(io_timeout);
+        .saturating_add(io_timeout)
+        .saturating_add(close_timeout);
     let join_all = async {
         let mut all_samples: Vec<u64> = Vec::new();
+        let mut total_completed: u64 = 0;
         let mut total_verified: u64 = 0;
         for handle in handles {
-            let (mut s, verified) = handle
+            let (mut s, completed, verified) = handle
                 .await
                 .map_err(|e| format!("worker task panicked: {e}"))??;
+            total_completed += completed;
             total_verified += verified;
             all_samples.append(&mut s);
         }
-        Ok::<(Vec<u64>, u64), String>((all_samples, total_verified))
+        Ok::<(Vec<u64>, u64, u64), String>((all_samples, total_completed, total_verified))
     };
 
-    let (mut all_samples, total_verified) = tokio::time::timeout(watchdog, join_all)
-        .await
-        .map_err(|_| {
-            format!(
-                "measurement timed out after {:.3}s watchdog (unresponsive peer)",
-                watchdog.as_secs_f64()
-            )
-        })??;
+    let (mut all_samples, total_completed, total_verified) =
+        tokio::time::timeout(watchdog, join_all)
+            .await
+            .map_err(|_| {
+                format!(
+                    "measurement timed out after {:.3}s watchdog (unresponsive peer)",
+                    watchdog.as_secs_f64()
+                )
+            })??;
 
     if all_samples.is_empty() || total_verified == 0 {
         return Err("no samples recorded in measurement window".to_string());
@@ -438,7 +456,7 @@ async fn run(args: Args) -> Result<String, String> {
     let count = all_samples.len();
     let sum_ns: u128 = all_samples.iter().map(|&v| v as u128).sum();
     let mean_us = (sum_ns as f64) / (count as f64) / 1000.0;
-    let throughput = (count as f64) / args.duration_s;
+    let throughput = (total_completed as f64) / args.duration_s;
 
     let min_us = (all_samples[0] as f64) / 1000.0;
     let p50_us = (percentile_ns(&all_samples, 50, 100) as f64) / 1000.0;
@@ -462,8 +480,8 @@ async fn run(args: Args) -> Result<String, String> {
 
     Ok(format!(
         "{{\"url\":\"{}\",\"conns\":{},\"size\":{},\"text\":{},\"warmup_s\":{:.3},\
-         \"duration_s\":{:.3},\"rate\":{:.3},\"messages\":{},\"verified_total\":{},\
-         \"verified_bytes\":{},\"throughput_msg_s\":{:.2},\"min_us\":{:.2},\
+         \"duration_s\":{:.3},\"rate\":{:.3},\"messages\":{},\"completed_messages\":{},\
+         \"verified_total\":{},\"verified_bytes\":{},\"throughput_msg_s\":{:.2},\"min_us\":{:.2},\
          \"mean_us\":{:.2},\"p50_us\":{:.2},\"p90_us\":{:.2},\"p95_us\":{:.2},\
          \"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2}}}",
         json_escape(&args.url),
@@ -474,6 +492,7 @@ async fn run(args: Args) -> Result<String, String> {
         args.duration_s,
         args.rate,
         count,
+        total_completed,
         total_verified,
         total_verified * (args.size as u64),
         throughput,
@@ -516,143 +535,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+    use tokio_websockets::ServerBuilder;
 
     fn parse(flags: &[&str]) -> Result<Option<Args>, String> {
         parse_args_from(flags.iter().map(|s| s.to_string()))
     }
 
-    // Minimal test-only RFC 3174 SHA-1 + base64 for Sec-WebSocket-Accept so
-    // loopback tests need zero extra crates or Cargo.lock changes.
-    fn sha1(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-        let bit_len = (data.len() as u64) * 8;
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
-                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                    _ => (b ^ c ^ d, 0xCA62C1D6),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, v) in h.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
-        }
-        out
+    fn json_u64(json: &str, key: &str) -> u64 {
+        let needle = format!("\"{key}\":");
+        let start = json.find(&needle).unwrap() + needle.len();
+        let rest = &json[start..];
+        let end = rest.find([',', '}']).unwrap();
+        rest[..end].trim().parse::<u64>().unwrap()
     }
 
-    fn base64_encode(bytes: &[u8]) -> String {
-        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TBL[((n >> 18) & 63) as usize] as char);
-            out.push(TBL[((n >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
-            out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
-        }
-        out
-    }
-
-    async fn accept_ws_raw(sock: &mut TcpStream) {
-        let mut req = Vec::new();
-        let mut buf = [0u8; 1024];
-        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = sock.read(&mut buf).await.unwrap();
-            assert!(n > 0);
-            req.extend_from_slice(&buf[..n]);
-        }
-        let text = String::from_utf8_lossy(&req);
-        let key = text
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k.eq_ignore_ascii_case("sec-websocket-key") {
-                    Some(v.trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        let mut input = key.into_bytes();
-        input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let accept = base64_encode(&sha1(&input));
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        sock.write_all(resp.as_bytes()).await.unwrap();
-    }
-
-    async fn read_masked_frame(sock: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-        let mut hdr = [0u8; 2];
-        if sock.read_exact(&mut hdr).await.is_err() {
-            return None;
-        }
-        let opcode = hdr[0] & 0x0F;
-        let len = (hdr[1] & 0x7F) as usize;
-        assert!(len < 126);
-        let mut mask = [0u8; 4];
-        sock.read_exact(&mut mask).await.ok()?;
-        let mut payload = vec![0u8; len];
-        sock.read_exact(&mut payload).await.ok()?;
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
-        Some((opcode, payload))
-    }
-
-    async fn write_server_frame(sock: &mut TcpStream, opcode: u8, payload: &[u8]) -> bool {
-        assert!(payload.len() < 126);
-        let mut out = Vec::with_capacity(2 + payload.len());
-        out.push(0x80 | opcode);
-        out.push(payload.len() as u8);
-        out.extend_from_slice(payload);
-        sock.write_all(&out).await.is_ok()
+    fn json_f64(json: &str, key: &str) -> f64 {
+        let needle = format!("\"{key}\":");
+        let start = json.find(&needle).unwrap() + needle.len();
+        let rest = &json[start..];
+        let end = rest.find([',', '}']).unwrap();
+        rest[..end].trim().parse::<f64>().unwrap()
     }
 
     #[test]
@@ -718,9 +622,9 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let _srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                accept_ws_raw(&mut sock).await;
-                let _ = read_masked_frame(&mut sock).await;
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_req, mut ws) = ServerBuilder::new().accept(sock).await.unwrap();
+                let _ = ws.next().await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             });
             let args = parse(&[
@@ -750,13 +654,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                accept_ws_raw(&mut sock).await;
-                while let Some((op, payload)) = read_masked_frame(&mut sock).await {
-                    if op == 0x8 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_req, mut ws) = ServerBuilder::new().accept(sock).await.unwrap();
+                while let Some(Ok(item)) = ws.next().await {
+                    if item.is_close() {
                         break;
                     }
-                    if !write_server_frame(&mut sock, op, &payload).await {
+                    if (item.is_text() || item.is_binary()) && ws.send(item).await.is_err() {
                         break;
                     }
                 }
@@ -774,6 +678,7 @@ mod tests {
             let json = run(args).await.expect("valid echo must succeed");
             assert!(json.starts_with('{') && json.ends_with('}'));
             assert!(json.contains("\"messages\":"));
+            assert!(json.contains("\"completed_messages\":"));
             assert!(!json.contains("NaN"));
             srv.abort();
 
@@ -781,13 +686,14 @@ mod tests {
             let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port2 = listener2.local_addr().unwrap().port();
             let srv2 = tokio::spawn(async move {
-                let (mut sock, _) = listener2.accept().await.unwrap();
-                accept_ws_raw(&mut sock).await;
-                if let Some((op, mut payload)) = read_masked_frame(&mut sock).await {
+                let (sock, _) = listener2.accept().await.unwrap();
+                let (_req, mut ws) = ServerBuilder::new().accept(sock).await.unwrap();
+                if let Some(Ok(item)) = ws.next().await {
+                    let mut payload = item.into_payload().to_vec();
                     if let Some(first) = payload.first_mut() {
                         *first ^= 0xFF;
                     }
-                    let _ = write_server_frame(&mut sock, op, &payload).await;
+                    let _ = ws.send(Message::binary(payload)).await;
                 }
             });
             let args2 = parse(&[
@@ -804,6 +710,122 @@ mod tests {
             assert!(res2.is_err());
             assert!(res2.unwrap_err().contains("echo byte mismatch"));
             srv2.abort();
+        });
+    }
+
+    #[test]
+    fn delayed_final_reply_counts_in_latency_not_window_throughput() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_req, mut ws) = ServerBuilder::new().accept(sock).await.unwrap();
+                let mut seen = 0usize;
+                while let Some(Ok(item)) = ws.next().await {
+                    if item.is_close() {
+                        break;
+                    }
+                    if item.is_text() || item.is_binary() {
+                        seen += 1;
+                        if seen == 2 {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        if ws.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let args = parse(&[
+                &format!("--url=ws://127.0.0.1:{port}/"),
+                "--conns=1",
+                "--size=20",
+                "--warmup=0",
+                "--duration=0.185",
+                "--rate=10",
+                "--io-timeout=1",
+            ])
+            .unwrap()
+            .unwrap();
+            let json = run(args).await.expect("delayed final reply must succeed");
+            assert_eq!(json_u64(&json, "messages"), 2);
+            assert_eq!(json_u64(&json, "completed_messages"), 1);
+            assert_eq!(json_u64(&json, "verified_total"), 2);
+            assert!(
+                json_f64(&json, "max_us") >= 190_000.0,
+                "delayed final reply must be retained in latency: {json}"
+            );
+            assert!(
+                json_f64(&json, "p99_us") >= 190_000.0,
+                "delayed final reply must appear in p99: {json}"
+            );
+            assert!(
+                (json_f64(&json, "throughput_msg_s") - (1.0 / 0.185)).abs() < 0.05,
+                "completion throughput must exclude post-cutoff reply: {json}"
+            );
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn slow_warmup_reply_excluded_from_latency_samples() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_req, mut ws) = ServerBuilder::new().accept(sock).await.unwrap();
+                let mut seen = 0usize;
+                while let Some(Ok(item)) = ws.next().await {
+                    if item.is_close() {
+                        break;
+                    }
+                    if item.is_text() || item.is_binary() {
+                        seen += 1;
+                        if seen == 1 {
+                            tokio::time::sleep(Duration::from_millis(140)).await;
+                        }
+                        if ws.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let args = parse(&[
+                &format!("--url=ws://127.0.0.1:{port}/"),
+                "--conns=1",
+                "--size=20",
+                "--warmup=0.075",
+                "--duration=0.185",
+                "--rate=10",
+                "--io-timeout=1",
+            ])
+            .unwrap()
+            .unwrap();
+            let json = run(args).await.expect("slow warmup reply must succeed");
+            assert_eq!(json_u64(&json, "messages"), 2);
+            assert_eq!(json_u64(&json, "completed_messages"), 3);
+            assert_eq!(json_u64(&json, "verified_total"), 3);
+            assert!(
+                json_f64(&json, "max_us") < 110_000.0,
+                "warmup reply completing after warmup_end must be excluded from latency: {json}"
+            );
+            assert!(
+                (json_f64(&json, "throughput_msg_s") - (3.0 / 0.185)).abs() < 0.05,
+                "completion throughput counts replies finishing in window: {json}"
+            );
+            srv.abort();
         });
     }
 }

@@ -130,8 +130,8 @@ one is running.
   in `invalid_records` independent of score), records per-trial SMT
   sibling utilization, CPU frequency, load average, and `%steal`, and
   computes same-binary controls plus Student-t and bootstrap 95%
-  confidence intervals on paired block differences (`--control-pair`,
-  `--compare-groups`).
+  confidence intervals on paired block differences when at least two
+  blocks are run (`--control-pair`, `--compare-groups`).
 
   ```bash
   python3 tools/seambench.py \
@@ -155,9 +155,13 @@ one is running.
   aggregate rates (`--rate=N`), validates finite representable timing
   arguments before connecting, bounds setup/measurement/close with
   `--io-timeout` (default 2 s, rejecting incomplete runs with non-zero
-  exit and no JSON output), verifies every echoed payload byte for byte,
-  and prints one JSON record with exact `p50`/`p90`/`p95`/`p99`/`p99.9`
-  round-trip latency and throughput.
+  exit and no JSON output), records latency for every request admitted
+  during `[warmup_end, measure_end)` (draining late replies within
+  `--io-timeout` while excluding warmup replies that finish after
+  `warmup_end`), verifies every echoed payload byte for byte, and prints
+  one JSON record with exact `p50`/`p90`/`p95`/`p99`/`p99.9` round-trip
+  latency plus separate completion-window throughput
+  (`completed_messages` and `throughput_msg_s`).
 
   ```bash
   taskset -c 8 tools/latbench/target/release/latbench \
@@ -172,9 +176,11 @@ one is running.
   (`WorkingSetSize`, `PrivateUsage`, `QuotaNonPagedPoolUsage`) and
   `GetProcessHandleCount` on Windows or `/proc/<pid>/smaps_rollup` and
   `/proc/<pid>/fd` on Linux, runs a byte-verified active echo sweep
-  across all connections, and uses distinct `127.0.0.x` client addresses
-  plus `SO_LINGER(1, 0)` to avoid ephemeral-port exhaustion across
-  alternating trials.
+  across all connections with bounded `--startup-timeout` and
+  `--io-timeout` deadlines, rejects duplicate variant labels, reaps
+  child servers on startup failures, and uses distinct `127.0.0.x`
+  client addresses plus `SO_LINGER(1, 0)` to avoid ephemeral-port
+  exhaustion across rotated trials.
 
   ```bash
   python3 tools/iocpbench.py \

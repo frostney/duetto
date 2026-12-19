@@ -11,7 +11,7 @@ on:
         type: number
         default: 10000
       pairs:
-        description: Number of balanced alternating trials across variants
+        description: Number of rotated trials across variants
         type: number
         default: 3
       compare_historical:
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  LWPT_VERSION: "0.11.0"
+  LWPT_VERSION: "0.12.0"
   WINDOWS_FPC_ROOT: 'C:\fpc322'
 
 jobs:

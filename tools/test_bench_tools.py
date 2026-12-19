@@ -4,9 +4,17 @@ Tests deterministic ordering, framing, and byte verification only — never
 asserts performance numbers (AGENTS.md).
 """
 
+import asyncio
+import base64
+import hashlib
 import importlib.util
+import io
+import os
 import struct
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -95,11 +103,190 @@ class BenchmarkHelpersTest(unittest.TestCase):
     def test_paired_uncertainty_bounds(self):
         # Tightly clustered around -0.5% -> 95% CI excludes regression beyond -2%.
         u_pass = SEAMBENCH.paired_uncertainty([-0.6, -0.4, -0.5, -0.3, -0.7, -0.5, -0.4, -0.6])
+        self.assertTrue(u_pass["inference_available"])
         self.assertTrue(u_pass["ci95_excludes_regression_beyond_threshold"])
         self.assertAlmostEqual(u_pass["mean_pct"], -0.5, places=3)
         # Wide noise crossing -2% -> does not exclude regression beyond -2%.
         u_noisy = SEAMBENCH.paired_uncertainty([-4.0, 2.0, -3.5, 1.5, -2.5, 0.5])
+        self.assertTrue(u_noisy["inference_available"])
         self.assertFalse(u_noisy["ci95_excludes_regression_beyond_threshold"])
+
+    def test_paired_uncertainty_single_block_has_no_ci_conclusion(self):
+        # One block cannot support a 95% confidence interval or threshold exclusion.
+        u_one = SEAMBENCH.paired_uncertainty([-0.5])
+        self.assertFalse(u_one["inference_available"])
+        self.assertIsNone(u_one["stdev_pct"])
+        self.assertIsNone(u_one["se_pct"])
+        self.assertIsNone(u_one["t_ci95_pct"])
+        self.assertIsNone(u_one["boot_mean_ci95_pct"])
+        self.assertIsNone(u_one["boot_median_ci95_pct"])
+        self.assertIsNone(u_one["t_stat_vs_threshold"])
+        self.assertIsNone(u_one["ci95_excludes_regression_beyond_threshold"])
+        with self.assertRaises(ValueError):
+            SEAMBENCH.paired_uncertainty([])
+
+    def test_seambench_cli_rejects_single_block_comparisons(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                SEAMBENCH.parse_args([
+                    "--load-test", "/bin/true",
+                    "--groups", "1",
+                    "--variant", "a=/bin/echo",
+                    "--variant", "b=/bin/echo",
+                    "--compare-pair", "a", "b",
+                ])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("--groups >= 2", err.getvalue())
+
+        err2 = io.StringIO()
+        with redirect_stderr(err2):
+            with self.assertRaises(SystemExit) as cm2:
+                SEAMBENCH.parse_args([
+                    "--load-test", "/bin/true",
+                    "--groups", "1",
+                    "--variant", "a=/bin/echo",
+                    "--variant", "b=/bin/echo",
+                    "--compare-groups", "a", "b",
+                ])
+        self.assertEqual(cm2.exception.code, 2)
+        self.assertIn("--groups >= 2", err2.getvalue())
+
+    def test_iocpbench_cli_rejects_duplicate_labels_and_bad_args(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                IOCPBENCH.parse_args([
+                    "--variant", "A=/bin/old",
+                    "--variant", "A=/bin/new",
+                ])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("unique", err.getvalue())
+
+        for bad_args in (
+            ["--variant", "A="],
+            ["--variant", "=/bin/bin"],
+            ["--variant", "A=/bin/bin", "--startup-timeout", "0"],
+            ["--variant", "A=/bin/bin", "--io-timeout", "nan"],
+            ["--variant", "A=/bin/bin", "--connections", "0"],
+        ):
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm_bad:
+                    IOCPBENCH.parse_args(bad_args)
+            self.assertEqual(cm_bad.exception.code, 2, f"expected parse error for {bad_args}")
+
+    def test_iocpbench_startup_timeout_and_unexpected_output_reap_child(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                def make_launcher(name, body):
+                    script = Path(tmp) / f"{name}.py"
+                    script.write_text(body)
+                    if sys.platform == "win32":
+                        launcher = Path(tmp) / f"{name}.cmd"
+                        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+                    else:
+                        launcher = Path(tmp) / f"{name}.sh"
+                        launcher.write_text(f"#!/bin/sh\nexec {sys.executable!r} {str(script)!r}\n")
+                        os.chmod(launcher, 0o755)
+                    return str(launcher)
+
+                # Silent child that never writes a listening line must time out and be reaped.
+                pid_file = Path(tmp) / "child.pid"
+                silent_launcher = make_launcher(
+                    "silent_srv",
+                    "import os, pathlib, time\n"
+                    f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                    "time.sleep(30)\n",
+                )
+                with self.assertRaises(TimeoutError):
+                    await IOCPBENCH.start_wsecho(
+                        silent_launcher, None, [], startup_timeout=0.8
+                    )
+                self.assertTrue(pid_file.exists(), "silent child did not start")
+                child_pid = int(pid_file.read_text().strip())
+                with self.assertRaises(OSError):
+                    os.kill(child_pid, 0)
+
+                # Unexpected output while staying alive must fail promptly and reap child.
+                pid_file2 = Path(tmp) / "child2.pid"
+                noisy_launcher = make_launcher(
+                    "noisy_srv",
+                    "import os, pathlib, time\n"
+                    f"pathlib.Path({str(pid_file2)!r}).write_text(str(os.getpid()))\n"
+                    "print('unexpected banner', flush=True)\n"
+                    "time.sleep(30)\n",
+                )
+                with self.assertRaises(RuntimeError):
+                    await IOCPBENCH.start_wsecho(
+                        noisy_launcher, None, [], startup_timeout=1.0
+                    )
+                self.assertTrue(pid_file2.exists(), "unexpected-output child did not start")
+                child_pid2 = int(pid_file2.read_text().strip())
+                with self.assertRaises(OSError):
+                    os.kill(child_pid2, 0)
+
+        asyncio.run(_run())
+
+    def test_iocpbench_silent_upgrade_and_silent_echo_time_out(self):
+        async def _run():
+            # Silent upgrade server: accepts TCP, reads request, never responds.
+            async def handle_silent_upgrade(reader, writer):
+                try:
+                    await reader.read(1024)
+                    await asyncio.sleep(5)
+                finally:
+                    writer.close()
+
+            srv1 = await asyncio.start_server(handle_silent_upgrade, "127.0.0.1", 0)
+            port1 = srv1.sockets[0].getsockname()[1]
+            try:
+                with self.assertRaises(TimeoutError):
+                    await IOCPBENCH.open_ws_connection("127.0.0.1", port1, timeout=0.2)
+            finally:
+                srv1.close()
+                await srv1.wait_closed()
+
+            # Silent echo server: completes HTTP 101 handshake, reads frame, never echoes.
+            async def handle_silent_echo(reader, writer):
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    key = None
+                    for line in head.decode("iso-8859-1").split("\r\n")[1:]:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            if k.strip().lower() == "sec-websocket-key":
+                                key = v.strip().encode("ascii")
+                                break
+                    accept = base64.b64encode(
+                        hashlib.sha1(key + IOCPBENCH.WS_GUID).digest()
+                    ).decode("ascii")
+                    writer.write(
+                        f"HTTP/1.1 101 Switching Protocols\r\n"
+                        f"Upgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                    )
+                    await writer.drain()
+                    await reader.read(1024)
+                    await asyncio.sleep(5)
+                finally:
+                    writer.close()
+
+            srv2 = await asyncio.start_server(handle_silent_echo, "127.0.0.1", 0)
+            port2 = srv2.sockets[0].getsockname()[1]
+            try:
+                reader, writer = await IOCPBENCH.open_ws_connection("127.0.0.1", port2, timeout=1.0)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        await IOCPBENCH.echo_one(reader, writer, b"ping-silent", timeout=0.2)
+                finally:
+                    IOCPBENCH.abort_socket_writer(writer)
+            finally:
+                srv2.close()
+                await srv2.wait_closed()
+
+        asyncio.run(_run())
 
     def test_load_test_window_completeness_rejection(self):
         # Published 14s method requires 1 ramp + 2 post-ramp windows (min_windows=3).

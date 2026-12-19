@@ -18,6 +18,9 @@ tokio = { version = "1", default-features = false, features = ["net", "rt", "syn
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-websockets = { version = "0.13.4", features = ["client", "fastrand", "ring", "rustls-bring-your-own-connector"] }
 
+[dev-dependencies]
+tokio-websockets = { version = "0.13.4", features = ["server"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

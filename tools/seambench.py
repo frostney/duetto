@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controlled alternating WebSocket throughput re-baseline and control harness.
 
-Runs repeated, balanced-order comparisons across server binaries using
+Runs repeated, rotated-order comparisons across server binaries using
 uWebSockets' load_test with optional same-binary controls, byte-exact
 pre-flight echo verification, CPU pinning, and Linux host telemetry
 (kernel, governor, load average, /proc/stat CPU steal ticks).
@@ -563,7 +563,7 @@ def run_load_test(load_test_bin, port, size, conns, dur, client_cpu, use_ssl,
 
 
 def build_group_orders(labels, groups):
-    """Balanced cyclic + reversed permutations across groups."""
+    """Rotated cyclic + reversed permutations across groups."""
     n = len(labels)
     orders = []
     for g in range(groups):
@@ -596,19 +596,46 @@ def build_abba_orders(labels, groups):
 
 
 def paired_uncertainty(deltas, threshold_pct=-2.0, boot_resamples=10000, seed=20261216):
-    """Quantify uncertainty of paired block % deltas against threshold_pct."""
+    """Quantify uncertainty of paired block % deltas against threshold_pct.
+
+    Confidence intervals and threshold exclusion require at least 2 blocks.
+    With a single block, intervals and the exclusion conclusion are returned
+    as None rather than claiming zero variance.
+    """
     n = len(deltas)
+    if n == 0:
+        raise ValueError("paired_uncertainty requires at least 1 delta")
     mean_d = statistics.fmean(deltas)
     med_d = statistics.median(deltas)
-    sd_d = statistics.stdev(deltas) if n >= 2 else 0.0
-    se_d = sd_d / math.sqrt(n) if n >= 2 else 0.0
-    t_crit = t_critical_95(n - 1) if n >= 2 else float("nan")
-    t_lo = mean_d - t_crit * se_d if n >= 2 else mean_d
-    t_hi = mean_d + t_crit * se_d if n >= 2 else mean_d
 
     # Hodges-Lehmann pseudomedian (exact median of Walsh averages).
     walsh = [0.5 * (deltas[i] + deltas[j]) for i in range(n) for j in range(i, n)]
     hl = statistics.median(walsh)
+
+    if n < 2:
+        return {
+            "n_blocks": n,
+            "inference_available": False,
+            "mean_pct": round(mean_d, 3),
+            "median_pct": round(med_d, 3),
+            "hodges_lehmann_pct": round(hl, 3),
+            "stdev_pct": None,
+            "se_pct": None,
+            "min_pct": round(min(deltas), 3),
+            "max_pct": round(max(deltas), 3),
+            "t_ci95_pct": None,
+            "boot_mean_ci95_pct": None,
+            "boot_median_ci95_pct": None,
+            "threshold_pct": threshold_pct,
+            "t_stat_vs_threshold": None,
+            "ci95_excludes_regression_beyond_threshold": None,
+        }
+
+    sd_d = statistics.stdev(deltas)
+    se_d = sd_d / math.sqrt(n)
+    t_crit = t_critical_95(n - 1)
+    t_lo = mean_d - t_crit * se_d
+    t_hi = mean_d + t_crit * se_d
 
     # Deterministic percentile bootstrap 95% CIs for mean and median.
     rng = random.Random(seed)
@@ -629,6 +656,7 @@ def paired_uncertainty(deltas, threshold_pct=-2.0, boot_resamples=10000, seed=20
     )
     return {
         "n_blocks": n,
+        "inference_available": True,
         "mean_pct": round(mean_d, 3),
         "median_pct": round(med_d, 3),
         "hodges_lehmann_pct": round(hl, 3),
@@ -654,7 +682,7 @@ def parse_variant_spec(spec):
     return label, cmd_str
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--variant",
@@ -666,7 +694,7 @@ def main():
     )
     parser.add_argument("--load-test", required=True, help="Path to uWebSockets load_test binary")
     parser.add_argument("--sizes", type=int, nargs="+", default=[20, 1024])
-    parser.add_argument("--groups", type=int, default=6, help="Number of balanced groups")
+    parser.add_argument("--groups", type=int, default=6, help="Number of rotated groups")
     parser.add_argument("--dur", type=int, default=14, help="Seconds per load_test run")
     parser.add_argument("--min-windows", type=int, default=3,
                         help="Minimum 4-second Msg/sec windows required for a complete trial "
@@ -696,12 +724,31 @@ def main():
                              "for counterbalanced block-mean paired uncertainty vs -2%%")
     parser.add_argument("--out-csv", default=None, help="Write per-run raw measurements CSV")
     parser.add_argument("--out-json", default=None, help="Write full report JSON")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     variants = dict(args.variant)
     labels = [label for label, _ in args.variant]
     if len(variants) != len(labels):
         parser.error("variant labels must be unique")
+    if args.groups < 1:
+        parser.error("--groups must be >= 1")
+    if (args.compare_pair or args.compare_groups) and args.groups < 2:
+        parser.error("--compare-pair and --compare-groups require --groups >= 2 for confidence intervals")
+    if args.min_windows < 2:
+        parser.error("--min-windows must be >= 2")
+    if args.dur <= 0:
+        parser.error("--dur must be positive")
+    if args.conns <= 0:
+        parser.error("--conns must be positive")
+    if args.max_incomplete_retries < 0:
+        parser.error("--max-incomplete-retries must be non-negative")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    variants = dict(args.variant)
+    labels = [label for label, _ in args.variant]
 
     quiet_scan = None
     if args.auto_quiet_cores > 0:

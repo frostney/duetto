@@ -17,6 +17,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import os
 import platform
 import secrets
@@ -143,53 +144,68 @@ async def read_ws_frame(reader):
     return bool(b0 & 0x80), b0 & 0x0F, payload
 
 
-async def open_ws_connection(host, port, local_ip=None):
+async def open_ws_connection(host, port, local_ip=None, timeout=15.0):
     kw = {"local_addr": (local_ip, 0)} if local_ip else {}
-    reader, writer = await asyncio.open_connection(host, port, **kw)
-    sock = writer.get_extra_info("socket")
-    if sock is not None:
-        try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-    key = base64.b64encode(secrets.token_bytes(16))
-    expected_accept = base64.b64encode(hashlib.sha1(key + WS_GUID).digest()).decode("ascii")
-    req = (
-        f"GET / HTTP/1.1\r\n"
-        f"Host: {host}:{port}\r\n"
-        f"Upgrade: websocket\r\n"
-        f"Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key.decode('ascii')}\r\n"
-        f"Sec-WebSocket-Version: 13\r\n\r\n"
-    ).encode("ascii")
-    writer.write(req)
-    await writer.drain()
-    head = await reader.readuntil(b"\r\n\r\n")
-    lines = head[:-4].decode("iso-8859-1").split("\r\n")
-    if not lines[0].startswith("HTTP/1.1 101"):
-        raise RuntimeError(f"upgrade rejected: {lines[0]!r}")
-    accept = None
-    for line in lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            if k.strip().lower() == "sec-websocket-accept":
-                accept = v.strip()
-                break
-    if accept != expected_accept:
-        raise RuntimeError("Sec-WebSocket-Accept mismatch")
-    return reader, writer
+    writer = None
+
+    async def _connect_and_upgrade():
+        nonlocal writer
+        reader, writer = await asyncio.open_connection(host, port, **kw)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        key = base64.b64encode(secrets.token_bytes(16))
+        expected_accept = base64.b64encode(hashlib.sha1(key + WS_GUID).digest()).decode("ascii")
+        req = (
+            f"GET / HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key.decode('ascii')}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        writer.write(req)
+        await writer.drain()
+        head = await reader.readuntil(b"\r\n\r\n")
+        lines = head[:-4].decode("iso-8859-1").split("\r\n")
+        if not lines[0].startswith("HTTP/1.1 101"):
+            raise RuntimeError(f"upgrade rejected: {lines[0]!r}")
+        accept = None
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "sec-websocket-accept":
+                    accept = v.strip()
+                    break
+        if accept != expected_accept:
+            raise RuntimeError("Sec-WebSocket-Accept mismatch")
+        return reader, writer
+
+    try:
+        return await asyncio.wait_for(_connect_and_upgrade(), timeout=timeout)
+    except BaseException:
+        if writer is not None:
+            abort_socket_writer(writer)
+        raise
 
 
-async def echo_one(reader, writer, payload):
+async def echo_one(reader, writer, payload, timeout=15.0):
     frame = build_masked_binary_frame(payload)
-    t0 = time.perf_counter_ns()
-    writer.write(frame)
-    await writer.drain()
-    fin, opcode, got = await read_ws_frame(reader)
-    elapsed_us = (time.perf_counter_ns() - t0) / 1000.0
-    if not fin or opcode != 0x2 or got != payload:
-        raise RuntimeError(f"echo mismatch: fin={fin} opcode={opcode} len={len(got)}")
-    return elapsed_us
+
+    async def _roundtrip():
+        t0 = time.perf_counter_ns()
+        writer.write(frame)
+        await writer.drain()
+        fin, opcode, got = await read_ws_frame(reader)
+        elapsed_us = (time.perf_counter_ns() - t0) / 1000.0
+        if not fin or opcode != 0x2 or got != payload:
+            raise RuntimeError(f"echo mismatch: fin={fin} opcode={opcode} len={len(got)}")
+        return elapsed_us
+
+    return await asyncio.wait_for(_roundtrip(), timeout=timeout)
 
 
 def abort_socket_writer(writer):
@@ -204,26 +220,59 @@ def abort_socket_writer(writer):
     writer.close()
 
 
-async def start_wsecho(binary, server_cpu, extra_args):
+async def stop_process(proc, timeout=5.0):
+    """Terminate and reap a child process on every exit or failure path."""
+    if proc.returncode is None:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+    else:
+        await proc.wait()
+
+
+async def start_wsecho(binary, server_cpu, extra_args, startup_timeout=15.0):
     cmd = [binary, "--bind=127.0.0.1", "--port=0", "--quiet", "--no-deflate"] + extra_args
     if server_cpu is not None and sys.platform != "win32":
         cmd = ["taskset", "-c", str(server_cpu)] + cmd
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
     )
-    line = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
-    text = line.decode("utf-8", errors="replace").strip()
-    if not text.lower().startswith("listening on "):
-        rest = (await proc.stdout.read()).decode("utf-8", errors="replace")
-        proc.kill()
-        await proc.wait()
-        raise RuntimeError(f"server failed to listen ({cmd}): {text} {rest}")
-    port = int(text.split()[-1])
-    return proc, port
+    try:
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout=startup_timeout)
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text.lower().startswith("listening on "):
+            await stop_process(proc)
+            rest = ""
+            try:
+                raw_rest = await asyncio.wait_for(proc.stdout.read(4096), timeout=1.0)
+                rest = raw_rest.decode("utf-8", errors="replace")
+            except TimeoutError:
+                pass
+            raise RuntimeError(f"server failed to listen ({cmd}): {text} {rest}".strip())
+        port = int(text.split()[-1])
+        return proc, port
+    except BaseException:
+        await stop_process(proc)
+        raise
 
 
-async def run_trial(label, binary, conns, batch_size, payload_size, settle_s, server_cpu, extra_args, client_ip=None):
-    proc, port = await start_wsecho(binary, server_cpu, extra_args)
+async def run_trial(
+    label,
+    binary,
+    conns,
+    batch_size,
+    payload_size,
+    settle_s,
+    server_cpu,
+    extra_args,
+    client_ip=None,
+    startup_timeout=15.0,
+    io_timeout=15.0,
+):
+    proc, port = await start_wsecho(binary, server_cpu, extra_args, startup_timeout=startup_timeout)
     clients = []
     try:
         await asyncio.sleep(0.2)
@@ -232,10 +281,22 @@ async def run_trial(label, binary, conns, batch_size, payload_size, settle_s, se
         t_open_start = time.monotonic()
         for start in range(0, conns, batch_size):
             end = min(start + batch_size, conns)
-            opened = await asyncio.gather(
-                *(open_ws_connection("127.0.0.1", port, local_ip=client_ip) for _ in range(start, end))
+            batch_results = await asyncio.gather(
+                *(
+                    open_ws_connection("127.0.0.1", port, local_ip=client_ip, timeout=io_timeout)
+                    for _ in range(start, end)
+                ),
+                return_exceptions=True,
             )
-            clients.extend(opened)
+            first_exc = None
+            for item in batch_results:
+                if isinstance(item, BaseException):
+                    if first_exc is None:
+                        first_exc = item
+                else:
+                    clients.append(item)
+            if first_exc is not None:
+                raise first_exc
         open_s = round(time.monotonic() - t_open_start, 3)
 
         await asyncio.sleep(settle_s)
@@ -246,7 +307,7 @@ async def run_trial(label, binary, conns, batch_size, payload_size, settle_s, se
         latencies = []
         milestones = {m for m in (100, 1000, conns) if m <= conns}
         for idx, (reader, writer) in enumerate(clients, start=1):
-            latencies.append(await echo_one(reader, writer, payload))
+            latencies.append(await echo_one(reader, writer, payload, timeout=io_timeout))
             if idx in milestones:
                 checkpoints[f"active_{idx}"] = query_process_memory(proc.pid)
 
@@ -273,23 +334,19 @@ async def run_trial(label, binary, conns, batch_size, payload_size, settle_s, se
             abort_socket_writer(writer)
         # Allow transports to finish closing sockets cleanly.
         await asyncio.sleep(0.2)
-        if proc.returncode is None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=10.0)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
+        await stop_process(proc, timeout=10.0)
 
 
 def parse_variant(spec):
     if "=" not in spec:
         raise argparse.ArgumentTypeError("variant must be LABEL=BINARY_PATH")
     label, path = spec.split("=", 1)
+    if not label or not path:
+        raise argparse.ArgumentTypeError(f"invalid variant spec: {spec!r}")
     return label, path
 
 
-async def async_main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", action="append", required=True, type=parse_variant)
     parser.add_argument("--connections", type=int, default=10000)
@@ -297,11 +354,36 @@ async def async_main():
     parser.add_argument("--payload-bytes", type=int, default=64)
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--settle-s", type=float, default=1.0)
+    parser.add_argument("--startup-timeout", type=float, default=15.0)
+    parser.add_argument("--io-timeout", type=float, default=15.0)
     parser.add_argument("--server-cpu", type=int, default=None)
     parser.add_argument("--client-cpu", type=int, default=None)
     parser.add_argument("--extra-arg", action="append", default=[])
     parser.add_argument("--out-json", default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    labels = [l for l, _ in args.variant]
+    if len(set(labels)) != len(labels):
+        parser.error("variant labels must be unique")
+    if args.connections <= 0:
+        parser.error("--connections must be positive")
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be positive")
+    if args.payload_bytes < 0:
+        parser.error("--payload-bytes must be non-negative")
+    if args.pairs <= 0:
+        parser.error("--pairs must be positive")
+    if not math.isfinite(args.settle_s) or args.settle_s < 0:
+        parser.error("--settle-s must be finite and non-negative")
+    if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
+        parser.error("--startup-timeout must be finite and positive")
+    if not math.isfinite(args.io_timeout) or args.io_timeout <= 0:
+        parser.error("--io-timeout must be finite and positive")
+    return args
+
+
+async def async_main(argv=None):
+    args = parse_args(argv)
 
     if args.client_cpu is not None and sys.platform != "win32":
         os.sched_setaffinity(0, {args.client_cpu})
@@ -337,6 +419,8 @@ async def async_main():
                 args.server_cpu,
                 args.extra_arg,
                 client_ip=client_ip,
+                startup_timeout=args.startup_timeout,
+                io_timeout=args.io_timeout,
             )
             rec["trial"] = trial
             rec["order"] = "/".join(order)
@@ -399,6 +483,8 @@ async def async_main():
             "payload_bytes": args.payload_bytes,
             "pairs": args.pairs,
             "settle_s": args.settle_s,
+            "startup_timeout": args.startup_timeout,
+            "io_timeout": args.io_timeout,
             "server_cpu": args.server_cpu,
             "client_cpu": args.client_cpu,
         },
