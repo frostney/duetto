@@ -183,6 +183,8 @@ class BenchmarkHelpersTest(unittest.TestCase):
             (["--compare-pair", "A1", "A1"], "distinct"),
             (["--control-pair", "A1", "missing"], "unknown --control-pair"),
             (["--control-pair", "A1", "A1"], "distinct"),
+            (["--sizes", "20", "20"], "--sizes values must be unique"),
+            (["--sizes", "-1"], "--sizes values must be non-negative"),
         ):
             buf = io.StringIO()
             with redirect_stderr(buf):

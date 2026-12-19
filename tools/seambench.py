@@ -738,6 +738,10 @@ def parse_args(argv=None):
         parser.error("--order-mode abba requires exactly 4 variants: A1, B1, A2, B2")
     if args.min_windows < 2:
         parser.error("--min-windows must be >= 2")
+    if len(set(args.sizes)) != len(args.sizes):
+        parser.error("--sizes values must be unique")
+    if any(size < 0 for size in args.sizes):
+        parser.error("--sizes values must be non-negative")
     if args.dur <= 0:
         parser.error("--dur must be positive")
     if args.conns <= 0:
