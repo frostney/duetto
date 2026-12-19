@@ -26,6 +26,23 @@ type
     tbmCorruptTlsRecord
   );
 
+  TTlsBackpressureClient = class(TWSClient)
+  private
+    FLock: TRTLCriticalSection;
+    FActiveWrite: Boolean;
+    FWriteStartMs: QWord;
+    FWriteCalls: Integer;
+    FMaxWriteMs: Integer;
+  protected
+    function RawWrite(P: PByte; ALen: Integer): Integer; override;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure ResetWriteStats;
+    function IsBlockedInWriteFor(AMinMs: QWord): Boolean;
+    procedure GetWriteStats(out ACalls, AMaxWriteMs: Integer);
+  end;
+
   TTlsBoundedPeer = class(TThread)
   private
     FCtx: TTransportSecurityServerContext;
@@ -46,6 +63,7 @@ type
   public
     Listener: Tsocket;
     Mode: TTlsBoundedMode;
+    BpClient: TTlsBackpressureClient;
     StepEvent: TEvent;
     StepEvent2: TEvent;
     DoneEvent: TEvent;
@@ -96,16 +114,113 @@ begin
 end;
 {$endif}
 
+function IsTlsPeerInterrupted: Boolean;
+var
+  Err: LongInt;
+begin
+  Err := SocketError;
+  {$ifdef UNIX}
+  Result := Err = ESysEINTR;
+  {$else}
+  Result := Err = 10004; // WSAEINTR
+  {$endif}
+end;
+
 function IsTlsPeerWouldBlock: Boolean;
 var
   Err: LongInt;
 begin
   Err := SocketError;
   {$ifdef UNIX}
-  Result := (Err = ESockEWOULDBLOCK) or (Err = ESysEAGAIN) or (Err = ESysEINTR);
+  Result := (Err = ESockEWOULDBLOCK) or (Err = ESysEAGAIN);
   {$else}
-  Result := (Err = 10035) or (Err = 10004); // WSAEWOULDBLOCK, WSAEINTR
+  Result := Err = 10035; // WSAEWOULDBLOCK
   {$endif}
+end;
+
+constructor TTlsBackpressureClient.Create;
+begin
+  inherited Create;
+  InitCriticalSection(FLock);
+  FActiveWrite := False;
+  FWriteStartMs := 0;
+  FWriteCalls := 0;
+  FMaxWriteMs := 0;
+end;
+
+destructor TTlsBackpressureClient.Destroy;
+begin
+  try
+    inherited Destroy;
+  finally
+    DoneCriticalSection(FLock);
+  end;
+end;
+
+procedure TTlsBackpressureClient.ResetWriteStats;
+begin
+  EnterCriticalSection(FLock);
+  try
+    FActiveWrite := False;
+    FWriteStartMs := 0;
+    FWriteCalls := 0;
+    FMaxWriteMs := 0;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TTlsBackpressureClient.IsBlockedInWriteFor(AMinMs: QWord): Boolean;
+var
+  NowMs: QWord;
+begin
+  EnterCriticalSection(FLock);
+  try
+    NowMs := WSMonotonicMs;
+    Result := FActiveWrite and (FWriteCalls > 0) and
+      (NowMs >= FWriteStartMs) and ((NowMs - FWriteStartMs) >= AMinMs);
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+procedure TTlsBackpressureClient.GetWriteStats(out ACalls, AMaxWriteMs: Integer);
+begin
+  EnterCriticalSection(FLock);
+  try
+    ACalls := FWriteCalls;
+    AMaxWriteMs := FMaxWriteMs;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TTlsBackpressureClient.RawWrite(P: PByte; ALen: Integer): Integer;
+var
+  T0, NowMs, Dur: QWord;
+begin
+  T0 := WSMonotonicMs;
+  EnterCriticalSection(FLock);
+  try
+    Inc(FWriteCalls);
+    FActiveWrite := True;
+    FWriteStartMs := T0;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+  try
+    Result := inherited RawWrite(P, ALen);
+  finally
+    NowMs := WSMonotonicMs;
+    if NowMs >= T0 then Dur := NowMs - T0 else Dur := 0;
+    EnterCriticalSection(FLock);
+    try
+      FActiveWrite := False;
+      if Dur > QWord(FMaxWriteMs) then FMaxWriteMs := Integer(Dur);
+    finally
+      LeaveCriticalSection(FLock);
+    end;
+  end;
 end;
 
 function MakeTlsServerFrame(AFin: Boolean; AOpcode: Byte;
@@ -156,6 +271,7 @@ begin
   FCtx := ACtx;
   Listener := AListener;
   Mode := AMode;
+  BpClient := nil;
   FFd := -1;
   StepEvent := TEvent.Create(nil, True, False, '');
   StepEvent2 := TEvent.Create(nil, True, False, '');
@@ -513,11 +629,15 @@ begin
         tbmPingBackpressure:
         begin
           if not SendEncrypted(Resp) then Exit;
+          // Wait until client has finished Connect, reset its write stats,
+          // and is about to enter bounded ReadMessage.
+          if StepEvent.WaitFor(5000) <> wrSignaled then Exit;
+          if BpClient = nil then Exit;
           // Shrink our send buffer (SO_RCVBUF was already shrunk to 4096 on
           // the listener) and send 128-Ping (~16 KiB) batches without reading
-          // Pongs until our send socket blocks. That happens only once the
-          // client's Pong FlushOut genuinely blocks on send backpressure and
-          // stops draining Pings.
+          // Pongs until the client is observed actively blocked inside its
+          // Pong RawWrite for >= 400 ms (2x the 200 ms ReadMessage budget)
+          // with unread Pongs already queued on FFd.
           SndBuf := 8192;
           fpSetSockOpt(FFd, SOL_SOCKET, SO_SNDBUF, @SndBuf, SizeOf(SndBuf));
           if not SetTlsPeerNonBlocking(FFd, True) then Exit;
@@ -529,39 +649,45 @@ begin
           PendingWire := '';
           BackpressureObserved := False;
           StopAt := WSMonotonicMs + 6000;
-          while (not Terminated) and (WSMonotonicMs < StopAt) and
-                (PingsSent < 65536) do
+          while (not Terminated) and (DoneEvent.WaitFor(0) <> wrSignaled) and
+                (WSMonotonicMs < StopAt) do
           begin
-            if Length(PendingWire) = 0 then
+            if BpClient.IsBlockedInWriteFor(400) and
+               (WaitSocket(FFd, False, 0) > 0) then
+            begin
+              BackpressureObserved := True;
+              Break;
+            end;
+            if (Length(PendingWire) = 0) and (PingsSent < 65536) then
             begin
               PendingWire := EncryptToString(Wire);
               Inc(PingsSent, 128);
             end;
-            Ready := WaitSocket(FFd, True, 150);
-            if Ready = 0 then
+            if Length(PendingWire) > 0 then
             begin
-              BackpressureObserved := True;
-              Break;
-            end;
-            if Ready < 0 then Exit;
-            Sent := fpSend(FFd, @PendingWire[1], Length(PendingWire), 0);
-            if Sent > 0 then
-              Delete(PendingWire, 1, Sent)
-            else if IsTlsPeerWouldBlock then
-            begin
-              BackpressureObserved := True;
-              Break;
+              Ready := WaitSocket(FFd, True, 10);
+              if Ready < 0 then Exit;
+              if Ready > 0 then
+              begin
+                Sent := fpSend(FFd, @PendingWire[1], Length(PendingWire), 0);
+                if Sent > 0 then
+                  Delete(PendingWire, 1, Sent)
+                else if IsTlsPeerInterrupted or IsTlsPeerWouldBlock then
+                  // Retry EINTR without counting it as pressure, and keep
+                  // waiting on peer EWOULDBLOCK until client-side Pong write
+                  // blockage is actually observed.
+                else
+                  Exit;
+              end;
             end
             else
-              Exit;
+              Sleep(10);
           end;
           if not BackpressureObserved then Exit;
-          // Keep backpressure applied briefly while the client is blocked in
-          // FlushOut, then finish sending the tail while draining every Pong.
-          Sleep(50);
           PeerCount := 0;
           StopAt := WSMonotonicMs + 10000;
-          while (not Terminated) and (WSMonotonicMs < StopAt) and
+          while (not Terminated) and (DoneEvent.WaitFor(0) <> wrSignaled) and
+                (WSMonotonicMs < StopAt) and
                 ((Length(PendingWire) > 0) or (PeerCount < PingsSent)) do
           begin
             if (Length(PendingWire) > 0) and (WaitSocket(FFd, True, 0) > 0) then
@@ -569,7 +695,7 @@ begin
               Sent := fpSend(FFd, @PendingWire[1], Length(PendingWire), 0);
               if Sent > 0 then
                 Delete(PendingWire, 1, Sent)
-              else if not IsTlsPeerWouldBlock then
+              else if not (IsTlsPeerWouldBlock or IsTlsPeerInterrupted) then
                 Exit;
             end;
             if WaitSocket(FFd, False, 10) > 0 then
@@ -578,12 +704,13 @@ begin
               if Got = 0 then Exit;
               if Got < 0 then
               begin
-                if not IsTlsPeerWouldBlock then Exit;
+                if not (IsTlsPeerWouldBlock or IsTlsPeerInterrupted) then Exit;
               end
               else
               begin
                 Off := 0;
-                while Off < Got do
+                while (Off < Got) and (not Terminated) and
+                      (WSMonotonicMs < StopAt) do
                 begin
                   Accepted := TransportSecurityFeedCiphertext(FConn, @Buf[Off], Got - Off);
                   if Accepted > 0 then Inc(Off, Accepted);
@@ -790,14 +917,15 @@ var
   PeerPort: Word;
   Peer: TTlsBoundedPeer;
   Cli: TWSClient;
+  BpCli: TTlsBackpressureClient;
   Host: TTlsBoundedCallbackHost;
   SrvT: TServerThread;
   IsText, IsText1, Ok, PeerOk, ObservedBp, SrvStarted: Boolean;
-  PeerCount: Integer;
+  PeerCount, BpWriteCalls, BpMaxWriteMs: Integer;
   Data: TBytes;
   Raw1: RawByteString;
   Res, Res2, Res3, Res4: TWSReadResult;
-  T0: QWord;
+  T0, BpStopAt: QWord;
   Elapsed, Elapsed2, Elapsed3, Elapsed4: Integer;
   Escaped: string;
 begin
@@ -931,26 +1059,33 @@ begin
       StopTlsBoundedPeer(Peer, Listener);
     end;
 
-    // 3b. Interleaved Ping/Pong replies under observed peer socket backpressure
+    // 3b. Interleaved Ping/Pong replies under observed client send backpressure
     Listener := OpenLoopbackListener(PeerPort, 4096);
+    BpCli := TTlsBackpressureClient.Create;
     Peer := TTlsBoundedPeer.Create(Ctx, Listener, tbmPingBackpressure);
+    Peer.BpClient := BpCli;
     Peer.Start;
-    Cli := TWSClient.Create;
     try
-      Cli.TlsOptions := CliTls;
-      Cli.CloseTimeoutMs := 0;
-      Cli.Connect(Format('wss://127.0.0.1:%d/', [PeerPort]));
-      Res := Cli.ReadMessage(IsText, Data, 12000);
-      Cli.Close(1000, '');
+      BpCli.TlsOptions := CliTls;
+      BpCli.CloseTimeoutMs := 0;
+      BpCli.Connect(Format('wss://127.0.0.1:%d/', [PeerPort]));
+      BpCli.ResetWriteStats;
+      Peer.StepEvent.SetEvent;
+      BpStopAt := WSMonotonicMs + 12000;
+      Res := wrrTimeout;
+      while (Res = wrrTimeout) and (WSMonotonicMs < BpStopAt) do
+        Res := BpCli.ReadMessage(IsText, Data, 200);
+      BpCli.GetWriteStats(BpWriteCalls, BpMaxWriteMs);
       FinishTlsBoundedPeer(Peer, Listener, PeerOk, PeerCount, ObservedBp);
+      BpCli.Close(1000, '');
       Check((Res = wrrMessage) and IsText and
         (AsRaw(Data) = 'after-bp-pings') and ObservedBp and PeerOk and
-        (PeerCount > 0),
-        Format('tls bounded read: %d interleaved Ping/Pong replies survive observed send backpressure',
-          [PeerCount]));
+        (PeerCount > 0) and (BpWriteCalls > 0) and (BpMaxWriteMs >= 400),
+        Format('tls bounded read: %d interleaved Ping/Pong replies survive observed client send backpressure (%d ms max write)',
+          [PeerCount, BpMaxWriteMs]));
     finally
-      FreeAndNil(Cli);
       StopTlsBoundedPeer(Peer, Listener);
+      FreeAndNil(BpCli);
     end;
 
     // 3c. OnFragment across timeout + OnMessage sending inside bounded wss read
