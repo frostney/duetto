@@ -5101,6 +5101,8 @@ begin
 end;
 
 procedure RunTlsDrainCase(const ATls: TWSTransportTls; const ACaFile: string); forward;
+procedure RunTlsBoundedReadCases(const ATls: TWSTransportTls;
+  const ACaFile: string); forward;
 
 procedure CheckTlsAfterDeadline(AClient: TWSClient; const AUrl: string);
 const
@@ -6076,6 +6078,11 @@ begin
       end;
     end;
     {$endif}
+    TlsCfg := WSTransportNoTls;
+    TlsCfg.Enabled := True;
+    TlsCfg.Pkcs12Path := TlsDir + 'identity.p12';
+    TlsCfg.Pkcs12Passphrase := TlsPassphrase;
+    RunTlsBoundedReadCases(TlsCfg, TlsDir + 'ca.crt');
     StressPhase := 'tls section: handshake stall';
     RunTlsHandshakeStall(rpmSilentTls, 'tls: a silent peer times out during Connect');
     RunTlsHandshakeStall(rpmPartialTls, 'tls: an incomplete record times out during Connect');
@@ -6491,6 +6498,7 @@ begin
 end;
 
 {$I WS.Interop.Drain.inc}
+{$I WS.Interop.TlsBoundedRead.inc}
 
 type
   TPushHost = class
