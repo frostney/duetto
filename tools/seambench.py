@@ -734,6 +734,8 @@ def parse_args(argv=None):
         parser.error("--groups must be >= 1")
     if (args.compare_pair or args.compare_groups) and args.groups < 2:
         parser.error("--compare-pair and --compare-groups require --groups >= 2 for confidence intervals")
+    if args.order_mode == "abba" and len(labels) != 4:
+        parser.error("--order-mode abba requires exactly 4 variants: A1, B1, A2, B2")
     if args.min_windows < 2:
         parser.error("--min-windows must be >= 2")
     if args.dur <= 0:
@@ -742,6 +744,43 @@ def parse_args(argv=None):
         parser.error("--conns must be positive")
     if args.max_incomplete_retries < 0:
         parser.error("--max-incomplete-retries must be non-negative")
+
+    for a_lbl, a2_lbl in args.control_pair:
+        for lbl in (a_lbl, a2_lbl):
+            if lbl not in variants:
+                parser.error(f"unknown --control-pair label: {lbl!r}")
+        if a_lbl == a2_lbl:
+            parser.error(f"--control-pair labels must be distinct: {a_lbl!r}")
+
+    if args.compare_pair:
+        base_lbl, cand_lbl = args.compare_pair
+        for lbl in (base_lbl, cand_lbl):
+            if lbl not in variants:
+                parser.error(f"unknown --compare-pair label: {lbl!r}")
+        if base_lbl == cand_lbl:
+            parser.error(f"--compare-pair labels must be distinct: {base_lbl!r}")
+
+    if args.compare_groups:
+        base_lbls = [x.strip() for x in args.compare_groups[0].split(",") if x.strip()]
+        cand_lbls = [x.strip() for x in args.compare_groups[1].split(",") if x.strip()]
+        if not base_lbls or not cand_lbls:
+            parser.error("--compare-groups requires non-empty base and candidate label lists")
+        if len(set(base_lbls)) != len(base_lbls) or len(set(cand_lbls)) != len(cand_lbls):
+            parser.error("--compare-groups labels within each group must be unique")
+        for lbl in base_lbls + cand_lbls:
+            if lbl not in variants:
+                parser.error(f"unknown --compare-groups label: {lbl!r}")
+        overlap = set(base_lbls) & set(cand_lbls)
+        if overlap:
+            parser.error(f"--compare-groups base and candidate overlap: {sorted(overlap)}")
+        if args.order_mode == "abba":
+            expected_pair = ({labels[0], labels[2]}, {labels[1], labels[3]})
+            actual_pair = (set(base_lbls), set(cand_lbls))
+            if actual_pair != expected_pair and actual_pair != (expected_pair[1], expected_pair[0]):
+                parser.error(
+                    "--order-mode abba --compare-groups must pair the counterbalanced "
+                    f"positional groups {{{labels[0]}, {labels[2]}}} and {{{labels[1]}, {labels[3]}}}"
+                )
     return args
 
 

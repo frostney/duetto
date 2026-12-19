@@ -152,6 +152,45 @@ class BenchmarkHelpersTest(unittest.TestCase):
         self.assertEqual(cm2.exception.code, 2)
         self.assertIn("--groups >= 2", err2.getvalue())
 
+    def test_seambench_cli_validates_comparison_and_control_labels(self):
+        base = [
+            "--load-test", "/bin/true",
+            "--groups", "4",
+            "--variant", "A1=/bin/echo",
+            "--variant", "B1=/bin/echo",
+            "--variant", "A2=/bin/echo",
+            "--variant", "B2=/bin/echo",
+        ]
+        # Valid counterbalanced ABBA group comparison succeeds.
+        parsed = SEAMBENCH.parse_args(
+            base + [
+                "--order-mode", "abba",
+                "--control-pair", "A1", "A2",
+                "--control-pair", "B1", "B2",
+                "--compare-groups", "A1,A2", "B1,B2",
+            ]
+        )
+        self.assertEqual(parsed.order_mode, "abba")
+
+        # Unknown, empty, duplicate, overlapping, and non-ABBA-paired labels fail.
+        for bad_extra, expected in (
+            (["--order-mode", "abba", "--compare-groups", "A1,A2", "B1,B2-typo"], "unknown --compare-groups"),
+            (["--compare-groups", "", "B1"], "non-empty"),
+            (["--compare-groups", "A1,A1", "B1"], "unique"),
+            (["--compare-groups", "A1,B1", "B1,B2"], "overlap"),
+            (["--order-mode", "abba", "--compare-groups", "A1,B1", "A2,B2"], "counterbalanced"),
+            (["--compare-pair", "A1", "missing"], "unknown --compare-pair"),
+            (["--compare-pair", "A1", "A1"], "distinct"),
+            (["--control-pair", "A1", "missing"], "unknown --control-pair"),
+            (["--control-pair", "A1", "A1"], "distinct"),
+        ):
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    SEAMBENCH.parse_args(base + bad_extra)
+            self.assertEqual(cm.exception.code, 2, f"expected error for {bad_extra}")
+            self.assertIn(expected, buf.getvalue(), f"unexpected stderr for {bad_extra}: {buf.getvalue()}")
+
     def test_iocpbench_cli_rejects_duplicate_labels_and_bad_args(self):
         err = io.StringIO()
         with redirect_stderr(err):
