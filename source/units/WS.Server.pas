@@ -376,6 +376,11 @@ type
     procedure PostToConn(AConn: TWSConnection; AProc: TWSConnProc);
 
     procedure HandleAccept(ATConn: TWSTransportConn);
+    // Cold handshake path: kept out of HandleData so its managed locals
+    // (Left: TBytes, Resp: RawByteString) do not emit an implicit FPC
+    // exception frame on every steady-state frame read.
+    procedure HandleHandshakeData(ATConn: TWSTransportConn;
+      AConn: TWSConnection; P: PByte; ALen: NativeInt);
     procedure HandleData(ATConn: TWSTransportConn; P: PByte; ALen: NativeInt);
     procedure HandleSendReady(ATConn: TWSTransportConn);
     procedure HandleClosed(ATConn: TWSTransportConn);
@@ -1668,7 +1673,7 @@ end;
 function TWSServer.IngestAndFlush(AConn: TWSConnection; P: PByte;
   ALen: NativeInt): Boolean;
 var
-  IngestOk: Boolean;
+  IngestOk, HadOutput: Boolean;
 begin
   Result := False;
   // The guard makes DropConn defer while the protocol's frame loop is
@@ -1696,8 +1701,13 @@ begin
     DrainThenDrop(AConn);
     Exit;
   end;
+  HadOutput := AConn.FProto.OutPending > 0;
   if not FlushConn(AConn) then Exit;
-  AConn.UpdateTrimClock;
+  // FlushConn already calls UpdateTrimClock when OutPending > 0; only
+  // update here when the flush took the empty-queue fast path (e.g. direct
+  // gather send or inbound-only frame).
+  if not HadOutput then
+    AConn.UpdateTrimClock;
   if AConn.FProto.CloseDone then
   begin
     if AConn.FProto.OutPending = 0 then
@@ -1742,67 +1752,72 @@ begin
   RegistryAdd(Conn);
 end;
 
-procedure TWSServer.HandleData(ATConn: TWSTransportConn; P: PByte;
-  ALen: NativeInt);
+procedure TWSServer.HandleHandshakeData(ATConn: TWSTransportConn;
+  AConn: TWSConnection; P: PByte; ALen: NativeInt);
 var
-  Conn: TWSConnection;
   Off, HdrEnd, LeftLen: Integer;
   Left: TBytes;
   Resp: RawByteString;
 begin
+  // A plain response is draining towards the drop; anything else
+  // the client pipelines (it was told Connection: close) is
+  // discarded.
+  if AConn.FDropPending then Exit;
+  Off := Length(AConn.FHsBuf);
+  SetLength(AConn.FHsBuf, Off + ALen);
+  Move(P^, AConn.FHsBuf[Off + 1], ALen);
+  // The first Off bytes were searched on earlier reads: resume
+  // there, so the scan of a trickled request costs linear time.
+  HdrEnd := HandshakeFindEnd(PByte(AConn.FHsBuf), Length(AConn.FHsBuf), Off);
+  // The cap bounds the header block, not the frames a client may
+  // pipeline behind a complete one. Past it, say why (RFC 6585 §5)
+  // before dropping, best effort like the 400 refusal: nothing has
+  // been sent on this connection yet, so unlike the 403 the reply
+  // cannot queue behind earlier output. A peer still sending may
+  // see a reset instead. The connection never opened: no OnOpen,
+  // no OnClientClose.
+  if ((HdrEnd = 0) and (Length(AConn.FHsBuf) > WS_MAX_HANDSHAKE)) or
+    (HdrEnd > WS_MAX_HANDSHAKE) then
+  begin
+    Resp := ServerBuildReject(431, HandshakeTooLargeReason);
+    ATConn.SubmitSend(@Resp[1], Length(Resp));
+    DropConn(AConn);
+    Exit;
+  end;
+  if HdrEnd = 0 then Exit;
+  // Frames pipelined behind the request get replayed post-101.
+  LeftLen := Length(AConn.FHsBuf) - HdrEnd;
+  if LeftLen > 0 then
+  begin
+    SetLength(Left, LeftLen);
+    Move(AConn.FHsBuf[HdrEnd + 1], Left[0], LeftLen);
+  end;
+  if not FinishHandshake(AConn, HdrEnd) then Exit;
+  if (AConn.FState = wcsOpen) and (LeftLen > 0) then
+    IngestAndFlush(AConn, @Left[0], LeftLen);
+end;
+
+procedure TWSServer.HandleData(ATConn: TWSTransportConn; P: PByte;
+  ALen: NativeInt);
+var
+  Conn: TWSConnection;
+begin
   Conn := TWSConnection(ATConn.UserData);
   if Conn = nil then Exit;
 
-  case Conn.FState of
-    wcsHandshake:
-      begin
-        // A plain response is draining towards the drop; anything else
-        // the client pipelines (it was told Connection: close) is
-        // discarded.
-        if Conn.FDropPending then Exit;
-        Off := Length(Conn.FHsBuf);
-        SetLength(Conn.FHsBuf, Off + ALen);
-        Move(P^, Conn.FHsBuf[Off + 1], ALen);
-        // The first Off bytes were searched on earlier reads: resume
-        // there, so the scan of a trickled request costs linear time.
-        HdrEnd := HandshakeFindEnd(PByte(Conn.FHsBuf), Length(Conn.FHsBuf),
-          Off);
-        // The cap bounds the header block, not the frames a client may
-        // pipeline behind a complete one. Past it, say why (RFC 6585 §5)
-        // before dropping, best effort like the 400 refusal: nothing has
-        // been sent on this connection yet, so unlike the 403 the reply
-        // cannot queue behind earlier output. A peer still sending may
-        // see a reset instead. The connection never opened: no OnOpen,
-        // no OnClientClose.
-        if ((HdrEnd = 0) and (Length(Conn.FHsBuf) > WS_MAX_HANDSHAKE)) or
-          (HdrEnd > WS_MAX_HANDSHAKE) then
-        begin
-          Resp := ServerBuildReject(431, HandshakeTooLargeReason);
-          ATConn.SubmitSend(@Resp[1], Length(Resp));
-          DropConn(Conn);
-          Exit;
-        end;
-        if HdrEnd = 0 then Exit;
-        // Frames pipelined behind the request get replayed post-101.
-        LeftLen := Length(Conn.FHsBuf) - HdrEnd;
-        if LeftLen > 0 then
-        begin
-          SetLength(Left, LeftLen);
-          Move(Conn.FHsBuf[HdrEnd + 1], Left[0], LeftLen);
-        end;
-        if not FinishHandshake(Conn, HdrEnd) then Exit;
-        if (Conn.FState = wcsOpen) and (LeftLen > 0) then
-          IngestAndFlush(Conn, @Left[0], LeftLen);
-      end;
-    wcsOpen, wcsClosing:
-      begin
-        // Faulted: closing with 1011, its machine's input abandoned; what
-        // the peer still sends is discarded until the drop.
-        if Conn.FFaulted then Exit;
-        Conn.NoteActivity;
-        IngestAndFlush(Conn, P, ALen);
-      end;
+  if Conn.FState = wcsHandshake then
+  begin
+    HandleHandshakeData(ATConn, Conn, P, ALen);
+    Exit;
   end;
+
+  // Faulted: closing with 1011, its machine's input abandoned; what
+  // the peer still sends is discarded until the drop.
+  if Conn.FFaulted then Exit;
+  if (FIdleTimeoutMs > 0) or (FPingIntervalMs > 0) or
+    (Conn.FDeadline <> 0) or (Conn.FPingDue <> 0) then
+    Conn.NoteActivity;
+  IngestAndFlush(Conn, P, ALen);
 end;
 
 procedure TWSServer.HandleSendReady(ATConn: TWSTransportConn);

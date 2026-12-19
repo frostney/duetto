@@ -1,0 +1,134 @@
+# Manual native Windows IOCP 10,000-idle-connection memory measurement workflow.
+# Measurement tool only — triggered solely via workflow_dispatch and never wired
+# into PR/push CI or assertions (AGENTS.md).
+name: Benchmark Windows IOCP Memory
+
+on:
+  workflow_dispatch:
+    inputs:
+      connections:
+        description: Number of concurrent idle WebSocket connections
+        type: number
+        default: 10000
+      pairs:
+        description: Number of rotated trials across variants
+        type: number
+        default: 3
+      compare_historical:
+        description: Also build and compare pre-slab-pool (6a1251e) and slab-pool (#122, dcb5af8)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  LWPT_VERSION: "0.12.0"
+  WINDOWS_FPC_ROOT: 'C:\fpc322'
+
+jobs:
+  windows-iocp-memory:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record runner environment
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $info = @(
+            "OS: $($os.Caption) ($($os.Version), Build $($os.BuildNumber))"
+            "CPU: $($cpu.Name) ($($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) logical)"
+            "RAM_GiB: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 2))"
+            "UTC: $([DateTime]::UtcNow.ToString('o'))"
+          )
+          $info += "--- dynamicport tcp ---"
+          $info += (netsh int ipv4 show dynamicport tcp)
+          $info | Tee-Object -FilePath env-info.txt
+
+      - name: Install FPC (Windows combo installer)
+        shell: pwsh
+        run: |
+          $url = "https://downloads.sourceforge.net/project/freepascal/Win32/3.2.2/fpc-3.2.2.win32.and.win64.exe"
+          Invoke-WebRequest -Uri $url -OutFile fpc-setup.exe -MaximumRedirection 10 -UserAgent "Wget/1.21"
+          $f = Get-Item fpc-setup.exe
+          Write-Host "downloaded $($f.Length) bytes"
+          $hash = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+          if ($hash -ne "8c255390544b051388b577eb61c6191a04883264afe0e3369b3600a56daf7bde") { Write-Error "installer SHA-256 mismatch: $hash"; exit 1 }
+          $proc = Start-Process -Wait -PassThru -FilePath $f.FullName -ArgumentList "/VERYSILENT","/NORESTART","/SP-","/DIR=$env:WINDOWS_FPC_ROOT"
+          Write-Host "installer exit code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { exit 1 }
+
+      - name: Install LWPT
+        uses: frostney/setup-lwpt@7db1bcf0bea3964a19208bc980344cc20bf74359
+        with:
+          version: ${{ env.LWPT_VERSION }}
+          windows-target: x86_64-win64
+          windows-fpc-root: ${{ env.WINDOWS_FPC_ROOT }}
+
+      - name: Build matched win64 release wsecho binaries
+        env:
+          COMPARE_HISTORICAL: ${{ inputs.compare_historical }}
+        run: |
+          set -euo pipefail
+          fpc -iV
+          lwpt --version
+
+          lwpt install --frozen
+          lwpt build --mode release wsecho
+
+          if [ "$COMPARE_HISTORICAL" = "true" ]; then
+            TMPDIR_UNIX=$(cygpath -u "$RUNNER_TEMP")
+            mkdir -p "$TMPDIR_UNIX/src-nopool" "$TMPDIR_UNIX/src-pool"
+
+            git archive --format=tar 6a1251e | tar -xf - -C "$TMPDIR_UNIX/src-nopool"
+            (cd "$TMPDIR_UNIX/src-nopool" && lwpt install --frozen && lwpt build --mode release wsecho)
+            cp "$TMPDIR_UNIX/src-nopool/build/wsecho.exe" "$TMPDIR_UNIX/wsecho-nopool.exe"
+
+            git archive --format=tar dcb5af8 | tar -xf - -C "$TMPDIR_UNIX/src-pool"
+            (cd "$TMPDIR_UNIX/src-pool" && lwpt install --frozen && lwpt build --mode release wsecho)
+            cp "$TMPDIR_UNIX/src-pool/build/wsecho.exe" "$TMPDIR_UNIX/wsecho-pool.exe"
+          fi
+
+      - name: Measure idle + active connections on native Windows IOCP
+        env:
+          COMPARE_HISTORICAL: ${{ inputs.compare_historical }}
+          CONNS: ${{ inputs.connections }}
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          set -euo pipefail
+          PY=python3
+          "$PY" -c '' >/dev/null 2>&1 || PY=python
+          "$PY" --version
+          VARIANTS=()
+          if [ "$COMPARE_HISTORICAL" = "true" ]; then
+            VARIANTS+=(--variant "no-pool=$RUNNER_TEMP/wsecho-nopool.exe")
+            VARIANTS+=(--variant "slab-pool=$RUNNER_TEMP/wsecho-pool.exe")
+          fi
+          VARIANTS+=(--variant "head=build/wsecho.exe")
+          "$PY" tools/iocpbench.py \
+            "${VARIANTS[@]}" \
+            --connections "$CONNS" \
+            --pairs "$PAIRS" \
+            --batch-size 128 \
+            --payload-bytes 64 \
+            --settle-s 1.0 \
+            --out-json iocp-memory-results.json
+
+      - name: Upload Windows IOCP memory evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-iocp-memory-evidence
+          retention-days: 30
+          path: |
+            iocp-memory-results.json
+            env-info.txt
