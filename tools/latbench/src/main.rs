@@ -231,9 +231,13 @@ fn build_connector(is_tls: bool, ca_cert: Option<&str>) -> Result<Connector, Str
             .add(cert)
             .map_err(|e| format!("add root cert from {path}: {e}"))?;
     }
-    let tls_cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("configure TLS client protocol versions: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Connector::Rustls(Arc::new(tls_cfg).into()))
 }
 
@@ -825,6 +829,265 @@ mod tests {
                 (json_f64(&json, "throughput_msg_s") - (3.0 / 0.185)).abs() < 0.05,
                 "completion throughput counts replies finishing in window: {json}"
             );
+            srv.abort();
+        });
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_openssl(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("openssl")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("openssl CLI must be available for wss:// loopback tests");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "latbench-{tag}-{}-{unique}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_connector_requires_and_validates_ca_cert() {
+        let missing_flag = build_connector(true, None);
+        assert!(missing_flag.is_err());
+        assert!(
+            missing_flag
+                .err()
+                .unwrap()
+                .contains("wss:// requires --ca-cert=PEM")
+        );
+
+        let dir = unique_test_dir("ca-check");
+        let _guard = TempDirGuard(dir.clone());
+
+        let missing_path = dir.join("missing.pem");
+        let missing_file = build_connector(true, Some(missing_path.to_str().unwrap()));
+        assert!(missing_file.is_err());
+        assert!(missing_file.err().unwrap().contains("open --ca-cert"));
+
+        let empty_path = dir.join("empty.pem");
+        std::fs::write(&empty_path, b"not a certificate\n").unwrap();
+        let empty_file = build_connector(true, Some(empty_path.to_str().unwrap()));
+        assert!(empty_file.is_err());
+        assert!(empty_file.err().unwrap().contains("no certificates found"));
+    }
+
+    #[test]
+    fn wss_valid_ca_succeeds_and_untrusted_ca_is_rejected() {
+        let dir = unique_test_dir("tls-test");
+        let _guard = TempDirGuard(dir.clone());
+
+        // Ephemeral trusted CA + signed loopback leaf cert + unrelated untrusted CA.
+        run_openssl(
+            &dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=latbench-test-ca",
+            ],
+        );
+        run_openssl(
+            &dir,
+            &[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "server.key",
+                "-out",
+                "server.csr",
+                "-subj",
+                "/CN=127.0.0.1",
+            ],
+        );
+        std::fs::write(
+            dir.join("ext.cnf"),
+            "basicConstraints=CA:FALSE\n\
+             keyUsage=digitalSignature\n\
+             extendedKeyUsage=serverAuth\n\
+             subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        )
+        .unwrap();
+        run_openssl(
+            &dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                "server.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                "server.pem",
+                "-days",
+                "2",
+                "-extfile",
+                "ext.cnf",
+            ],
+        );
+        run_openssl(
+            &dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "other-ca.key",
+                "-out",
+                "other-ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=latbench-untrusted-ca",
+            ],
+        );
+
+        let cert_file = File::open(dir.join("server.pem")).unwrap();
+        let server_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key_file = File::open(dir.join("server.key")).unwrap();
+        let server_key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+            .unwrap()
+            .expect("server.key must contain a private key");
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(server_certs, server_key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let Ok((_req, mut ws)) = ServerBuilder::new().accept(tls).await else {
+                            return;
+                        };
+                        while let Some(Ok(item)) = ws.next().await {
+                            if item.is_close() {
+                                break;
+                            }
+                            if (item.is_text() || item.is_binary())
+                                && ws.send(item).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            // Trusted CA succeeds and returns valid echo JSON.
+            let ca_flag = format!("--ca-cert={}", dir.join("ca.pem").display());
+            let url_flag = format!("--url=wss://127.0.0.1:{port}/");
+            let args_ok = parse(&[
+                &url_flag,
+                &ca_flag,
+                "--conns=2",
+                "--size=32",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=2",
+            ])
+            .unwrap()
+            .unwrap();
+            let json = run(args_ok)
+                .await
+                .expect("wss:// with trusted CA must succeed");
+            assert!(json.starts_with('{') && json.ends_with('}'));
+            assert!(json_u64(&json, "messages") > 0);
+            assert!(json_u64(&json, "verified_total") > 0);
+            assert!(!json.contains("NaN"));
+
+            // Unrelated CA must fail TLS verification with no JSON output.
+            let bad_ca_flag = format!("--ca-cert={}", dir.join("other-ca.pem").display());
+            let args_bad = parse(&[
+                &url_flag,
+                &bad_ca_flag,
+                "--conns=1",
+                "--size=32",
+                "--warmup=0",
+                "--duration=0.05",
+                "--io-timeout=2",
+            ])
+            .unwrap()
+            .unwrap();
+            let err = run(args_bad)
+                .await
+                .expect_err("wss:// with untrusted CA must be rejected");
+            assert!(
+                err.contains("tls wrap")
+                    && (err.to_lowercase().contains("certificate")
+                        || err.contains("UnknownIssuer")),
+                "expected TLS certificate verification failure, got: {err}"
+            );
+
             srv.abort();
         });
     }
