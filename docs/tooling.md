@@ -150,7 +150,11 @@ one is running.
 - `tools/latbench`: single-threaded Tokio concurrent latency client
   (`ws://` and CA-verified `wss://` via `--ca-cert=PEM`, `TCP_NODELAY`
   on every socket). Build with `cargo build --release --locked`
-  (`Cargo.lock` is committed; requires `rustc` 1.89+). Supports
+  (`Cargo.lock` is committed; requires `rustc` 1.89+ and a C compiler for
+  `aws-lc-sys`, with `cmake` as fallback on targets without direct `cc`
+  builds) and run unit and loopback tests with `cargo test --locked`
+  (requires the `openssl` CLI on `PATH` for ephemeral loopback `wss://`
+  certificates; works with macOS system LibreSSL and OpenSSL 3/4). Supports
   closed-loop (`--rate=0`, 1 in-flight message per connection) and paced
   aggregate rates (`--rate=N`), validates finite representable timing
   arguments before connecting, bounds setup/measurement/close with

@@ -841,9 +841,29 @@ mod tests {
         }
     }
 
+    const TEST_OPENSSL_CNF_NAME: &str = "openssl.cnf";
+    const TEST_OPENSSL_CNF: &str = "\
+[req]
+distinguished_name = req_dn
+
+[req_dn]
+
+[ca_ext]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+
+[leaf_ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1, DNS:localhost
+";
+
     fn run_openssl(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("openssl")
             .current_dir(dir)
+            .env("OPENSSL_CONF", dir.join(TEST_OPENSSL_CNF_NAME))
+            .env_remove("SSLEAY_CONF")
             .args(args)
             .output()
             .expect("openssl CLI must be available for wss:// loopback tests");
@@ -852,6 +872,34 @@ mod tests {
             "openssl {:?} failed: {}",
             args,
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn generate_test_ca(dir: &std::path::Path, stem: &str, subj: &str) {
+        let key = format!("{stem}.key");
+        let cert = format!("{stem}.pem");
+        run_openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-nodes",
+                "-keyout",
+                &key,
+                "-out",
+                &cert,
+                "-days",
+                "2",
+                "-subj",
+                subj,
+                "-config",
+                TEST_OPENSSL_CNF_NAME,
+                "-extensions",
+                "ca_ext",
+            ],
         );
     }
 
@@ -903,34 +951,20 @@ mod tests {
         let _guard = TempDirGuard(dir.clone());
 
         // Ephemeral trusted CA + signed loopback leaf cert + unrelated untrusted CA.
+        // Self-contained config, RSA-2048 keys, explicit SHA-256 signing, and
+        // explicit X509v3 CA/leaf extensions keep the fixture portable across
+        // macOS LibreSSL and OpenSSL 3/4 without relying on ambient openssl.cnf.
+        let config = dir.join(TEST_OPENSSL_CNF_NAME);
+        std::fs::write(&config, TEST_OPENSSL_CNF).unwrap();
+        generate_test_ca(&dir, "ca", "/CN=latbench-test-ca");
         run_openssl(
             &dir,
             &[
                 "req",
-                "-x509",
+                "-new",
                 "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                "ca.key",
-                "-out",
-                "ca.pem",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=latbench-test-ca",
-            ],
-        );
-        run_openssl(
-            &dir,
-            &[
-                "req",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
+                "rsa:2048",
+                "-sha256",
                 "-nodes",
                 "-keyout",
                 "server.key",
@@ -938,16 +972,10 @@ mod tests {
                 "server.csr",
                 "-subj",
                 "/CN=127.0.0.1",
+                "-config",
+                TEST_OPENSSL_CNF_NAME,
             ],
         );
-        std::fs::write(
-            dir.join("ext.cnf"),
-            "basicConstraints=CA:FALSE\n\
-             keyUsage=digitalSignature\n\
-             extendedKeyUsage=serverAuth\n\
-             subjectAltName=IP:127.0.0.1,DNS:localhost\n",
-        )
-        .unwrap();
         run_openssl(
             &dir,
             &[
@@ -964,30 +992,14 @@ mod tests {
                 "server.pem",
                 "-days",
                 "2",
+                "-sha256",
                 "-extfile",
-                "ext.cnf",
+                TEST_OPENSSL_CNF_NAME,
+                "-extensions",
+                "leaf_ext",
             ],
         );
-        run_openssl(
-            &dir,
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                "other-ca.key",
-                "-out",
-                "other-ca.pem",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=latbench-untrusted-ca",
-            ],
-        );
+        generate_test_ca(&dir, "other-ca", "/CN=latbench-untrusted-ca");
 
         let cert_file = File::open(dir.join("server.pem")).unwrap();
         let server_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
