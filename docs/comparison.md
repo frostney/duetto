@@ -609,8 +609,8 @@ All 16 paced trials sustained `24,995.0` to `25,003.4` msg/s
 verified echoes; pre-trial `load1` `8.84` to `21.39`, server sibling `2.7%` to
 `24.8%`, client sibling `2.6%` to `24.7%`, `7/16` trials flagged). Wide
 two-trial `p99` spreads (such as `392..1,015 µs` at 20 B and
-`1,073..1,680 µs` at 1 KiB for `duetto`) reflect shared-host scheduling
-jitter.
+`1,073..1,680 µs` at 1 KiB for `duetto`) are consistent with shared-host
+scheduling jitter.
 
 **Matched OpenSSL `3.0.13` `wss://` closed-loop (`--rate=0`, CA-verified via `--ca-cert`, 24 trials, 4 alternating groups, 2026-12-20 admission window):**
 
