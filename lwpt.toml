@@ -34,31 +34,20 @@ wsinterop = { source = "source/apps/wsinterop.pas", output = "build/wsinterop", 
 wsprobe   = { source = "source/apps/wsprobe.pas",   output = "build/wsprobe" }
 wsautobahn = { source = "source/apps/wsautobahn.pas", output = "build/wsautobahn" }
 
-# Analysis gates. Ceilings sit above the measured baseline
-# (lwpt health / lwpt duplication): re-measured 2026-12-01 after the 0.8.1
-# transport/server fixes (#101 PollInbound, BufferTrimIdleMs idle trim) at
-# file cyclomatic 276 (WS.Server), file cognitive 355 (WS.Transport.Iocp),
-# routine cyclomatic 58 and routine cognitive 126 (TWSProtocol.Ingest),
-# duplication 0.51%. The file ceilings sit about 10 above the measured
-# figures; regression ratchets — CI fails when a change pushes a metric
-# past its ceiling.
-#
-# The E2E battery source/apps/wsinterop.pas is out of analysis scope
-# (duetto#97). It grows with every observed bound (468 / 497 at 0.6.0),
-# so file ceilings that followed it rose in 5 of the 0.6.0 milestone's
-# 8 battery merges, never caught a regression, and left every library
-# file unchecked. lwpt 0.10.0 still scopes analysis only as a whole, so the
-# exclusion also takes the battery out of lwpt duplication; per-path
-# health and duplication settings in lwpt (frostney/lwpt#374) would let
-# it back in.
-[analysis]
-exclude = ["source/apps/wsinterop.pas"]
-
+# Measured with lwpt 0.12.0 on 2026-12-20. WS.Transport.Iocp has the
+# highest file complexity (285 cyclomatic and 340 cognitive). The largest
+# routine is TWSProtocol.Ingest (59 and 128). Duplication is 1.36% across
+# the whole project, including the interop battery.
 [health]
 max-file-cyclomatic = 286
 max-file-cognitive = 365
 max-routine-cyclomatic = 70
 max-routine-cognitive = 130
+
+# Keep the interop battery in duplication analysis. The file grows with
+# the cases it exercises and should not set the library's ceilings (#97).
+[health.paths."source/apps/wsinterop.pas"]
+exclude = true
 
 [duplication]
 maximum-percent = 2
