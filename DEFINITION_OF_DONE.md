@@ -79,6 +79,46 @@ recorded reason.
   final state catches what the tests cannot make deterministic.
 - The PR body reports the validation commands run and their results.
 
+## Live verifier
+
+The live verifier exercises `duetto` over real sockets and against
+independent WebSocket peers (`wsinterop`, `tools/crosscheck.py` against
+Python `websockets`, and the Autobahn conformance testsuite against
+`build/wsecho` and `build/wsautobahn`). It runs before handoff and, for
+a `merged` delivery, again on the merge commit on `main`.
+
+### Before handoff
+
+- **Protocol, framing, compression, client, server, or transport
+  changes**:
+  - Pass the universal project gate above, `./build/wsinterop` (with
+    `WSINTEROP_REQUIRE_TLS=1` when TLS is involved), and
+    `tools/crosscheck.py` when wire-level interop behaviour changed.
+  - When the change can affect Autobahn conformance, build the test
+    peers (`lwpt build wsecho wsautobahn`) and run
+    `./tools/autobahn.sh server` and `./tools/autobahn.sh client`
+    locally on Linux with Docker.
+  - Confirm `.github/workflows/pr.yml` (`build-and-test` across Linux,
+    macOS, and Windows plus `docs`) passes on the final PR head.
+- **Docs- or tooling-only changes** that do not alter `source/`: confirm
+  `npx markdownlint-cli2 "**/*.md"` and `.github/workflows/pr.yml` pass
+  on the final PR head.
+
+### After merge (`merged` delivery)
+
+- Wait for `.github/workflows/ci.yml` to finish on the merge commit on
+  `main` (or on a later `main` commit containing it if superseded).
+- **Protocol, framing, compression, client, server, or transport
+  changes**: confirm every `test` target (all six targets across Linux,
+  macOS, and Windows, running `wsinterop` with
+  `WSINTEROP_REQUIRE_TLS=1` and `tools/crosscheck.py`) and both Autobahn
+  jobs (`autobahn` on Linux with Docker in both directions, and
+  `autobahn-macos` on arm64 macOS) pass on the merge commit. A `merged`
+  delivery is not complete while `autobahn` or `autobahn-macos` is
+  pending or failing.
+- **Docs-, benchmark-, or CI-only changes** that do not alter `source/`:
+  confirm the merged files and passing `ci.yml` on `main`.
+
 ## Release readiness
 
 - Verify the main push of [ci.yml](.github/workflows/ci.yml) on the
