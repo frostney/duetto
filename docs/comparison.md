@@ -1,11 +1,13 @@
 # duetto vs Rust, Python, C++ — measured where possible, honest where not
 
-The 2026-09-25 Linux runs compare echo servers on Zen 5. The 2026-12-16
-sections below cover the transport re-baseline, `tokio-websockets`,
-concurrent `p50`/`p99` latency, `wss://` TLS, and 10,000-connection
-resident memory on Linux and native Windows IOCP. Each section names its
-own host; compare rows only within one experiment. The analytical section
-draws on documentation and published benchmarks.
+The 2026-09-25 Linux runs compare echo servers on Zen 5. The 2026-12
+sections below cover the 2026-12-16 transport re-baseline,
+`tokio-websockets`, concurrent `p50`/`p99` latency, `wss://` TLS, and
+10,000-connection resident memory on Linux and native Windows IOCP,
+followed by the 2026-12-20 admission-window latency runs on the merged
+tree. Each section names its own host; compare rows only within one
+experiment. The analytical section draws on documentation and published
+benchmarks.
 
 ## Environment (read this first)
 
@@ -305,12 +307,13 @@ All Linux measurements below ran on one bare-metal AMD Ryzen 9 8945HX
 7.0.0-42-generic, `amd-pstate-epp` `powersave` / `balance_performance`,
 `0.0%` CPU steal, loopback only). Host settings and compiler
 configurations were left untouched. Build toolchains: FPC 3.2.2 release
-(`-O4 -dPRODUCTION`) via `lwpt 0.2.0` (for `0.1.0` and `0.3.0`) and
-`lwpt 0.11.0` (for current code), `rustc 1.100.1` (`--release --locked`,
+(`-O4 -dPRODUCTION`) via `lwpt 0.2.0` (for `0.1.0` and `0.3.0`),
+`lwpt 0.11.0` (for the 2026-12-16 current-code builds), and `lwpt 0.12.0`
+(for the 2026-12-20 latency runs), `rustc 1.100.1` (`--release --locked`,
 `tokio-websockets 0.13.4` and `tungstenite 0.21.0`), CPython 3.12.3 with
 `websockets 17.1`, `gcc 13.3.0` (`-O3`), pinned uWebSockets `589c282`
 with uSockets `86097c4`, and system OpenSSL 3.0.13 (linked by both
-`duetto` and `uWebSockets` in the confirmatory `wss://` runs). Every
+`duetto` and `uWebSockets` in the matched `wss://` runs). Every
 server passed a pre-flight byte-exact binary and text echo check before
 timing. Windows IOCP memory was measured separately on native Windows
 Server 2025 (`x86_64-win64`).
@@ -364,10 +367,22 @@ while the 95% `t` confidence intervals (`[-3.72%, -1.25%]` and
 
 #### Diagnosis and fix on current code
 
-`strace -c` confirmed identical syscall counts between `0.1.0` and
-`0.3.0`, while `/proc/<pid>/stat` showed user CPU time (`utime`) rose
-from `166` to `174` jiffies (`+4.8%`) over 10 s at 1 KiB. Inspecting
-FPC 3.2.2 `-O4 -dPRODUCTION -al` assembly isolated the cause:
+On 2026-12-16, time-based `strace -c` diagnostic profiles on separate
+ports at 10 connections (an earlier same-port attempt collided and was
+discarded) showed similar syscall mixes with different call counts
+between `0.1.0` and `0.3.0`: at 1 KiB, `157,718` vs `156,987` `sendto`,
+`158,022` (`298` errors) vs `157,262` (`269` errors) `recvfrom`, and
+`55` vs `51` `epoll_wait` (`21` `epoll_ctl` each); at 20 B, `157,158`
+vs `158,057` `sendto`, `157,822` (`658` errors) vs `158,373` (`310`
+errors) `recvfrom`, and `120` vs `61` `epoll_wait` (`18` `epoll_ctl`
+each). Because those profiles were fixed-duration runs rather than
+equal-work counts, they do not establish identical syscall counts or
+equal per-request cost. In a separate 10-second `/proc/<pid>/stat`
+sample at 100 connections and 1 KiB, `0.1.0` recorded `166` user and
+`833` system ticks (`999` total) against `174` user and `824` system
+ticks (`998` total) for `0.3.0`, which implies no precise attribution on
+its own. Inspecting FPC 3.2.2 `-O4 -dPRODUCTION -al` assembly pointed to
+an implicit exception frame on the hot read path:
 
 - In `0.1.0`, `TWSServer.HandleReadable` had no managed locals and zero
   exception frames on the hot read path.
@@ -473,9 +488,10 @@ completing after `warmup_end` were included and requests admitted before
 could omit a late stall crossing the cutoff). `tools/latbench` has since
 been updated to record latency by admission window
 `[warmup_end, measure_end)` and count completion-window throughput
-separately; the recorded 2026-12-16 distributions are preserved as
-measured rather than rewritten or mixed with later runs (the bare-metal
-Zen 4 host was under heavy shared load during the follow-up pass).
+separately; the recorded 2026-12-16 distributions below are preserved as
+measured rather than rewritten or mixed with the
+[2026-12-20 admission-window runs](#2026-12-20-admission-window-latency-runs-f18a313-lwpt-0120)
+that follow.
 
 **Closed-loop concurrent load (`--rate=0`, 1 in-flight message per connection, 2026-12-16 completion cutoff):**
 
@@ -540,6 +556,96 @@ recording every rejected attempt in `invalid_records`. The 3-group table
 above reflects the complete-window rerun (24/24 accepted trials carry
 all 3 windows; one `uWS-wss` 256 KiB attempt emitted 1 window
 `[13846.75]`, was rejected and disclosed, and passed on retry).
+
+### 2026-12-20 admission-window latency runs (`f18a313`, `lwpt 0.12.0`)
+
+Measured separately on 2026-12-20 on the same bare-metal Zen 4 Linux
+host (`CPU 9` server, SMT sibling `CPU 25`; `CPU 8` client, SMT sibling
+`CPU 24`) against merged `duetto` commit
+`f18a3130d7617f3f5f266726eebc78f1e4298099` built with `lwpt 0.12.0` and
+the updated admission-window `tools/latbench` (`100` concurrent
+`TCP_NODELAY` connections, `2 s` warmup, `8 s` measurement, every echoed
+payload verified byte for byte). Keep these results separate from the
+2026-12-16 completion-cutoff tables above.
+
+All tables below report the median of per-trial percentiles (`2` trials
+per cell for plaintext, `4` trials per cell for matched `wss://`), not
+pooled message samples, with per-trial `p99` `[min..max]` ranges in
+brackets. Across the `64` included trials (`24` plaintext closed-loop,
+`16` plaintext paced, `24` matched OpenSSL `3.0.13` `wss://`), `0`
+trials failed or retried, covering `49,532,775` admitted latency
+samples, `49,532,689` completion-window messages, and `62,032,997`
+byte-verified echoes (`217,743,611,620` bytes including warmup and
+post-cutoff drain). The shared host carried concurrent background load
+throughout all three suites (`38/64` trials carried at least one
+interference flag), so these runs do not represent an idle host, a
+universal ranking, or an isolated root cause.
+
+**Plaintext closed-loop (`--rate=0`, 24 trials, 2 rotated groups, 2026-12-20 admission window):**
+
+| Payload | duetto `p50` / `p99` (`p99.9`) µs | `tokio-websockets` `p50` / `p99` (`p99.9`) µs | `tungstenite` `p50` / `p99` (`p99.9`) µs | uWebSockets `p50` / `p99` (`p99.9`) µs |
+| --- | --- | --- | --- | --- |
+| 20 B | 543.9 / 797.8 (981.3) [p99 781..815] | 544.6 / 778.6 (839.3) [746..811] | 701.8 / 1,189.4 (1,755.9) [1,188..1,191] | 540.0 / 764.0 (866.1) [761..767] |
+| 1 KiB | 572.4 / 835.1 (1,002.4) [807..863] | 571.1 / 844.3 (924.9) [833..855] | 729.8 / 1,108.1 (1,462.8) [1,098..1,118] | 569.2 / 788.6 (1,025.4) [722..855] |
+| 16 KiB | 859.7 / 1,283.7 (1,455.8) [1,270..1,298] | 804.3 / 1,240.7 (1,467.9) [1,162..1,320] | 1,465.0 / 3,391.8 (5,923.7) [2,902..3,882] | 833.8 / 1,282.1 (1,541.0) [1,232..1,332] |
+
+Median completion-window throughputs in the same 24 closed-loop trials:
+`178.2k` / `170.4k` / `113.0k` msg/s for `duetto`, `177.7k` / `167.9k` /
+`119.6k` for `tokio-websockets`, `138.4k` / `132.5k` / `62.5k` for
+`tungstenite`, and `181.8k` / `172.0k` / `115.8k` for `uWebSockets`
+(`27,677,992` admitted and completed messages, `34,689,982` verified
+echoes; pre-trial `load1` `5.27` to `31.92`, server sibling `2.4%` to `10.4%`,
+client sibling `2.6%` to `17.6%`, `14/24` trials flagged).
+
+**Plaintext paced (`--rate=25000` msg/s aggregate, 16 trials, 2 rotated groups, 2026-12-20 admission window):**
+
+| Payload | duetto `p50` / `p99` (`p99.9`) µs | `tokio-websockets` `p50` / `p99` (`p99.9`) µs | `tungstenite` `p50` / `p99` (`p99.9`) µs | uWebSockets `p50` / `p99` (`p99.9`) µs |
+| --- | --- | --- | --- | --- |
+| 20 B | 87.6 / 703.5 (2,438.8) [p99 392..1,015] | 86.3 / 631.4 (1,913.9) [397..866] | 123.3 / 599.8 (1,852.7) [584..615] | 89.8 / 1,003.6 (2,565.7) [910..1,097] |
+| 1 KiB | 103.8 / 1,376.7 (4,572.3) [1,073..1,680] | 107.0 / 1,413.6 (3,488.4) [1,028..1,799] | 154.7 / 1,695.6 (4,130.3) [1,677..1,714] | 110.9 / 1,808.5 (3,977.2) [1,705..1,912] |
+
+All 16 paced trials sustained `24,995.0` to `25,003.4` msg/s
+(`3,200,125` admitted, `3,200,038` completed in window, `3,999,635`
+verified echoes; pre-trial `load1` `8.84` to `21.39`, server sibling `2.7%` to
+`24.8%`, client sibling `2.6%` to `24.7%`, `7/16` trials flagged). Wide
+two-trial `p99` spreads (such as `392..1,015 µs` at 20 B and
+`1,073..1,680 µs` at 1 KiB for `duetto`) are consistent with shared-host
+scheduling jitter.
+
+**Matched OpenSSL `3.0.13` `wss://` closed-loop (`--rate=0`, CA-verified via `--ca-cert`, 24 trials, 4 alternating groups, 2026-12-20 admission window):**
+
+Live `/proc/<pid>/maps` and SHA-256 verification confirmed that all
+`24/24` trials mapped the identical system OpenSSL `3.0.13`
+`libssl.so.3` and `libcrypto.so.3` in both `duetto`
+(`WS.Transport.TlsServer`) and `uWebSockets` (`SSLApp`):
+
+| Payload | `duetto` `wss://` `p50` / `p99` (`p99.9`) µs | uWebSockets `wss://` `p50` / `p99` (`p99.9`) µs | `duetto` `wss://` msg/s | uWebSockets `wss://` msg/s |
+| --- | --- | --- | ---: | ---: |
+| 20 B | 794.6 / 1,305.9 (1,777.1) [p99 1,287..1,383] | 649.6 / 1,268.9 (1,627.8) [1,267..1,292] | 118,326 [117.7k..119.9k] | 139,543 [134.6k..140.8k] |
+| 1 KiB | 854.9 / 1,530.9 (2,053.2) [1,428..1,593] | 698.2 / 1,368.4 (1,814.8) [1,306..1,380] | 108,977 [108.3k..112.8k] | 128,225 [127.0k..132.5k] |
+| 16 KiB | 2,345.0 / 4,902.3 (6,474.7) [4,233..5,499] | 2,016.6 / 3,656.7 (4,719.5) [3,361..3,833] | 40,462 [39.2k..43.3k] | 45,976 [43.9k..48.8k] |
+
+Across all `12` alternating pairs (`4` per size; `18,654,658` admitted,
+`18,654,659` completed, `23,343,380` verified echoes), `uWebSockets`
+recorded lower per-trial `p50` and `p99` and higher throughput
+(`duetto` / `uWebSockets` median within-pair ratios: `p50` `1.21x` /
+`1.21x` / `1.14x`, `p99` `1.02x` / `1.11x` / `1.41x`, throughput
+`0.85x` / `0.86x` / `0.87x` at 20 B / 1 KiB / 16 KiB). Host telemetry
+showed pre-trial `load1` `10.33` to `14.52`, server sibling `10.3%` to `27.0%`,
+and client sibling `13.1%` to `44.3%`, with `17/24` trials carrying at
+least one interference flag (`server_sibling_busy>=25%`,
+`client_sibling_busy>=25%`, or `psi_cpu_some_delta>=1s`). Matching the
+runtime OpenSSL library rules out a library-version mismatch here, but
+shared-host contention prevents isolating a single cause or quiet-host
+margin.
+
+Excluded earlier 2026-12-20 `wss://` series: `24` additional trials
+across two 12-trial sets (`19,354,478` admitted messages, `24,371,825`
+verified echoes, `0` failures) were excluded from the matched TLS table
+above because `duetto` loaded system OpenSSL `3.0.13` while
+`uWebSockets` linked a separate OpenSSL `4.1.1` library (alongside
+asymmetric sibling contention up to `62.8%` on the server sibling and
+`66.3%` on the client sibling).
 
 ### Resident memory at 10,000 idle connections (Linux epoll and native Windows IOCP)
 
@@ -650,9 +756,10 @@ Remaining unmeasured areas after the 2026-12 follow-up:
   throughput tables yet).
 - Profile the `256 KiB` gap against `tokio-websockets` (`0.88x–0.91x`),
   including whether wider x86_64 masking (AVX2 / AVX-512) closes it.
-- Re-run `tools/latbench` (plaintext and `wss://`) on a quiet bare-metal
-  Linux host using the updated admission-window latency cutoff once host
-  load permits.
+- Re-run admission-window `tools/latbench` (plaintext and matched
+  OpenSSL `wss://`) on a quiet, isolated bare-metal Linux host to remove
+  the shared-host sibling and CPU-pressure noise observed in the
+  2026-12-20 runs and tighten `p99`/`p99.9` variance.
 - Non-loopback NIC measurements over real Ethernet, including whether
   the shared-core large-payload cost of the epoll read bound shows up
   outside loopback.
