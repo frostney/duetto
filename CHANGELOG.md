@@ -2,6 +2,23 @@
 
 All notable changes to duetto are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are generated from Conventional Commits by git-cliff.
 
+## [0.10.2] - 2026-12-20
+
+### Bug Fixes
+
+- bound established wss:// reads via TransportSecurityReadBounded (#155)
+
+### Internal
+
+- refresh project Agent Skills and pin updater to a22f1ec0 (#137)
+- bump softprops/action-gh-release from 3.0.3 to 3.0.6 (#132)
+- bump DavidAnson/markdownlint-cli2-action (#133)
+- bump actions/upload-artifact from 7.0.1 to 7.0.2 (#115)
+
+### Performance
+
+- remove HandleData exception frame and complete #4 benchmarks (#154)
+
 ## [0.10.1] - 2026-12-16
 
 ### Bug Fixes
