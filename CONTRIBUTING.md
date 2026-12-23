@@ -29,7 +29,7 @@ lwpt test
 ```
 
 Install the pre-commit hook once with `lefthook install`; it runs the
-formatter and regenerates the `AGENTS.md` command block.
+formatter.
 
 ## Pull request gate
 
@@ -38,9 +38,9 @@ request is mergeable when:
 
 1. The PR gate is green in CI: `install --frozen`, `build`, `test` and
    `wsinterop` on Linux, macOS and Windows, plus the platform-independent
-   `format --check`, `agents --check`, `health` and `duplication` on the
-   Linux leg. Locally, the Definition of Done requires `wsinterop` only
-   when client, server or protocol behaviour changes.
+   `format --check`, `health` and `duplication` on the Linux leg.
+   Locally, the Definition of Done requires `wsinterop` only when client,
+   server or protocol behaviour changes.
 2. Protocol-behaviour changes keep the Autobahn suite green in both
    directions (it runs on every push to `main`; run `tools/autobahn.sh`
    locally when conformance is plausibly affected).

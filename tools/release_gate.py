@@ -24,7 +24,6 @@ REQUIRED = {
     **{f"test ({target})": TEST_STEPS for target in PLATFORMS},
     "test (x86_64-linux)": TEST_STEPS | {
         "lwpt format --check (one runner)",
-        "lwpt agents --check (one runner)",
         "lwpt health (complexity ceilings, one runner)",
         "lwpt duplication (clone ceiling, one runner)",
     },

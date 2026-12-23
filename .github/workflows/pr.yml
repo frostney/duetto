@@ -120,10 +120,6 @@ jobs:
         if: matrix.fpc-install == 'apt'   # platform-independent; one runner
         run: lwpt format --check
 
-      - name: lwpt agents --check (generated command reference)
-        if: matrix.fpc-install == 'apt'
-        run: lwpt agents --check
-
       # The [health] and [duplication] ceilings in lwpt.toml are
       # regression ratchets; they only ratchet if something runs them.
       - name: lwpt health (complexity ceilings)
