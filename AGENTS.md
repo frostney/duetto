@@ -52,8 +52,7 @@ tools/autobahn.sh server   # Autobahn fuzzingclient vs wsecho (Linux + Docker)
 tools/autobahn.sh client   # Autobahn fuzzingserver vs wsautobahn (Docker)
 ```
 
-`lwpt --help` and `lwpt <command> --help` describe the commands; `lwpt run`
-lists the project's tasks.
+`lwpt --help` and `lwpt <command> --help` describe the commands.
 
 ## Code Organization
 
