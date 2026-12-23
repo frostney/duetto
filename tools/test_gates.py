@@ -393,7 +393,7 @@ class Release(unittest.TestCase):
         self.run_data = dict(passed, event="push", head_branch="main", head_sha=self.sha,
                              id=5, html_url="example")
         # Successful steps from main push 47333292628, independent of the
-        # checker. Only the Linux x86_64 leg runs the four quality checks.
+        # checker. Only the Linux x86_64 leg runs the three quality checks.
         steps = [
             "lwpt install --frozen (verify lockfile + committed modules)",
             "lwpt build (all programs)", "lwpt test (co-located unit suites)",
@@ -403,7 +403,7 @@ class Release(unittest.TestCase):
         jobs = {f"test ({target})": steps for target in (
             "aarch64-linux", "aarch64-darwin", "x86_64-darwin", "i386-win32", "x86_64-win64")}
         jobs["test (x86_64-linux)"] = steps + [
-            "lwpt format --check (one runner)", "lwpt agents --check (one runner)",
+            "lwpt format --check (one runner)",
             "lwpt health (complexity ceilings, one runner)",
             "lwpt duplication (clone ceiling, one runner)"]
         jobs["autobahn"] = [

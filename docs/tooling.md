@@ -25,7 +25,6 @@ lwpt install         # resolve deps, regenerate lwpt.cfg + lwpt.lock
 lwpt install --frozen  # CI mode: verify lockfile + committed modules, refuse network
 lwpt format          # rewrite Pascal sources in place
 lwpt format --check  # CI form: exit non-zero on drift (the hook rewrites in place)
-lwpt agents --check  # CI form: the generated AGENTS.md block must be current
 lwpt health          # complexity ceilings from [health] in lwpt.toml
 lwpt duplication     # clone ceiling from [duplication] in lwpt.toml
 lwpt build [target]  # binaries land under build/

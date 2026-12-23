@@ -25,7 +25,6 @@ recorded reason.
   ```sh
   lwpt install --frozen
   lwpt format --check
-  lwpt agents --check
   lwpt health
   lwpt duplication
   lwpt build            # every program, on Linux, macOS and Windows alike
